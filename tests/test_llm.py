@@ -15,7 +15,7 @@ import app.pipeline.agents.base as base
 from app import database
 from app.models import LogLevel
 from app.pipeline.agents import prompting, stream
-from app.pipeline.llm import anthropic_api, claude_cli, registry
+from app.pipeline.llm import anthropic_api, claude_cli, gemini_api, registry
 from app.pipeline.llm import base as llm_base
 from app.pipeline.llm.errors import (
     AgentStuckError,
@@ -197,7 +197,7 @@ def test_registro_devolve_o_provedor_do_claude(monkeypatch):
 def test_registro_com_tipo_desconhecido_para_com_erro_claro(kind):
     with pytest.raises(PermanentError, match="tipo de conexão desconhecido") as err:
         registry.get_provider(kind)
-    assert "Disponíveis: anthropic_api, claude_cli, openai_api" in str(err.value)
+    assert "Disponíveis: anthropic_api, claude_cli, gemini_api, openai_api" in str(err.value)
     assert not err.value.retryable
 
 
@@ -213,12 +213,23 @@ def test_registro_lista_so_os_tipos_com_provedor():
         {"kind": "anthropic_api", "label": "Anthropic (API)", "mode": "api",
          "uses_base_url": False, "uses_key": True, "install_command": "", "login_command": ""},
         {"kind": "openai_api", "label": "OpenAI (API)", "mode": "api",
+         "uses_base_url": False, "uses_key": True, "install_command": "", "login_command": ""},
+        {"kind": "gemini_api", "label": "Gemini (API)", "mode": "api",
          "uses_base_url": False, "uses_key": True, "install_command": "", "login_command": ""}]
     assert registry.is_available("claude_cli") and registry.is_available(" claude_cli ")
     assert registry.is_available("anthropic_api")
     assert registry.is_available("openai_api")
-    assert not registry.is_available("gemini_api") and not registry.is_available("xpto")
+    assert registry.is_available("gemini_api")
+    assert (not registry.is_available("ollama") and not registry.is_available("codex_cli")
+            and not registry.is_available("xpto"))
     assert not registry.is_available("") and not registry.is_available(None)
+
+
+def test_registro_devolve_o_provedor_do_gemini():
+    provider = registry.get_provider("gemini_api")
+    assert isinstance(provider, gemini_api.GeminiApiProvider)
+    assert provider.kind == "gemini_api"
+    assert provider.handles_retries is True and provider.handles_format_correction is True
 
 
 def test_tested_models_comeca_vazia():

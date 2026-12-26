@@ -10,15 +10,20 @@ transporte comum.
   numa única mensagem ``user``, um ``functionResponse`` por chamada (mesmo id e mesma ordem),
   com a ``inlineData`` de imagem/PDF depois. O esforço vira ``thinkingConfig.thinkingLevel``
   (``max`` vira ``xhigh``; nunca ``thinkingBudget``). Um 400 que recusa o nível, ou o
-  arquivo, leva a uma única nova tentativa ajustada na mesma chamada;
+  arquivo, leva a uma única nova tentativa ajustada na mesma chamada. Com
+  ``allow_tools=False`` a lista ``tools`` fica igual e, só quando há ferramentas, vai
+  ``toolConfig.functionCallingConfig.mode = NONE``;
 * ``GeminiApiProvider`` (``Provider``): roda o loop do harness (``LoopProvider``) com a chave
   da conexão da tarefa (``request.connection``), com a janela de contexto
   (``inputTokenLimit``) e o ``maxOutputTokens`` (``outputTokenLimit``) do modelo quando a
   lista de modelos os informa. Testa a conexão com uma página de ``GET /v1beta/models`` e
   lista os modelos seguindo o ``nextPageToken``, só os que aceitam ``generateContent`` (sem
-  gastar tokens). Guarda entre as execuções os níveis de raciocínio recusados por modelo.
-  Uma chave com caractere inválido vira ``AuthError`` no começo de ``run``,
-  ``test_connection`` e ``list_models``, sem nenhum pedido;
+  gastar tokens). ``list_models`` esconde pelo nome os modelos de voz, imagem e embedding
+  (``HIDDEN_MODEL_PARTS``/``HIDDEN_MODEL_SEQUENCES`` como partes separadas por hífen); um
+  modelo escondido digitado à mão continua recebendo os limites. Guarda entre as execuções
+  os níveis de raciocínio recusados por modelo. Uma chave com caractere inválido vira
+  ``AuthError`` no começo de ``run``, ``test_connection`` e ``list_models``, sem nenhum
+  pedido;
 * avisos (nível de raciocínio não aceito, limites do modelo não lidos, arquivo não aceito)
   vão ao log do servidor e, por ``request.on_warning``, ao log da etapa, uma vez por execução;
 * ``classify_http_error``/``classify_stream_error``: traduzem as falhas da API (corpo
@@ -26,9 +31,16 @@ transporte comum.
   recusada (``AuthError``), saldo esgotado (``NoCreditError``), limite de uso
   (``RateLimitError``), contexto excedido (``ContextFullError``) e falha passageira
   (``TransientError``) sempre separados, tolerando corpo que não é JSON e campos ausentes.
-  O ``finishReason`` de bloqueio e o ``promptFeedback.blockReason`` viram ``RefusalError``;
-  ``MALFORMED_FUNCTION_CALL``/``UNEXPECTED_TOOL_CALL`` viram ``TransientError``, que o retry
-  do loop repete.
+  O 429 usa o cabeçalho ``retry-after`` ou, sem ele, o ``RetryInfo.retryDelay`` do corpo
+  (``"34s"``, ``"34.2s"``). Cota zero (``quotaValue`` ``"0"`` no ``QuotaFailure`` ou
+  ``limit: 0`` na mensagem) é erro definitivo (``PermanentError``); teto de gasto
+  ("spending cap"/"spend cap") e ``code`` 402 no meio do stream são ``NoCreditError``;
+* ``finishReason``: só ``STOP`` é fim normal e ``MAX_TOKENS`` leva à continuação. Bloqueios
+  (``_BLOCK_REASONS``) e o ``promptFeedback.blockReason`` viram ``RefusalError``;
+  ``MALFORMED_RESPONSE``, ``MALFORMED_FUNCTION_CALL`` e ``UNEXPECTED_TOOL_CALL`` viram
+  ``TransientError``, que o retry do loop repete; ``MISSING_THOUGHT_SIGNATURE`` e
+  ``TOO_MANY_TOOL_CALLS`` viram ``PermanentError``; ``OTHER`` e qualquer motivo desconhecido
+  viram ``TransientError`` com o motivo (repetidos pelo loop).
 
 A chave nunca vai na URL, no log nem em mensagem de erro: ela só vai no cabeçalho
 ``x-goog-api-key`` e o transporte limpa os corpos.
@@ -42,6 +54,7 @@ import copy
 import json
 import logging
 import math
+import re
 from typing import Any, AsyncIterator, Callable, Optional, Sequence
 from urllib.parse import quote
 
@@ -95,6 +108,11 @@ MAX_MODEL_PAGES = 100
 # Esforço da tarefa -> ``thinkingLevel``. O Gemini não tem ``max``: vai o maior, ``xhigh``.
 EFFORT_TO_THINKING = {"low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh",
                       "max": "xhigh"}
+# Partes do nome (separadas por hífen, em minúsculas) que escondem o modelo da lista: voz,
+# imagem, vídeo e embedding informam ``generateContent`` mas não geram texto.
+HIDDEN_MODEL_PARTS = frozenset({"tts", "image", "audio", "embedding", "imagen", "veo"})
+# Sequências de partes consecutivas do nome que também escondem o modelo (ex.: ``nano-banana``).
+HIDDEN_MODEL_SEQUENCES = (("nano", "banana"),)
 
 logger = logging.getLogger("esteira")
 
@@ -102,9 +120,15 @@ _MODEL_PREFIX = "models/"
 _STREAM_SUFFIX = ":streamGenerateContent?alt=sse"
 _KEY_INVALID_REASON = "API_KEY_INVALID"
 # ``finishReason`` de bloqueio do provedor: repetir não adianta.
-_BLOCK_REASONS = frozenset({"SAFETY", "RECITATION", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII"})
+_BLOCK_REASONS = frozenset({"SAFETY", "RECITATION", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII",
+                            "LANGUAGE", "IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT",
+                            "IMAGE_RECITATION", "IMAGE_OTHER", "NO_IMAGE"})
 # ``finishReason`` de chamada de ferramenta inválida: vale repetir a chamada.
 _RETRY_REASONS = frozenset({"MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL"})
+# ``finishReason`` de resposta malformada: vale repetir a chamada.
+_MALFORMED_REASONS = frozenset({"MALFORMED_RESPONSE"})
+# ``finishReason`` que repetir a mesma chamada não resolve.
+_PERMANENT_REASONS = frozenset({"MISSING_THOUGHT_SIGNATURE", "TOO_MANY_TOOL_CALLS"})
 # ``status`` do corpo de erro que indica chave recusada.
 _AUTH_STATUSES = frozenset({"PERMISSION_DENIED", "UNAUTHENTICATED"})
 # Marcadores (minúsculos) da recusa do ``thinkingLevel``, na mensagem ou nos ``details``.
@@ -114,6 +138,18 @@ _CONTEXT_MARKERS = ("input token count", "exceeds the maximum number of tokens",
                     "context window", "context length", "too many tokens")
 # Marcadores (minúsculos) das recusas de arquivo que levam a uma nova tentativa ajustada.
 _FILE_MARKERS = ("inlinedata", "inline_data", "mime", "pdf", "image", "file")
+# ``@type`` do detalhe com a espera sugerida (``retryDelay``) no corpo do 429.
+_RETRY_INFO_TYPE = "type.googleapis.com/google.rpc.RetryInfo"
+# Final do ``@type`` do detalhe com as violações de cota (``violations[].quotaValue``).
+_QUOTA_FAILURE_SUFFIX = "google.rpc.QuotaFailure"
+# ``retryDelay`` em segundos ("34s", "34.2s"), usado com ``fullmatch`` depois do ``strip``.
+_RETRY_DELAY_RE = re.compile(r"(\d+(?:\.\d+)?)s")
+# ``limit: 0`` na mensagem (cota zero); não casa ``limit: 05``, ``limit: 0.5`` nem ``limit: 10``.
+_ZERO_LIMIT_RE = re.compile(r"\blimit:\s*0(?!\d|\.\d)", re.IGNORECASE)
+# Marcadores (minúsculos) do teto de gasto da conta na mensagem.
+_SPENDING_CAP_MARKERS = ("spending cap", "spend cap")
+_ZERO_QUOTA_MESSAGE = ("este modelo não tem cota no plano da conta do Gemini; use outro modelo "
+                       "ou ative a cobrança no Google AI Studio")
 # Prefixo do id local da chamada que veio sem ``functionCall.id``; nunca vai à API.
 _LOCAL_ID_PREFIX = "esteira-gemini-call-"
 # Cópia do texto do loop (``loop._context_full_message`` sem a janela conhecida).
@@ -281,6 +317,81 @@ def _error_parts(payload: Any) -> tuple[Optional[int], str, str, set[str]]:
             reasons)
 
 
+def _error_details(payload: Any) -> list[dict]:
+    """Os itens (objetos) de ``error.details``; payload, error ou details ausentes viram ``[]``."""
+    details = _dict(_dict(payload).get("error")).get("details")
+    if not isinstance(details, list):
+        return []
+    return [detail for detail in details if isinstance(detail, dict)]
+
+
+def _retry_delay(details: Sequence[dict]) -> Optional[float]:
+    """``retryDelay`` do primeiro ``google.rpc.RetryInfo`` em segundos, ou ``None``.
+
+    Só vale o texto no formato ``"34s"``/``"34.2s"`` (espaços nas pontas são ignorados), com
+    valor finito e >= 0. Qualquer outro caso (número, unidade diferente, negativo) dá ``None``.
+    """
+    for detail in details:
+        if detail.get("@type") != _RETRY_INFO_TYPE:
+            continue
+        raw = detail.get("retryDelay")
+        if not isinstance(raw, str):
+            return None
+        match = _RETRY_DELAY_RE.fullmatch(raw.strip())
+        if match is None:
+            return None
+        value = float(match.group(1))
+        if not math.isfinite(value) or value < 0:
+            return None
+        return value
+    return None
+
+
+def _is_zero_quota_value(value: Any) -> bool:
+    """``quotaValue`` igual a zero: o texto ``"0"`` (sem espaços nas pontas) ou o inteiro 0."""
+    if isinstance(value, str):
+        return value.strip() == "0"
+    return _int(value) == 0
+
+
+def _zero_quota(details: Sequence[dict], message: str) -> bool:
+    """O modelo não tem cota no plano da conta?
+
+    Verdadeiro quando um ``google.rpc.QuotaFailure`` tem alguma violação com ``quotaValue``
+    zero, ou quando a mensagem traz ``limit: 0`` (sem casar ``limit: 05`` nem ``limit: 0.5``).
+    """
+    for detail in details:
+        kind = detail.get("@type")
+        if not isinstance(kind, str) or not kind.endswith(_QUOTA_FAILURE_SUFFIX):
+            continue
+        violations = detail.get("violations")
+        for violation in violations if isinstance(violations, list) else []:
+            if _is_zero_quota_value(_dict(violation).get("quotaValue")):
+                return True
+    return bool(_ZERO_LIMIT_RE.search(message or ""))
+
+
+def _spending_cap(message: str) -> bool:
+    """A mensagem fala do teto de gasto da conta ("spending cap"/"spend cap")?"""
+    low = (message or "").lower()
+    return any(marker in low for marker in _SPENDING_CAP_MARKERS)
+
+
+def _resource_exhausted(text: str, message: str, details: Sequence[dict],
+                        retry_after: Optional[float]) -> ProviderError:
+    """Erro de um 429/``RESOURCE_EXHAUSTED``.
+
+    Cota zero vira ``PermanentError`` com a mensagem clara; teto de gasto vira
+    ``NoCreditError``; o resto (inclusive a cota diária maior que zero) vira
+    ``RateLimitError`` com a espera informada.
+    """
+    if _zero_quota(details, message):
+        return PermanentError(f"{_ZERO_QUOTA_MESSAGE} ({text})")
+    if _spending_cap(message):
+        return NoCreditError(text)
+    return RateLimitError(text, retry_after=retry_after)
+
+
 def _http_payload(err: HttpStatusError) -> Any:
     """Corpo da resposta de erro decodificado, ou ``None`` quando não é JSON."""
     body = err.body or ""
@@ -327,19 +438,23 @@ def _describe(prefix: str, status: str, message: str) -> str:
 def classify_http_error(err: HttpStatusError) -> ProviderError:
     """Traduz uma resposta HTTP de erro da API do Gemini para o tipo de ``errors.py``.
 
-    Regras do anexo de referência da API:
+    Regras do anexo de referência da API, nesta ordem:
 
     * 400 com ``details[].reason`` = ``API_KEY_INVALID``, 401 ou 403 (``PERMISSION_DENIED``
       etc.): ``AuthError``;
-    * 402 (``RESOURCE_EXHAUSTED``, saldo esgotado): ``NoCreditError``;
-    * 429 (``RESOURCE_EXHAUSTED``, limite de uso passageiro): ``RateLimitError`` com o
-      ``retry-after`` (ou ``None``);
+    * 402 (``RESOURCE_EXHAUSTED``, saldo esgotado): ``NoCreditError``, mesmo com cota zero;
+    * 429 (``RESOURCE_EXHAUSTED``): cota zero (``quotaValue`` ``"0"`` no ``QuotaFailure`` ou
+      ``limit: 0`` na mensagem) vira ``PermanentError`` com a mensagem clara; teto de gasto
+      ("spending cap"/"spend cap") vira ``NoCreditError``; o resto vira ``RateLimitError``
+      com a espera do cabeçalho ``retry-after`` ou, sem ele, do ``RetryInfo.retryDelay`` do
+      corpo (ou ``None``);
     * 5xx: ``TransientError``;
     * 400 de contexto excedido ("input token count … exceeds the maximum number of tokens"):
       ``ContextFullError`` com a mensagem do loop;
     * os demais (outros 400, 404 de modelo inexistente etc.): ``PermanentError``.
 
-    O corpo pode não ser JSON (vira a mensagem, cortada) e já chega limpo pelo transporte.
+    O corpo pode não ser JSON (vira a mensagem, cortada por ``_short``) e já chega limpo pelo
+    transporte, então a chave não aparece.
     """
     status = err.status
     _code, api_status, message, reasons = _http_parts(err)
@@ -349,7 +464,11 @@ def classify_http_error(err: HttpStatusError) -> ProviderError:
     if status == 402:
         return NoCreditError(text)
     if status == 429:
-        return RateLimitError(text, retry_after=_retry_after(err.headers))
+        details = _error_details(_http_payload(err))
+        wait = _retry_after(err.headers)
+        if wait is None:
+            wait = _retry_delay(details)
+        return _resource_exhausted(text, message, details, wait)
     if 500 <= status <= 599:
         return TransientError(text)
     if status == 400 and _is_context_full(message):
@@ -360,17 +479,23 @@ def classify_http_error(err: HttpStatusError) -> ProviderError:
 def classify_stream_error(payload: Any) -> ProviderError:
     """Traduz um evento SSE com ``error`` (falha no meio da resposta).
 
-    Contexto excedido: ``ContextFullError``; ``code`` 429 ou ``RESOURCE_EXHAUSTED``:
-    ``RateLimitError`` sem espera; ``API_KEY_INVALID``, 401/403, ``PERMISSION_DENIED`` ou
-    ``UNAUTHENTICATED``: ``AuthError``; ``INVALID_ARGUMENT`` ou ``code`` 400:
-    ``PermanentError``; o resto (``INTERNAL``, ``UNAVAILABLE``, ausente): ``TransientError``.
+    Ordem: contexto excedido: ``ContextFullError``; ``code`` 402: ``NoCreditError``;
+    ``code`` 429 ou ``RESOURCE_EXHAUSTED``: cota zero vira ``PermanentError``, teto de gasto
+    vira ``NoCreditError`` e o resto vira ``RateLimitError`` com a espera do
+    ``RetryInfo.retryDelay`` (ou ``None``); ``API_KEY_INVALID``, 401/403,
+    ``PERMISSION_DENIED`` ou ``UNAUTHENTICATED``: ``AuthError``; ``INVALID_ARGUMENT`` ou
+    ``code`` 400: ``PermanentError``; o resto (``INTERNAL``, ``UNAVAILABLE``, ausente):
+    ``TransientError``. O payload já chega limpo da chave.
     """
     code, status, message, reasons = _error_parts(payload)
     text = _describe("a API do Gemini falhou no meio da resposta", status, message)
     if _is_context_full(message):
         return ContextFullError(_CONTEXT_FULL_MESSAGE)
+    if code == 402:
+        return NoCreditError(text)
     if code == 429 or status == "RESOURCE_EXHAUSTED":
-        return RateLimitError(text, retry_after=None)
+        details = _error_details(payload)
+        return _resource_exhausted(text, message, details, _retry_delay(details))
     if _KEY_INVALID_REASON in reasons or code in (401, 403) or status in _AUTH_STATUSES:
         return AuthError(text)
     if status == "INVALID_ARGUMENT" or code == 400:
@@ -509,11 +634,14 @@ class _StreamState:
         """Os ``ToolCall`` e o ``StreamEnd`` com o usage e as parts; ou a falha da resposta.
 
         Ordem: pedido bloqueado sem nenhuma parte (``RefusalError``); stream sem
-        ``finishReason`` (``TransientError``); bloqueio do provedor (``RefusalError``);
-        chamada de ferramenta inválida (``TransientError``, repetida pelo loop). ``STOP`` vira
-        ``TOOL_USE`` com chamadas, senão ``END``; ``MAX_TOKENS`` vira ``MAX_TOKENS`` (as
-        chamadas completas saem mesmo assim e o loop as executa antes de continuar); um motivo
-        desconhecido vai ao log e é tratado como fim.
+        ``finishReason`` (``TransientError``); bloqueio do provedor, ``_BLOCK_REASONS``
+        (``RefusalError``); resposta malformada, ``MALFORMED_RESPONSE`` (``TransientError``,
+        repetida pelo loop); chamada de ferramenta inválida (``TransientError``, repetida pelo
+        loop); motivos definitivos, ``MISSING_THOUGHT_SIGNATURE``/``TOO_MANY_TOOL_CALLS``
+        (``PermanentError``). Só ``STOP`` é fim normal: vira ``TOOL_USE`` com chamadas, senão
+        ``END``. ``MAX_TOKENS`` vira ``MAX_TOKENS`` (as chamadas completas saem mesmo assim e
+        o loop as executa antes de continuar). ``OTHER``, ``FINISH_REASON_UNSPECIFIED`` e
+        qualquer motivo desconhecido vão ao log e viram ``TransientError`` com o motivo.
         """
         if self.block_reason and not self.parts:
             raise RefusalError(f"o Gemini bloqueou o pedido (motivo: {self.block_reason}). "
@@ -524,18 +652,25 @@ class _StreamState:
         if reason in _BLOCK_REASONS:
             raise RefusalError(f"a resposta do Gemini foi bloqueada pelo provedor (motivo: "
                                f"{reason}). Reformule a tarefa ou use outro modelo.")
+        if reason in _MALFORMED_REASONS:
+            raise TransientError(f"o Gemini devolveu uma resposta malformada ({reason}); "
+                                 "a chamada será repetida")
         if reason in _RETRY_REASONS:
             raise TransientError(f"o Gemini gerou uma chamada de ferramenta inválida ({reason}); "
                                  "a chamada será repetida")
+        if reason in _PERMANENT_REASONS:
+            raise PermanentError(f"a resposta do Gemini terminou com {reason}; repetir a chamada "
+                                 "não resolve. Tente outro modelo ou reformule a tarefa.")
         calls = self._tool_calls()
         if reason == "STOP":
             stop = StopReason.TOOL_USE if calls else StopReason.END
         elif reason == "MAX_TOKENS":
             stop = StopReason.MAX_TOKENS
         else:
-            logger.warning("motivo de fim desconhecido da API do Gemini: %s; tratado como fim",
-                           reason)
-            stop = StopReason.TOOL_USE if calls else StopReason.END
+            logger.warning("motivo de fim inesperado da API do Gemini: %s; a chamada será "
+                           "repetida", reason)
+            raise TransientError(f"a resposta do Gemini terminou com um motivo inesperado "
+                                 f"({reason}); a chamada será repetida")
         return [*calls, StreamEnd(stop, self.usage, list(self.parts))]
 
 
@@ -689,9 +824,11 @@ class GeminiClient(ModelClient):
                    allow_tools: bool) -> dict:
         """Corpo de ``streamGenerateContent``.
 
-        ``systemInstruction`` só com instruções; ``tools`` só com ferramentas;
-        ``generationConfig`` com ``maxOutputTokens`` e, com nível conhecido e aceito,
-        ``thinkingConfig.thinkingLevel`` (nunca ``thinkingBudget``).
+        ``systemInstruction`` só com instruções; ``tools`` só com ferramentas, igual para os
+        dois valores de ``allow_tools``; com ``allow_tools=False`` e ferramentas, vai também
+        ``toolConfig.functionCallingConfig.mode = NONE`` (sem ferramentas, nunca vai
+        ``toolConfig``); ``generationConfig`` com ``maxOutputTokens`` e, com nível conhecido e
+        aceito, ``thinkingConfig.thinkingLevel`` (nunca ``thinkingBudget``).
         """
         body: dict[str, Any] = {}
         if instructions:
@@ -699,10 +836,11 @@ class GeminiClient(ModelClient):
         body["contents"] = self.build_contents(history)
         declarations = [_function_declaration(spec) for spec in tools]
         if declarations:
-            # allow_tools=False mantém a mesma lista e não manda toolConfig: o anexo não
-            # documenta o campo, então não há como confirmar o formato aceito. Se o modelo pedir
-            # uma ferramenta mesmo assim, o ToolCall sai normalmente e o loop decide o erro.
+            # A lista fica estável entre as chamadas; o bloqueio vai por
+            # functionCallingConfig.mode = NONE, formato que a API aceita (pedido do PR).
             body["tools"] = [{"functionDeclarations": declarations}]
+            if not allow_tools:
+                body["toolConfig"] = {"functionCallingConfig": {"mode": "NONE"}}
         generation: dict[str, Any] = {"maxOutputTokens": self.max_output_tokens}
         level = self._thinking_for(model, effort)
         if level:
@@ -835,7 +973,8 @@ def filter_models(entries: Any) -> list[ModelInfo]:
 
     O nome sai sem o prefixo ``models/`` (``_stream_path`` aceita os dois formatos); nomes
     vazios ou repetidos são ignorados. ``context_window`` vem do ``inputTokenLimit`` e
-    ``max_output_tokens`` do ``outputTokenLimit`` (inteiros > 0, senão ``None``).
+    ``max_output_tokens`` do ``outputTokenLimit`` (inteiros > 0, senão ``None``). Não esconde
+    nada pelo nome: quem esconde os modelos que não geram texto é ``list_models``.
     """
     models: list[ModelInfo] = []
     seen: set[str] = set()
@@ -851,6 +990,31 @@ def filter_models(entries: Any) -> list[ModelInfo]:
         models.append(ModelInfo(name=name, context_window=_positive(entry.get("inputTokenLimit")),
                                 max_output_tokens=_positive(entry.get("outputTokenLimit"))))
     return models
+
+
+def _is_hidden_model(name: Any) -> bool:
+    """O modelo não gera texto (voz, imagem, vídeo, embedding) e sai da lista?
+
+    O nome (sem ``models/``, em minúsculas) é partido por hífen. É escondido quando algum
+    pedaço está em ``HIDDEN_MODEL_PARTS`` ou quando alguma sequência de
+    ``HIDDEN_MODEL_SEQUENCES`` aparece como pedaços consecutivos. Escondidos:
+    ``gemini-2.5-flash-preview-tts``, ``gemini-2.5-flash-image``, ``gemini-embedding-001``,
+    ``imagen-4.0-generate-001``, ``veo-3.0-generate-001``, ``nano-banana-pro-preview``. Não
+    escondidos (as letras só aparecem dentro de outra palavra ou fora de ordem):
+    ``gemini-imagery``, ``gemini-veox``, ``banana-nano``.
+    """
+    pieces = _model_id(name).lower().split("-")
+    if any(piece in HIDDEN_MODEL_PARTS for piece in pieces):
+        return True
+    for sequence in HIDDEN_MODEL_SEQUENCES:
+        wanted = list(sequence)
+        size = len(wanted)
+        if not size:
+            continue
+        for index in range(len(pieces) - size + 1):
+            if pieces[index:index + size] == wanted:
+                return True
+    return False
 
 
 class GeminiApiProvider(Provider):
@@ -884,7 +1048,13 @@ class GeminiApiProvider(Provider):
         return ConnectionTestResult(True)
 
     async def list_models(self, config: ConnectionConfig) -> list[ModelInfo]:
-        """Modelos com ``generateContent``, de todas as páginas, com os limites."""
+        """Modelos com ``generateContent``, de todas as páginas, com os limites.
+
+        Esconde pelo nome os modelos que não geram texto (``_is_hidden_model``: voz, imagem,
+        vídeo e embedding), mantendo a ordem e a deduplicação de ``filter_models``. O campo de
+        modelo continua livre: um modelo escondido digitado à mão continua recebendo os
+        limites em ``run``.
+        """
         api_key = config.api_key
         if not api_key:
             raise AuthError(_NO_KEY_CONNECTION)
@@ -893,7 +1063,7 @@ class GeminiApiProvider(Provider):
             entries = await fetch_models(_transport(api_key))
         except HttpStatusError as exc:
             raise classify_http_error(exc) from None
-        return filter_models(entries)
+        return [info for info in filter_models(entries) if not _is_hidden_model(info.name)]
 
     async def _model_info(self, api_key: str, model: str,
                           on_warning: Optional[WarningCallback] = None) -> Optional[ModelInfo]:

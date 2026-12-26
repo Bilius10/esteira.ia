@@ -63,6 +63,14 @@ THINKING_REFUSED = ("Invalid value at 'generation_config.thinking_config.thinkin
 CONTEXT_EXCEEDED = ("The input token count (2000000) exceeds the maximum number of tokens "
                     "allowed (1048576).")
 BLOCK_REASONS = ("SAFETY", "RECITATION", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII")
+NEW_BLOCK_REASONS = ("LANGUAGE", "IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT", "IMAGE_RECITATION",
+                     "IMAGE_OTHER", "NO_IMAGE")
+RETRY_INFO = "type.googleapis.com/google.rpc.RetryInfo"
+QUOTA_FAILURE = "type.googleapis.com/google.rpc.QuotaFailure"
+ZERO_QUOTA_TEXT = ("Quota exceeded for metric: "
+                   "generativelanguage.googleapis.com/generate_content_free_tier_requests, "
+                   "limit: 0, model: gemini-teste")
+TOOL_CONFIG_NONE = {"functionCallingConfig": {"mode": "NONE"}}
 
 
 # ── respostas roteiradas ──
@@ -84,6 +92,16 @@ def error_body(code, status, message, reasons=(), details=None):
 def api_error(status, code_status, message, reasons=(), headers=None, details=None):
     return json_response(status, error_body(status, code_status, message, reasons, details),
                          headers)
+
+
+def retry_info(delay):
+    return {"@type": RETRY_INFO, "retryDelay": delay}
+
+
+def quota_failure(*values):
+    return {"@type": QUOTA_FAILURE, "violations": [
+        {"quotaMetric": "generativelanguage.googleapis.com/generate_content_free_tier_requests",
+         "quotaValue": value} for value in values]}
 
 
 def b64(data):
@@ -470,6 +488,135 @@ def test_retry_after_do_429(header, expected):
     assert isinstance(err, RateLimitError) and err.retry_after == expected
 
 
+# ── retryDelay do RetryInfo no corpo do 429 ──
+@pytest.mark.parametrize("details, expected", [
+    ([retry_info("34s")], 34.0),
+    ([retry_info("34.2s")], 34.2),
+    ([retry_info("0s")], 0.0),
+    ([retry_info(" 5s ")], 5.0),
+    (["texto solto", retry_info("7s")], 7.0),
+    ([retry_info("34")], None),
+    ([retry_info("s")], None),
+    ([retry_info("-1s")], None),
+    ([retry_info("34ms")], None),
+    ([retry_info("1e3s")], None),
+    ([retry_info("abc")], None),
+    ([retry_info(34)], None),
+    ([retry_info(None)], None),
+    ([{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "retryDelay": "34s"}], None),
+    ([], None),
+    ("não é lista", None),
+])
+def test_retry_delay_do_corpo_no_429(details, expected):
+    err = gemini_api.classify_http_error(_status_error(
+        429, error_body(429, "RESOURCE_EXHAUSTED", "devagar", details=details)))
+    assert type(err) is RateLimitError
+    assert err.retry_after == expected
+
+
+@pytest.mark.parametrize("headers, expected", [
+    ({"retry-after": "3"}, 3.0), ({"retry-after": "abc"}, 34.0), ({}, 34.0),
+])
+def test_cabecalho_retry_after_tem_prioridade_sobre_o_retry_delay(headers, expected):
+    err = gemini_api.classify_http_error(_status_error(
+        429, error_body(429, "RESOURCE_EXHAUSTED", "devagar", details=[retry_info("34s")]),
+        headers))
+    assert type(err) is RateLimitError and err.retry_after == expected
+
+
+@pytest.mark.parametrize("delay, expected", [
+    ("34.2s", 34.2), ("0s", 0.0), ("34", None), (34, None), ("-1s", None), ("abc", None),
+])
+def test_retry_delay_no_erro_do_meio_do_stream(delay, expected):
+    err = gemini_api.classify_stream_error(
+        {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "x",
+                   "details": [retry_info(delay)]}})
+    assert type(err) is RateLimitError and err.retry_after == expected
+
+
+# ── cota zero, teto de gasto e 402 ──
+@pytest.mark.parametrize("details, message, expected", [
+    ([quota_failure("0")], "", True),
+    ([quota_failure("250", "0")], "", True),
+    ([quota_failure(0)], "", True),
+    ([quota_failure(" 0 ")], "", True),
+    ([quota_failure("250")], "", False),
+    ([quota_failure(False)], "", False),
+    ([quota_failure("05")], "", False),
+    ([{"@type": QUOTA_FAILURE}], "", False),
+    ([{"@type": QUOTA_FAILURE, "violations": "0"}], "", False),
+    ([{"@type": QUOTA_FAILURE, "violations": ["0", {"quotaValue": "250"}]}], "", False),
+    ([{"@type": RETRY_INFO, "violations": [{"quotaValue": "0"}]}], "", False),
+    ([{"@type": 5, "violations": [{"quotaValue": "0"}]}], "", False),
+    ([], "Quota exceeded for metric: x, limit: 0, model: x", True),
+    ([], "limit: 0, model: x", True),
+    ([], "Quota exceeded, limit: 0.", True),
+    ([], "limit:0", True),
+    ([], "LIMIT: 0", True),
+    ([], "limit: 05", False),
+    ([], "limit: 0.5", False),
+    ([], "limit: 10", False),
+    ([], "limit: 250", False),
+    ([], "", False),
+])
+def test_zero_quota(details, message, expected):
+    assert gemini_api._zero_quota(details, message) is expected
+
+
+@pytest.mark.parametrize("message, details", [
+    ("Quota exceeded", [quota_failure("0")]),
+    (ZERO_QUOTA_TEXT, []),
+    ("Quota exceeded", [quota_failure("0"), retry_info("34s")]),
+])
+def test_429_de_cota_zero_vira_erro_definitivo(message, details):
+    err = gemini_api.classify_http_error(_status_error(
+        429, error_body(429, "RESOURCE_EXHAUSTED", message, details=details)))
+    assert type(err) is PermanentError and err.retryable is False
+    assert "não tem cota" in str(err) and "Google AI Studio" in str(err)
+    assert "a API do Gemini respondeu HTTP 429" in str(err)
+
+
+@pytest.mark.parametrize("message", ["Your project has exceeded its monthly spending cap.",
+                                     "Spend cap reached"])
+def test_429_de_teto_de_gasto_vira_sem_credito(message):
+    err = gemini_api.classify_http_error(_status_error(
+        429, error_body(429, "RESOURCE_EXHAUSTED", message)))
+    assert type(err) is NoCreditError and err.retryable is False
+
+
+def test_429_de_cota_diaria_continua_limite_temporario():
+    err = gemini_api.classify_http_error(_status_error(
+        429, error_body(429, "RESOURCE_EXHAUSTED",
+                        "Quota exceeded for metric: x, limit: 250, model: gemini-teste",
+                        details=[quota_failure("250"), retry_info("20s")])))
+    assert type(err) is RateLimitError and err.retry_after == 20.0
+
+
+def test_402_com_cota_zero_continua_sem_credito():
+    err = gemini_api.classify_http_error(_status_error(
+        402, error_body(402, "RESOURCE_EXHAUSTED", "limit: 0", details=[quota_failure("0")])))
+    assert type(err) is NoCreditError
+
+
+@pytest.mark.parametrize("payload, kind", [
+    ({"error": {"code": 402, "status": "RESOURCE_EXHAUSTED", "message": "x"}}, NoCreditError),
+    ({"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "x",
+                "details": [quota_failure("0")]}}, PermanentError),
+    ({"error": {"code": 429, "status": "RESOURCE_EXHAUSTED",
+                "message": "Quota exceeded, limit: 0, model: x"}}, PermanentError),
+    ({"error": {"code": 429, "status": "RESOURCE_EXHAUSTED",
+                "message": "monthly spending cap exceeded"}}, NoCreditError),
+    ({"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "limit: 250",
+                "details": [quota_failure("250")]}}, RateLimitError),
+])
+def test_cota_e_credito_no_meio_do_stream(payload, kind):
+    err = gemini_api.classify_stream_error(payload)
+    assert type(err) is kind
+    assert "a API do Gemini falhou no meio da resposta" in str(err)
+    if kind is PermanentError:
+        assert "não tem cota" in str(err) and "Google AI Studio" in str(err)
+
+
 def test_corpo_que_nao_e_json_e_mensagem_longa():
     err = gemini_api.classify_http_error(HttpStatusError(503, {}, "<html>fora do ar</html>"))
     assert isinstance(err, TransientError) and "fora do ar" in str(err)
@@ -554,6 +701,36 @@ def test_filter_models_so_generate_content_sem_prefixo_e_com_limites():
     ]
     assert gemini_api.filter_models(None) == []
     assert gemini_api.filter_models("x") == []
+
+
+@pytest.mark.parametrize("name, hidden", [
+    ("gemini-2.5-flash-preview-tts", True),
+    ("models/gemini-2.5-flash-image", True),
+    ("gemini-2.5-flash-native-audio-preview-09-2025", True),
+    ("gemini-embedding-001", True),
+    ("imagen-4.0-generate-001", True),
+    ("veo-3.0-generate-001", True),
+    ("nano-banana-pro-preview", True),
+    ("Gemini-2.0-Flash-Exp-Image-Generation", True),
+    ("gemini-2.5-pro", False),
+    ("gemini-imagery", False),
+    ("gemini-veox", False),
+    ("banana-nano", False),
+    ("gemini-audiobook", False),
+    ("nano-x-banana", False),
+    ("", False),
+])
+def test_is_hidden_model_por_parte_separada_por_hifen(name, hidden):
+    assert gemini_api._is_hidden_model(name) is hidden
+
+
+def test_partes_escondidas_podem_ser_trocadas(monkeypatch):
+    monkeypatch.setattr(gemini_api, "HIDDEN_MODEL_PARTS", frozenset({"lite"}))
+    monkeypatch.setattr(gemini_api, "HIDDEN_MODEL_SEQUENCES", (("flash", "x"),))
+    assert gemini_api._is_hidden_model("gemini-2.5-flash-lite") is True
+    assert gemini_api._is_hidden_model("gemini-flash-x-1") is True
+    assert gemini_api._is_hidden_model("gemini-2.5-flash-image") is False
+    assert gemini_api._is_hidden_model("nano-banana-pro-preview") is False
 
 
 def test_declaracao_de_ferramenta_sem_campos_inventados():
@@ -655,15 +832,18 @@ def test_thinking_config_so_vai_com_nivel_conhecido(effort, level):
     assert "thinkingBudget" not in json.dumps(body)
 
 
-def test_allow_tools_false_mantem_a_lista_e_nao_manda_tool_config():
+def test_allow_tools_false_envia_tool_config_none():
     client = new_client()
     blocked = build_body(client, allow_tools=False)
     allowed = build_body(client, allow_tools=True)
-    assert blocked == allowed
-    assert "toolConfig" not in blocked
+    assert blocked["tools"] == allowed["tools"]
+    assert blocked["toolConfig"] == TOOL_CONFIG_NONE
+    assert "toolConfig" not in allowed
+    assert {k: v for k, v in blocked.items() if k != "toolConfig"} == allowed
     empty = client.build_body(instructions="", history=[UserMessage("oi")], tools=[],
                               model=MODEL, effort="high", allow_tools=False)
     assert "tools" not in empty and "systemInstruction" not in empty
+    assert "toolConfig" not in empty
     assert list(empty) == ["contents", "generationConfig"]
 
 
@@ -710,6 +890,17 @@ def test_modelo_com_prefixo_models_nao_duplica_o_caminho(api, ws):
     (post,) = api.posts()
     assert post["path"] == STREAM_PATH
     assert post["json"]["generationConfig"]["maxOutputTokens"] == OUTPUT_LIMIT
+
+
+def test_stream_com_allow_tools_false_envia_tool_config_none(api):
+    api.responses += [answer_response("ok"), answer_response("ok")]
+    blocked_events = collect_client(new_client(), allow_tools=False)
+    collect_client(new_client(), allow_tools=True)
+    blocked, allowed = (post["json"] for post in api.posts())
+    assert blocked_events[-1].reason == StopReason.END
+    assert blocked["toolConfig"] == TOOL_CONFIG_NONE
+    assert "toolConfig" not in allowed
+    assert blocked["tools"] == allowed["tools"]
 
 
 # ── (2) raciocínio fora do texto ──
@@ -828,7 +1019,7 @@ def test_pedido_bloqueado_sem_candidatos_vira_recusa(api, ws, caplog):
     assert retries == [] and len(api.posts()) == 1
 
 
-@pytest.mark.parametrize("reason", BLOCK_REASONS)
+@pytest.mark.parametrize("reason", BLOCK_REASONS + NEW_BLOCK_REASONS)
 def test_resposta_bloqueada_vira_recusa(api, ws, caplog, reason):
     api.responses.append(stream_response(chunk([text_part("começo")], reason, usage_meta())))
     retries = []
@@ -865,6 +1056,52 @@ def test_unexpected_tool_call_tambem_e_repetido(api, ws):
     assert len(api.posts()) == 2
 
 
+# ── motivos de término novos ──
+def _malformed_response():
+    return stream_response(chunk([text_part("meio")], "MALFORMED_RESPONSE", usage_meta()))
+
+
+def test_resposta_malformada_e_repetida(api, ws):
+    api.responses += [_malformed_response(), answer_response("ok")]
+    retries = []
+    result = run(make_request(ws, on_retry=lambda a, m, w: retries.append((a, m, w))))
+    assert result.text == "ok" and retries == [(1, 3, 0)]
+    assert len(api.posts()) == 2
+
+
+def test_resposta_malformada_tem_mensagem_propria(api):
+    api.responses.append(_malformed_response())
+    with pytest.raises(TransientError) as err:
+        collect_client(new_client())
+    message = str(err.value)
+    assert "malformada" in message and "MALFORMED_RESPONSE" in message
+    assert "chamada de ferramenta inválida" not in message
+
+
+@pytest.mark.parametrize("reason", ["MISSING_THOUGHT_SIGNATURE", "TOO_MANY_TOOL_CALLS"])
+def test_motivo_definitivo_vira_erro_permanente(api, ws, caplog, reason):
+    api.responses.append(stream_response(chunk([text_part("começo")], reason, usage_meta())))
+    retries = []
+    request = make_request(ws, on_retry=lambda a, m, w: retries.append((a, m, w)))
+    err = run_error(request, PermanentError, caplog)
+    assert type(err) is PermanentError and err.retryable is False
+    assert reason in str(err)
+    assert retries == [] and len(api.posts()) == 1
+
+
+@pytest.mark.parametrize("reason, kind", [
+    ("MALFORMED_RESPONSE", TransientError), ("TOO_MANY_TOOL_CALLS", PermanentError),
+    ("OTHER", TransientError),
+])
+def test_erro_de_finish_reason_leva_o_usage(api, reason, kind):
+    api.responses.append(stream_response(
+        chunk([text_part("x")], reason, usage_meta(12, 7, cached=2, thoughts=3))))
+    with pytest.raises(kind) as err:
+        collect_client(new_client())
+    assert type(err.value) is kind
+    assert (err.value.input_tokens, err.value.output_tokens) == (12, 10)
+
+
 # ── (9) stream cortado ──
 def test_stream_sem_finish_reason_e_repetido(api, ws):
     api.responses += [stream_response(chunk([text_part("meio")])), answer_response("ok")]
@@ -881,12 +1118,23 @@ def test_stream_sem_finish_reason_e_falha_passageira(api):
     assert "terminou antes do fim" in str(err.value)
 
 
-def test_motivo_de_fim_desconhecido_vira_fim_com_log(api, caplog):
+@pytest.mark.parametrize("reason", ["MOTIVO_NOVO", "OTHER", "FINISH_REASON_UNSPECIFIED"])
+def test_motivo_de_fim_desconhecido_vira_falha_passageira(api, caplog, reason):
     caplog.set_level(logging.WARNING, logger="esteira")
-    api.responses.append(stream_response(chunk([text_part("oi")], "MOTIVO_NOVO", usage_meta())))
-    events = collect_client(new_client())
-    assert events[-1].reason == StopReason.END and events[-1].raw == [text_part("oi")]
-    assert "MOTIVO_NOVO" in caplog.text
+    api.responses.append(stream_response(chunk([text_part("oi")], reason, usage_meta())))
+    with pytest.raises(TransientError) as err:
+        collect_client(new_client())
+    assert reason in str(err.value) and "motivo inesperado" in str(err.value)
+    assert reason in caplog.text
+
+
+def test_motivo_desconhecido_e_repetido_pelo_loop(api, ws):
+    api.responses += [stream_response(chunk([text_part("meio")], "OTHER", usage_meta())),
+                      answer_response("ok")]
+    retries = []
+    result = run(make_request(ws, on_retry=lambda a, m, w: retries.append((a, m, w))))
+    assert result.text == "ok" and retries == [(1, 3, 0)]
+    assert len(api.posts()) == 2
 
 
 def test_pedacos_estranhos_nao_quebram(api):
@@ -952,6 +1200,73 @@ def test_5xx_e_repetido_e_desiste_no_maximo(api, ws, caplog):
 def test_429_com_retry_after_repete(api, ws):
     api.responses += [api_error(429, "RESOURCE_EXHAUSTED", "Quota exceeded",
                                 headers={"retry-after": "0.01"}),
+                      answer_response("ok")]
+    retries = []
+    result = run(make_request(ws, on_retry=lambda a, m, w: retries.append((a, m, w))))
+    assert result.text == "ok" and retries == [(1, 3, 0.01)]
+    assert len(api.posts()) == 2
+
+
+def test_429_com_retry_delay_no_corpo_repete(api, ws):
+    api.responses += [api_error(429, "RESOURCE_EXHAUSTED", "Quota exceeded",
+                                details=[retry_info("0.01s")]),
+                      answer_response("ok")]
+    retries = []
+    result = run(make_request(ws, on_retry=lambda a, m, w: retries.append((a, m, w))))
+    assert result.text == "ok" and retries == [(1, 3, 0.01)]
+    assert len(api.posts()) == 2
+
+
+def test_429_no_meio_do_stream_usa_retry_delay(api, ws):
+    api.responses += [stream_response(chunk([text_part("parcial")]),
+                                      {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED",
+                                                 "message": "Quota exceeded",
+                                                 "details": [retry_info("0.01s")]}}),
+                      answer_response("ok")]
+    retries = []
+    result = run(make_request(ws, on_retry=lambda a, m, w: retries.append((a, m, w))))
+    assert result.text == "ok" and retries == [(1, 3, 0.01)]
+    assert len(api.posts()) == 2
+
+
+def test_429_de_cota_zero_e_definitivo(api, ws, caplog):
+    caplog.set_level(logging.DEBUG)
+    api.responses.append(api_error(429, "RESOURCE_EXHAUSTED", f"{ZERO_QUOTA_TEXT} {KEY}",
+                                   details=[quota_failure("0")]))
+    retries = []
+    request = make_request(ws, on_retry=lambda a, m, w: retries.append((a, m, w)))
+    err = run_error(request, PermanentError, caplog)
+    assert type(err) is PermanentError and err.retryable is False
+    assert "não tem cota no plano" in str(err) and "Google AI Studio" in str(err)
+    assert retries == [] and len(api.posts()) == 1
+
+
+def test_429_de_teto_de_gasto_vira_sem_credito(api, ws, caplog):
+    api.responses.append(api_error(429, "RESOURCE_EXHAUSTED",
+                                   "Your project has exceeded its monthly spending cap."))
+    retries = []
+    request = make_request(ws, on_retry=lambda a, m, w: retries.append((a, m, w)))
+    err = run_error(request, NoCreditError, caplog)
+    assert err.retryable is False
+    assert retries == [] and len(api.posts()) == 1
+
+
+def test_402_no_meio_do_stream_vira_sem_credito(api, ws, caplog):
+    api.responses.append(stream_response(
+        chunk([text_part("parcial")]),
+        {"error": {"code": 402, "status": "RESOURCE_EXHAUSTED",
+                   "message": "Your prepayment credits are depleted."}}))
+    retries = []
+    request = make_request(ws, on_retry=lambda a, m, w: retries.append((a, m, w)))
+    err = run_error(request, NoCreditError, caplog)
+    assert "a API do Gemini falhou no meio da resposta" in str(err)
+    assert retries == [] and len(api.posts()) == 1
+
+
+def test_cota_diaria_continua_repetindo(api, ws):
+    api.responses += [api_error(429, "RESOURCE_EXHAUSTED",
+                                "Quota exceeded for metric: x, limit: 250, model: gemini-teste",
+                                details=[quota_failure("250"), retry_info("0.01s")]),
                       answer_response("ok")]
     retries = []
     result = run(make_request(ws, on_retry=lambda a, m, w: retries.append((a, m, w))))
@@ -1092,6 +1407,23 @@ def test_list_models_segue_as_paginas_e_filtra(api):
     assert api.posts() == []
 
 
+def test_list_models_esconde_modelos_que_nao_geram_texto(api):
+    api.models = [json_response(200, models_page(
+        model_entry("models/gemini-a"),
+        model_entry("models/gemini-2.5-flash-preview-tts"),
+        model_entry("models/gemini-2.5-flash-image"),
+        model_entry("models/nano-banana-pro-preview"),
+        model_entry("models/imagen-4.0-generate-001"),
+        model_entry("models/gemini-imagery", input_limit=500, output_limit=50),
+        model_entry("models/gemini-b", input_limit=100, output_limit=10)))]
+    models = asyncio.run(registry.get_provider("gemini_api").list_models(
+        ConnectionConfig("gemini_api", api_key=KEY)))
+    assert models == [ModelInfo("gemini-a", INPUT_LIMIT, OUTPUT_LIMIT),
+                      ModelInfo("gemini-imagery", 500, 50),
+                      ModelInfo("gemini-b", 100, 10)]
+    assert api.posts() == []
+
+
 def test_list_models_para_com_token_repetido(api):
     api.models = [json_response(200, models_page(model_entry("models/gemini-a"), token="mesmo"))]
     models = asyncio.run(registry.get_provider("gemini_api").list_models(
@@ -1195,6 +1527,22 @@ def test_limites_do_modelo_vem_da_lista(api, ws, monkeypatch):
     assert run(make_request(ws, warnings=avisos)).text == "ok"
     assert seen == [200_000]
     assert api.posts()[0]["json"]["generationConfig"]["maxOutputTokens"] == 4096
+    assert avisos == []
+
+
+def test_modelo_escondido_digitado_a_mao_mantem_os_limites(api, ws, monkeypatch):
+    seen = _spy_loop(monkeypatch)
+    api.models = [json_response(200, models_page(
+        model_entry("models/outro"),
+        model_entry("models/gemini-2.5-flash-image", input_limit=32768, output_limit=4096)))]
+    api.responses.append(answer_response("ok"))
+    avisos = []
+    request = make_request(ws, warnings=avisos, model="gemini-2.5-flash-image")
+    assert run(request).text == "ok"
+    assert seen == [32768]
+    (post,) = api.posts()
+    assert post["path"] == "/v1beta/models/gemini-2.5-flash-image:streamGenerateContent"
+    assert post["json"]["generationConfig"]["maxOutputTokens"] == 4096
     assert avisos == []
 
 

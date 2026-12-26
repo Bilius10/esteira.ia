@@ -64,6 +64,17 @@ EFFORT_REFUSED = ("Unsupported parameter: 'reasoning.effort' is not supported wi
                   "model.")
 MAX_OUTPUT_REFUSED = ("Unsupported parameter: 'max_output_tokens' is not supported with this "
                       "model.")
+INCLUDE_REFUSED = "Encrypted content is not supported with this model."
+ORPHAN_REASONING = ("Item 'rs_123' of type 'reasoning' was provided without its required "
+                    "following item.")
+TOO_LARGE = ("Request too large for gpt-4o in organization org-x on tokens per min (TPM): "
+             "Limit 30000, Requested 45000.")
+RATE_LIMIT_TPM = ("Rate limit reached for gpt-4o in organization org-x on tokens per min (TPM): "
+                  "Limit 30000, Used 29000, Requested 2000.")
+SPEND_CODES = ("organization_spend_limit_exceeded", "api_key_spend_limit_exceeded",
+               "organization_usage_limit_exceeded", "billing_not_active")
+POLICY_CODES = ("invalid_prompt", "bio_policy", "misalignment_policy_violation",
+                "image_content_policy_violation")
 
 
 # ── respostas roteiradas ──
@@ -359,11 +370,11 @@ def new_client(memory=None, on_warning=None):
                                    on_warning=on_warning)
 
 
-def collect_client(client, history=None, effort="medium"):
+def collect_client(client, history=None, effort="medium", allow_tools=True):
     async def go():
         stream = client.stream(instructions=SYSTEM, history=history or [UserMessage("oi")],
                                tools=tools.TOOL_SPECS, model=MODEL, effort=effort,
-                               allow_tools=True)
+                               allow_tools=allow_tools)
         return [event async for event in stream]
     return asyncio.run(go())
 
@@ -416,14 +427,29 @@ def test_esforco_so_vai_com_nivel_conhecido(effort, sent):
         assert body["reasoning"] == {"effort": sent} and body["include"] == INCLUDE
 
 
-def test_allow_tools_false_nao_envia_tool_choice():
+def test_allow_tools_false_envia_tool_choice_none():
     client = new_client()
     blocked = build_body(client, allow_tools=False)
     allowed = build_body(client, allow_tools=True)
-    assert blocked == allowed and "tool_choice" not in blocked
+    assert blocked == {**allowed, "tool_choice": "none"}
+    assert blocked["tools"] == allowed["tools"]
+    assert "tool_choice" not in allowed
+    keys = list(blocked)
+    assert keys.index("tool_choice") == keys.index("tools") + 1
     empty = client.build_body(instructions="", history=[UserMessage("oi")], tools=[],
                               model=MODEL, effort="medium", allow_tools=False)
     assert "tools" not in empty and "instructions" not in empty and "tool_choice" not in empty
+
+
+def test_stream_com_allow_tools_false_envia_tool_choice_none(api):
+    api.responses += [answer_response("ok"), answer_response("ok")]
+    blocked_events = collect_client(new_client(), allow_tools=False)
+    collect_client(new_client(), allow_tools=True)
+    blocked, allowed = (post["json"] for post in api.posts())
+    assert blocked_events[-1].reason == StopReason.END
+    assert blocked["tool_choice"] == "none"
+    assert blocked["tools"] == allowed["tools"]
+    assert "tool_choice" not in allowed
 
 
 # ── (2) chamadas paralelas ──
@@ -495,6 +521,61 @@ def test_sem_output_item_done_usa_o_output_da_resposta(api, ws):
     assert items[3]["type"] == "function_call_output" and items[3]["call_id"] == "call_1"
 
 
+def test_cortada_so_com_raciocinio_nao_reenvia_o_reasoning(api, ws):
+    api.responses += [
+        stream_response(sse_created(), sse_item_done(0, REASONING),
+                        sse_incomplete("max_output_tokens", [REASONING])),
+        answer_response("fim"),
+    ]
+    result = run(make_request(ws))
+    assert result.text == "fim"
+    posts = api.posts()
+    assert len(posts) == 2
+    assert posts[1]["json"]["input"] == [user_item("pergunta"),
+                                         user_item(loop_mod.CONTINUE_PROMPT)]
+
+
+def test_cortada_com_raciocinio_e_leitura_cortada(api, ws):
+    api.responses += [
+        stream_response(sse_created(), sse_item_done(0, REASONING),
+                        sse_item_done(1, call_item("call_2", "Read", '{"file_path": "app/ma')),
+                        sse_incomplete("max_output_tokens", [REASONING])),
+        answer_response("fim"),
+    ]
+    activities = []
+    result = run(make_request(ws), on_activity=activities.append)
+    assert result.text == "fim"
+    assert reads_of(activities) == []
+    posts = api.posts()
+    assert len(posts) == 2
+    assert posts[1]["json"]["input"] == [user_item("pergunta"),
+                                         user_item(loop_mod.CONTINUE_PROMPT)]
+
+
+def test_reasoning_sem_encrypted_content_nao_e_reenviado(api, ws):
+    plain = {"type": "reasoning", "id": "rs_2", "summary": []}
+    api.responses += [tool_response(plain, read_call("call_1", "app/main.py")),
+                      answer_response("ok")]
+    assert run(make_request(ws)).text == "ok"
+    items = api.posts()[1]["json"]["input"]
+    assert items[1] == read_call("call_1", "app/main.py")
+    assert items[2]["type"] == "function_call_output" and items[2]["call_id"] == "call_1"
+    assert all(item.get("type") != "reasoning" for item in items)
+
+
+def test_raw_mantem_reasoning_seguido_e_retira_o_orfao(api):
+    orphan = {**REASONING, "id": "rs_fim"}
+    output = [REASONING, message_item("oi"), orphan]
+    done = [chunk for index, item in enumerate(output) for chunk in sse_item_done(index, item)]
+    api.responses.append(stream_response(sse_created(), done, sse_completed(output)))
+    events = collect_client(new_client())
+    end = events[-1]
+    assert isinstance(end, StreamEnd) and end.reason == StopReason.END
+    assert end.raw == [REASONING, message_item("oi")]
+    assert json.dumps(end.raw[0], sort_keys=True, ensure_ascii=False) == json.dumps(
+        REASONING, sort_keys=True, ensure_ascii=False)
+
+
 # ── (5) incompleta por max_output_tokens ──
 def test_incompleta_pede_continuacao_e_nao_reenvia_function_call(api, ws):
     partial = message_item("parte um, ")
@@ -514,7 +595,7 @@ def test_incompleta_pede_continuacao_e_nao_reenvia_function_call(api, ws):
                                          user_item(loop_mod.CONTINUE_PROMPT)]
 
 
-# ── (6) e (7) motivos de incompleta ──
+# ── (6) e (7) motivos de incompleta, recusa e bloqueio ──
 def test_content_filter_vira_recusa(api, ws, caplog):
     api.responses.append(stream_response(sse_created(), sse_text_delta("não"),
                                          sse_incomplete("content_filter")))
@@ -531,6 +612,32 @@ def test_motivo_incompleto_desconhecido_vira_fim_com_log(api, caplog):
     events = collect_client(new_client())
     assert events[-1].reason == StopReason.END and events[-1].raw == [item]
     assert "motivo_novo" in caplog.text
+
+
+def test_parte_refusal_vira_recusa(api, ws, caplog):
+    refusal = {"type": "message", "id": "msg_1", "status": "completed", "role": "assistant",
+               "content": [{"type": "refusal", "refusal": "Não posso ajudar."}]}
+
+    def refused():
+        return stream_response(sse_created(), sse_item_done(0, refusal),
+                               sse_completed([refusal]))
+    api.responses.append(refused())
+    run_error(make_request(ws), RefusalError, caplog)
+    assert len(api.posts()) == 1
+    api.responses.append(refused())
+    events = collect_client(new_client())
+    assert isinstance(events[-1], StreamEnd) and events[-1].reason == StopReason.REFUSAL
+
+
+@pytest.mark.parametrize("code", POLICY_CODES)
+def test_bloqueio_de_politica_nao_repete(api, ws, caplog, code):
+    api.responses.append(stream_response(sse_created(),
+                                         sse_failed({"code": code, "message": "bloqueado"})))
+    retries = []
+    request = make_request(ws, on_retry=lambda a, m, w: retries.append((a, m, w)))
+    err = run_error(request, RefusalError, caplog)
+    assert err.retryable is False
+    assert retries == [] and len(api.posts()) == 1
 
 
 # ── (8) e (9) recusa do esforço ──
@@ -581,15 +688,38 @@ def test_esforco_recusado_com_nivel_aceito_citado_repete_com_ele(api, ws):
     assert avisos == [f"esforço xhigh não aceito pelo modelo {MODEL}; usando high"]
 
 
+def test_esforco_sem_nivel_abaixo_usa_o_mais_proximo_acima(api, ws, caplog):
+    caplog.set_level(logging.WARNING, logger="esteira")
+    refusal = ("Unsupported value: 'medium' is not supported with the 'gpt-5-pro' model. "
+               "Supported values are: 'high'.")
+    api.responses += [api_error(400, "invalid_request_error", refusal, code="unsupported_value",
+                                param="reasoning.effort"),
+                      answer_response("ok")]
+    avisos = []
+    request = make_request(ws, model="gpt-5-pro", effort="medium", on_warning=avisos.append)
+    assert run(request).text == "ok"
+    first, second = api.posts()
+    assert first["json"]["reasoning"] == {"effort": "medium"}
+    assert second["json"]["reasoning"] == {"effort": "high"}
+    assert second["json"]["include"] == INCLUDE
+    message = "esforço medium não aceito pelo modelo gpt-5-pro; usando high"
+    assert avisos == [message]
+    assert caplog.text.count(message) == 1
+
+
 @pytest.mark.parametrize("message, wanted, expected", [
     ("Supported values are: 'low', 'medium'.", "high", "medium"),
     ("Supported values are: 'low', 'medium', and 'high'.", "xhigh", "high"),
-    ("only 'xhigh' is supported", "high", None),
+    ("only 'xhigh' is supported", "high", "xhigh"),
     ("only 'xhigh' is supported", "max", "xhigh"),
     ("is not supported with this model", "medium", None),
     ("'low'", "low", None),
     ("'low'", "turbo", None),
     ("", "high", None),
+    ("Supported values are: 'high'.", "medium", "high"),
+    ("Supported values are: 'medium', 'high'.", "low", "medium"),
+    ("does not support 'medium'. Supported values are: 'low' and 'high'.", "medium", "low"),
+    ("'max_output_tokens' is not supported", "high", None),
 ])
 def test_nivel_aceito_na_mensagem(message, wanted, expected):
     assert openai_api._accepted_effort(message, wanted) == expected
@@ -614,6 +744,108 @@ def test_callback_de_aviso_com_erro_nao_derruba_o_agente(api, ws, caplog):
                       answer_response("ok")]
     assert run(make_request(ws, on_warning=broken)).text == "ok"
     assert "falha no aviso da etapa: RuntimeError" in caplog.text
+
+
+# ── recusa do include (raciocínio cifrado) ──
+def test_include_recusado_repete_sem_reasoning_e_lembra(api, ws, caplog):
+    caplog.set_level(logging.WARNING, logger="esteira")
+    api.responses += [api_error(400, "invalid_request_error", INCLUDE_REFUSED,
+                                code="unsupported_parameter", param="include"),
+                      read_response(), answer_response("ok")]
+    provider = openai_api.OpenAIApiProvider()
+    avisos, retries = [], []
+    request = make_request(ws, on_warning=avisos.append,
+                           on_retry=lambda a, m, w: retries.append((a, m, w)))
+    assert run(request, provider=provider).text == "ok"
+    message = f"o modelo {MODEL} não aceita o raciocínio cifrado (include); enviando sem esforço"
+    assert avisos == [message]
+    assert caplog.text.count(message) == 1
+    assert retries == []
+    assert provider._memory.efforts == {(MODEL, "medium"): None}
+    first, *others = api.posts()
+    assert first["json"]["reasoning"] == {"effort": "medium"}
+    assert first["json"]["include"] == INCLUDE
+    assert len(others) == 2
+    for post in others:
+        assert "reasoning" not in post["json"] and "include" not in post["json"]
+
+    api.responses.append(answer_response("de novo"))
+    outros = []
+    assert run(make_request(ws, on_warning=outros.append), provider=provider).text == "de novo"
+    posts = api.posts()
+    assert len(posts) == 4
+    assert "reasoning" not in posts[-1]["json"] and "include" not in posts[-1]["json"]
+    assert outros == [f"esforço medium não aceito pelo modelo {MODEL}; enviando sem esforço"]
+    assert SECRET not in caplog.text
+
+
+def test_include_recusado_sem_param_pela_mensagem(api, ws):
+    api.responses += [api_error(400, "invalid_request_error", INCLUDE_REFUSED),
+                      answer_response("ok")]
+    avisos = []
+    assert run(make_request(ws, on_warning=avisos.append)).text == "ok"
+    first, second = api.posts()
+    assert first["json"]["include"] == INCLUDE
+    assert "reasoning" not in second["json"] and "include" not in second["json"]
+    assert avisos == [
+        f"o modelo {MODEL} não aceita o raciocínio cifrado (include); enviando sem esforço"]
+
+
+def test_include_recusado_duas_vezes_e_definitivo(api, ws, caplog):
+    refusal = api_error(400, "invalid_request_error", INCLUDE_REFUSED,
+                        code="unsupported_parameter", param="include")
+    api.responses += [refusal, refusal]
+    err = run_error(make_request(ws), PermanentError, caplog)
+    assert not isinstance(err, ContextFullError)
+    assert len(api.posts()) == 2
+
+
+# ── detecção estreita da recusa do esforço ──
+def test_reasoning_orfao_recusado_nao_e_recusa_do_esforco(api, ws, caplog):
+    caplog.set_level(logging.WARNING, logger="esteira")
+    api.responses.append(api_error(400, "invalid_request_error", ORPHAN_REASONING,
+                                   param="input"))
+    provider = openai_api.OpenAIApiProvider()
+    avisos = []
+    request = make_request(ws, on_warning=avisos.append)
+    with pytest.raises(PermanentError) as raised:
+        run(request, provider=provider)
+    assert_no_key(raised.value, caplog, request, avisos)
+    assert not isinstance(raised.value, ContextFullError)
+    assert avisos == []
+    assert provider._memory.efforts == {}
+    assert len(api.posts()) == 1
+    assert "esforço" not in caplog.text
+
+
+@pytest.mark.parametrize("status, body, expected", [
+    (400, error_body("invalid_request_error", "Unsupported parameter",
+                     code="unsupported_parameter", param="reasoning"), True),
+    (400, error_body("invalid_request_error", EFFORT_REFUSED,
+                     code="unsupported_parameter", param="reasoning.effort"), True),
+    (400, error_body("invalid_request_error", INCLUDE_REFUSED,
+                     code="unsupported_parameter", param="include"), True),
+    (400, error_body("invalid_request_error", EFFORT_REFUSED), True),
+    (400, error_body("invalid_request_error", "reasoning_effort is not supported with this "
+                     "model."), True),
+    (400, error_body("invalid_request_error", INCLUDE_REFUSED), True),
+    (400, error_body("invalid_request_error", ORPHAN_REASONING, param="input"), False),
+    (400, error_body("invalid_request_error", ORPHAN_REASONING), False),
+    (400, error_body("invalid_request_error", MAX_OUTPUT_REFUSED,
+                     code="unsupported_parameter", param="max_output_tokens"), False),
+    (404, error_body("invalid_request_error", EFFORT_REFUSED, param="reasoning.effort"), False),
+    (400, error_body("invalid_request_error", "Your input exceeds the context window.",
+                     code="context_length_exceeded", param="reasoning"), False),
+])
+def test_rejects_reasoning_so_com_param_ou_mensagem_certos(status, body, expected):
+    assert openai_api._rejects_reasoning(_status_error(status, body)) is expected
+
+
+def test_reasoning_orfao_nao_e_recusa_de_arquivo():
+    for param in ("input", None):
+        err = _status_error(400, error_body("invalid_request_error", ORPHAN_REASONING,
+                                            param=param))
+        assert openai_api._rejects_file(err) is False
 
 
 # ── (10) a (13) erros HTTP ──
@@ -655,6 +887,59 @@ def test_429_de_saldo_ou_gasto_nao_repete(api, ws, caplog, error_type, code):
     assert retries == [] and len(api.posts()) == 1
 
 
+@pytest.mark.parametrize("error_type, code",
+                         [("requests", code) for code in SPEND_CODES]
+                         + [(code, None) for code in SPEND_CODES])
+def test_429_de_gasto_ou_cobranca_novos_nao_repete(api, ws, caplog, error_type, code):
+    api.responses.append(api_error(429, error_type, "limite de gasto", code=code))
+    retries = []
+    request = make_request(ws, on_retry=lambda a, m, w: retries.append((a, m, w)))
+    err = run_error(request, NoCreditError, caplog)
+    assert err.retryable is False
+    assert retries == [] and len(api.posts()) == 1
+
+
+@pytest.mark.parametrize("response", [
+    *[sse_error("limite", code=code) for code in SPEND_CODES],
+    sse_failed({"code": "billing_not_active", "message": "x"}),
+])
+def test_erro_de_gasto_no_meio_do_stream_nao_repete(api, ws, caplog, response):
+    api.responses.append(stream_response(sse_created(), response))
+    retries = []
+    request = make_request(ws, on_retry=lambda a, m, w: retries.append((a, m, w)))
+    run_error(request, NoCreditError, caplog)
+    assert retries == [] and len(api.posts()) == 1
+
+
+def test_429_request_too_large_e_definitivo(api, ws, caplog):
+    api.responses.append(api_error(429, "tokens", TOO_LARGE, code="rate_limit_exceeded",
+                                   headers={"retry-after": "0.01"}))
+    retries = []
+    request = make_request(ws, on_retry=lambda a, m, w: retries.append((a, m, w)))
+    err = run_error(request, PermanentError, caplog)
+    assert not isinstance(err, RateLimitError) and err.retryable is False
+    assert "limite de tokens por minuto" in str(err) and "outro modelo" in str(err)
+    assert retries == [] and len(api.posts()) == 1
+
+    api.responses.append(stream_response(sse_created(),
+                                         sse_error(TOO_LARGE, code="rate_limit_exceeded")))
+    retries.clear()
+    err = run_error(request, PermanentError, caplog)
+    assert not isinstance(err, RateLimitError) and err.retryable is False
+    assert "limite de tokens por minuto" in str(err) and "outro modelo" in str(err)
+    assert retries == [] and len(api.posts()) == 2
+
+
+def test_rate_limit_comum_com_tpm_continua_temporario(api, ws):
+    api.responses += [api_error(429, "tokens", RATE_LIMIT_TPM, code="rate_limit_exceeded",
+                                headers={"retry-after": "0.01"}),
+                      answer_response("ok")]
+    retries = []
+    result = run(make_request(ws, on_retry=lambda a, m, w: retries.append((a, m, w))))
+    assert result.text == "ok" and retries == [(1, 3, 0.01)]
+    assert len(api.posts()) == 2
+
+
 def test_5xx_e_corpo_nao_json_sao_repetidos(api, ws):
     api.responses += [api_error(500, "server_error", "interno"),
                       text_response(503, "<html>fora do ar</html>"),
@@ -685,6 +970,14 @@ def _status_error(status, body, headers=None):
     (429, error_body("insufficient_quota", "sem saldo"), NoCreditError),
     (429, error_body("requests", "teto", "project_spend_limit_exceeded"), NoCreditError),
     (429, error_body("requests", "saldo", "credit_balance_exhausted"), NoCreditError),
+    (429, error_body("requests", "teto", "organization_spend_limit_exceeded"), NoCreditError),
+    (429, error_body("requests", "teto", "api_key_spend_limit_exceeded"), NoCreditError),
+    (429, error_body("requests", "uso", "organization_usage_limit_exceeded"), NoCreditError),
+    (429, error_body("requests", "cobrança", "billing_not_active"), NoCreditError),
+    (429, error_body("billing_not_active", "cobrança"), NoCreditError),
+    (429, error_body("organization_spend_limit_exceeded", "teto"), NoCreditError),
+    (429, error_body("tokens", TOO_LARGE, "rate_limit_exceeded"), PermanentError),
+    (429, error_body("tokens", RATE_LIMIT_TPM, "rate_limit_exceeded"), RateLimitError),
     (500, error_body("server_error", "interno"), TransientError),
     (502, error_body("server_error", "gateway"), TransientError),
     (503, error_body("server_error", "indisponível"), TransientError),
@@ -739,6 +1032,12 @@ def test_corpo_que_nao_e_json_e_mensagem_longa():
     ({"type": "error", "code": "insufficient_quota"}, NoCreditError),
     ({"type": "error", "error": {"type": "insufficient_quota"}}, NoCreditError),
     ({"type": "error", "code": "project_spend_limit_exceeded"}, NoCreditError),
+    *[({"type": "error", "code": code, "message": "x"}, NoCreditError) for code in SPEND_CODES],
+    *[({"error": {"code": code, "message": "bloqueado"}}, RefusalError)
+      for code in POLICY_CODES],
+    ({"type": "error", "code": "rate_limit_exceeded", "message": TOO_LARGE}, PermanentError),
+    ({"type": "error", "code": "rate_limit_exceeded", "message": RATE_LIMIT_TPM},
+     RateLimitError),
     ({"type": "error", "code": "invalid_api_key"}, AuthError),
     ({"type": "error", "error": {"type": "authentication_error"}}, AuthError),
     ({"type": "error", "error": {"type": "permission_error"}}, AuthError),
@@ -904,7 +1203,7 @@ def test_pdf_vai_como_input_file_e_outro_binario_como_nota(caplog):
     outputs = [item["output"] for item in items if item.get("type") == "function_call_output"]
     assert outputs[0] == [{"type": "input_text", "text": pdf.text},
                           {"type": "input_file", "filename": "arquivo.pdf",
-                           "file_data": b64(b"%PDF-1.4")}]
+                           "file_data": "data:application/pdf;base64," + b64(b"%PDF-1.4")}]
     assert outputs[1] == [{"type": "input_image",
                            "image_url": "data:image/png;base64," + b64(b"\x89PNG"),
                            "detail": "auto"}]
@@ -1033,7 +1332,8 @@ def test_list_models_esconde_os_que_nao_servem_para_texto(api):
     ids = ["gpt-5", "text-embedding-3-large", "tts-1", "gpt-4o-mini-tts", "whisper-1",
            "dall-e-3", "gpt-image-1", "gpt-4o-realtime-preview", "gpt-4o-audio-preview",
            "omni-moderation-latest", "sora-2", "gpt-4o-transcribe", "o4-mini", "GPT-Image-Novo",
-           "gpt-4.1"]
+           "davinci-002", "babbage-002", "gpt-3.5-turbo-instruct", "gpt-3.5-turbo-instruct-0914",
+           "Davinci-002", "gpt-4.1"]
     entries = [{"id": model_id, "object": "model", "created": 1, "owned_by": "openai"}
                for model_id in ids]
     entries += [{"object": "model"}, {"id": ""}, {"id": 5}, "não é objeto"]
@@ -1052,6 +1352,8 @@ def test_filter_models_tolera_entradas_estranhas():
     assert openai_api.filter_models(None) == []
     assert openai_api.filter_models("x") == []
     assert openai_api.filter_models([{"id": "a"}, {"id": "b-embedding"}, None]) == ["a"]
+    assert openai_api.filter_models([{"id": "davinci-002"}, {"id": "x-instruct"},
+                                     {"id": "davinci-003-chat"}]) == ["davinci-003-chat"]
 
 
 def test_list_models_sem_chave_ou_recusada(api, caplog):

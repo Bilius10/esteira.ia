@@ -3,25 +3,35 @@
 * ``OpenAIClient`` (``ModelClient``): traduz instruções, histórico e ferramentas para
   ``instructions``/``input``/``tools`` de ``POST /v1/responses``, com ``stream: true`` e
   ``store: false`` (nada fica guardado no servidor: cada chamada reenvia tudo), e os eventos
-  SSE para ``TextDelta``/``ToolCall``/``StreamEnd``. Os itens completos de cada resposta
-  (``response.output_item.done`` ou ``response.output``) são a fonte da verdade e voltam à API
-  sem alteração no ``raw`` (raciocínio com ``encrypted_content`` inclusive). Cada resultado de
-  ferramenta vira um ``function_call_output`` pelo ``call_id``; imagem e PDF vão como
-  ``input_image``/``input_file``. Um 400 que recusa o esforço, o ``max_output_tokens`` ou o
-  arquivo leva a uma única nova tentativa ajustada na mesma chamada;
+  SSE para ``TextDelta``/``ToolCall``/``StreamEnd``. Com ``allow_tools=False`` e ferramentas
+  presentes vai ``tool_choice: "none"``, com a mesma lista ``tools``. Os itens completos de
+  cada resposta (``response.output_item.done`` ou ``response.output``) são a fonte da verdade
+  e voltam à API sem alteração no ``raw`` (raciocínio com ``encrypted_content`` inclusive),
+  menos o que a API não aceita de volta: ``function_call`` cortado, ``reasoning`` sem
+  ``encrypted_content`` e ``reasoning`` órfão (sem item seguinte). Cada resultado de
+  ferramenta vira um ``function_call_output`` pelo ``call_id``; imagem vai como
+  ``input_image`` e PDF como ``input_file`` com ``file_data`` em URL de dados. Um 400 que
+  recusa o esforço (ou o raciocínio cifrado do ``include``, com o mesmo fluxo), o
+  ``max_output_tokens`` ou o arquivo leva a uma única nova tentativa ajustada na mesma
+  chamada;
 * ``OpenAIApiProvider`` (``Provider``): roda o loop do harness (``LoopProvider``) com a
   chave da conexão da tarefa (``request.connection``) e janela de contexto desconhecida, testa
   a conexão e lista os modelos por ``GET /v1/models`` (sem gastar tokens), escondendo os que
-  claramente não servem para texto. Guarda entre as execuções as decisões de esforço (por
-  modelo e nível pedido) e os modelos que recusam ``max_output_tokens``. Uma chave com
-  caractere inválido vira ``AuthError`` no começo de ``run``, ``test_connection`` e
-  ``list_models``, sem nenhum pedido;
-* avisos (esforço não aceito, ``max_output_tokens`` recusado, arquivo não aceito) vão ao log do
-  servidor e, por ``request.on_warning``, ao log da etapa, uma vez por execução;
+  claramente não servem para texto ou não funcionam na Responses API. Guarda entre as
+  execuções as decisões de esforço (por modelo e nível pedido) e os modelos que recusam
+  ``max_output_tokens``. Uma chave com caractere inválido vira ``AuthError`` no começo de
+  ``run``, ``test_connection`` e ``list_models``, sem nenhum pedido;
+* avisos (esforço não aceito, raciocínio cifrado recusado, ``max_output_tokens`` recusado,
+  arquivo não aceito) vão ao log do servidor e, por ``request.on_warning``, ao log da etapa,
+  uma vez por execução;
 * ``classify_http_error``/``classify_stream_error``: traduzem as falhas da API para os tipos
-  de ``errors.py``, com limite temporário (``RateLimitError``), falta de saldo ou gasto
-  (``NoCreditError``) e contexto excedido (``ContextFullError``) sempre separados, tolerando
-  corpo que não é JSON e campos ausentes ou desconhecidos.
+  de ``errors.py``, com limite temporário (``RateLimitError``), falta de saldo, gasto ou
+  cobrança (``NoCreditError``, inclusive ``organization_spend_limit_exceeded``,
+  ``api_key_spend_limit_exceeded``, ``organization_usage_limit_exceeded`` e
+  ``billing_not_active``), pedido maior que o limite por minuto (429 "Request too large"
+  (TPM), definitivo), bloqueio de política no stream (``RefusalError``) e contexto excedido
+  (``ContextFullError``) sempre separados, tolerando corpo que não é JSON e campos ausentes
+  ou desconhecidos.
 
 A chave nunca vai para log nem para mensagem de erro: ela só vai no cabeçalho
 ``Authorization`` e o transporte limpa os corpos.
@@ -66,6 +76,7 @@ from app.pipeline.llm.errors import (
     PermanentError,
     ProviderError,
     RateLimitError,
+    RefusalError,
     TransientError,
 )
 from app.pipeline.llm.loop import LoopProvider
@@ -87,16 +98,39 @@ MODELS_PATH = "/v1/models"
 # Pedaços (minúsculos) do id de modelos que claramente não servem para texto.
 _HIDDEN_MODEL_MARKERS = ("embedding", "tts", "whisper", "transcribe", "audio", "realtime",
                          "dall-e", "gpt-image", "image", "moderation", "sora")
-# ``type``/``code`` de falta de saldo ou de teto de gasto: repetir não adianta.
+# Modelos de conclusão antigos: não funcionam na Responses API. Os ids são comparados
+# exatamente (em minúsculas); o marcador ``-instruct`` vale em qualquer posição.
+_HIDDEN_MODEL_IDS = frozenset({"davinci-002", "babbage-002"})
+_INSTRUCT_MARKER = "-instruct"
+# ``type``/``code`` de falta de saldo, de teto de gasto ou de cobrança inativa: repetir não
+# adianta.
 _NO_CREDIT_CODES = frozenset({"insufficient_quota", "credit_balance_exhausted",
-                              "project_spend_limit_exceeded"})
+                              "project_spend_limit_exceeded",
+                              "organization_spend_limit_exceeded",
+                              "api_key_spend_limit_exceeded",
+                              "organization_usage_limit_exceeded",
+                              "billing_not_active"})
+# Bloqueio de conteúdo pela política: repetir não adianta.
+_POLICY_CODES = frozenset({"invalid_prompt", "bio_policy", "misalignment_policy_violation",
+                           "image_content_policy_violation"})
 _RATE_LIMIT_CODES = frozenset({"rate_limit_exceeded", "slow_down"})
 _AUTH_CODES = frozenset({"invalid_api_key", "authentication_error", "permission_error"})
+# Pedido maior que o limite de tokens por minuto (TPM) da conta, comparado com a mensagem em
+# minúsculas. Não dá para usar "tokens per min": o "Rate limit reached for … on tokens per
+# min (TPM)" comum também traz essas palavras e precisa continuar temporário.
+_REQUEST_TOO_LARGE_MARKER = "request too large"
+_REQUEST_TOO_LARGE_MESSAGE = ("o pedido é maior que o limite de tokens por minuto (TPM) da conta "
+                              "para este modelo e repetir não resolve. Use outro modelo ou "
+                              "aumente o limite na OpenAI.")
 # Marcadores (minúsculos) de contexto excedido no ``code`` ou na mensagem.
 _CONTEXT_MARKERS = ("context_length_exceeded", "context window", "context length",
                     "maximum context")
-# Marcadores (minúsculos) das recusas que levam a uma nova tentativa ajustada.
-_REASONING_MARKERS = ("reasoning", "effort")
+# Recusa do esforço: ``param`` exato (minúsculo) ou, sem ``param``, marcadores da mensagem.
+_REASONING_PARAMS = frozenset({"reasoning", "reasoning.effort", "include"})
+_REASONING_MESSAGE_MARKERS = ("reasoning.effort", "reasoning_effort")
+# Recusa do raciocínio cifrado (``include``), comparada com a mensagem em minúsculas.
+_ENCRYPTED_REFUSED_MARKER = "encrypted content is not supported"
+# Marcadores (minúsculos) das recusas de arquivo que levam a uma nova tentativa ajustada.
 _FILE_MARKERS = ("input_image", "input_file", "image", "file", "pdf")
 _MAX_OUTPUT_FIELD = "max_output_tokens"
 # Cópia do texto do loop (``loop._context_full_message`` sem a janela conhecida).
@@ -273,16 +307,26 @@ def _is_no_credit(error_type: str, code: str) -> bool:
     return error_type in _NO_CREDIT_CODES or code in _NO_CREDIT_CODES
 
 
+def _is_request_too_large(message: str) -> bool:
+    """A mensagem é a do pedido maior que o limite por minuto ("Request too large")."""
+    return _REQUEST_TOO_LARGE_MARKER in (message or "").lower()
+
+
 def classify_http_error(err: HttpStatusError) -> ProviderError:
     """Traduz uma resposta HTTP de erro da API para o tipo de ``errors.py``.
 
     * 401/403: ``AuthError``;
-    * 429 de saldo ou gasto (``insufficient_quota``, ``credit_balance_exhausted``,
-      ``project_spend_limit_exceeded`` no type ou no code): ``NoCreditError``; os demais 429:
-      ``RateLimitError`` com o ``retry-after`` (ou ``None``);
+    * 429 de saldo, gasto ou cobrança (``insufficient_quota``, ``credit_balance_exhausted``,
+      ``project_spend_limit_exceeded``, ``organization_spend_limit_exceeded``,
+      ``api_key_spend_limit_exceeded``, ``organization_usage_limit_exceeded`` ou
+      ``billing_not_active`` no type ou no code): ``NoCreditError``;
+    * 429 "Request too large … (TPM)": o pedido sozinho passa do limite por minuto da conta,
+      então vira ``PermanentError`` com uma mensagem clara, sem repetir nem esperar;
+    * os demais 429 (inclusive o "Rate limit reached" comum): ``RateLimitError`` com o
+      ``retry-after`` (ou ``None``);
     * 5xx: ``TransientError``;
-    * 400 de contexto excedido: ``ContextFullError`` com a mensagem do loop; os demais 400:
-      ``PermanentError``;
+    * 400 de contexto excedido: ``ContextFullError`` com a mensagem do loop; os demais 400
+      (inclusive os de política de conteúdo): ``PermanentError``;
     * os outros status (4xx inclusive): ``PermanentError``.
 
     O corpo pode não ser JSON (vira a mensagem, cortada) e já chega limpo pelo transporte.
@@ -295,6 +339,9 @@ def classify_http_error(err: HttpStatusError) -> ProviderError:
     if status == 429:
         if _is_no_credit(error_type, code):
             return NoCreditError(text)
+        if _is_request_too_large(message):
+            return PermanentError(f"a API da OpenAI respondeu HTTP 429: "
+                                  f"{_REQUEST_TOO_LARGE_MESSAGE}")
         return RateLimitError(text, retry_after=_retry_after(err.headers))
     if 500 <= status <= 599:
         return TransientError(text)
@@ -306,8 +353,11 @@ def classify_http_error(err: HttpStatusError) -> ProviderError:
 def classify_stream_error(payload: Any) -> ProviderError:
     """Traduz o ``event: error`` (ou o ``response.error`` de ``response.failed``) do stream.
 
-    Contexto excedido: ``ContextFullError``; saldo ou gasto: ``NoCreditError``;
-    rate_limit_exceeded/slow_down: ``RateLimitError`` sem espera; invalid_api_key/
+    Contexto excedido: ``ContextFullError``; bloqueio de política (``invalid_prompt``,
+    ``bio_policy``, ``misalignment_policy_violation``, ``image_content_policy_violation``):
+    ``RefusalError``, sem repetir; saldo, gasto ou cobrança (os mesmos códigos do HTTP):
+    ``NoCreditError``; "Request too large" (TPM): ``PermanentError`` com a mensagem clara;
+    rate_limit_exceeded/slow_down comum: ``RateLimitError`` sem espera; invalid_api_key/
     authentication_error/permission_error: ``AuthError``; invalid_request_error:
     ``PermanentError``; tipo desconhecido ou ausente: ``TransientError``.
     """
@@ -316,8 +366,13 @@ def classify_stream_error(payload: Any) -> ProviderError:
     markers = {error_type, code} - {""}
     if _is_context_full(code, message):
         return ContextFullError(_CONTEXT_FULL_MESSAGE)
+    if markers & _POLICY_CODES:
+        return RefusalError(text)
     if _is_no_credit(error_type, code):
         return NoCreditError(text)
+    if _is_request_too_large(message):
+        return PermanentError(f"a API da OpenAI falhou no meio da resposta: "
+                              f"{_REQUEST_TOO_LARGE_MESSAGE}")
     if markers & _RATE_LIMIT_CODES:
         return RateLimitError(text, retry_after=None)
     if markers & _AUTH_CODES:
@@ -337,21 +392,49 @@ def _rejects_max_output(err: HttpStatusError) -> bool:
 
 
 def _rejects_reasoning(err: HttpStatusError) -> bool:
-    """400 que cita ``reasoning`` ou ``effort`` no ``param`` ou na mensagem.
+    """400 que recusa o esforço (``reasoning``) ou o raciocínio cifrado (``include``).
 
-    Não vale para contexto excedido nem quando o ``param`` é o ``max_output_tokens``.
+    Com ``param``, só vale quando ele é ``reasoning``, ``reasoning.effort`` ou ``include``.
+    Sem ``param``, só quando a mensagem cita ``reasoning.effort``, ``reasoning_effort`` ou o
+    conteúdo cifrado não suportado. Não vale para contexto excedido. O 400 "Item 'rs_…' of
+    type 'reasoning' was provided without its required following item" não é recusa: cita
+    "reasoning", mas é um item órfão no ``input``, e lê-lo como recusa gravaria na memória
+    uma decisão errada para as próximas tarefas.
     """
     if err.status != 400:
         return False
     _type, message, param, code = _http_parts(err)
-    if _is_context_full(code, message) or _MAX_OUTPUT_FIELD in param.lower():
+    if _is_context_full(code, message):
         return False
-    text = f"{param} {message}".lower()
-    return any(marker in text for marker in _REASONING_MARKERS)
+    name = param.strip().lower()
+    if name:
+        return name in _REASONING_PARAMS
+    low = (message or "").lower()
+    if any(marker in low for marker in _REASONING_MESSAGE_MARKERS):
+        return True
+    return _ENCRYPTED_REFUSED_MARKER in low
+
+
+def _rejects_include(err: HttpStatusError) -> bool:
+    """400 que recusa o raciocínio cifrado (``param`` ``include`` ou a mensagem do conteúdo
+    cifrado não suportado).
+
+    É tratado como recusa do esforço, sem tentar outro nível: a nova tentativa vai sem
+    ``reasoning`` e sem ``include``.
+    """
+    if err.status != 400:
+        return False
+    _type, message, param, _code = _http_parts(err)
+    return (param.strip().lower() == "include"
+            or _ENCRYPTED_REFUSED_MARKER in (message or "").lower())
 
 
 def _rejects_file(err: HttpStatusError) -> bool:
-    """400 que cita imagem, arquivo ou PDF, sem ser contexto excedido nem recusa de esforço."""
+    """400 que cita imagem, arquivo ou PDF, sem ser contexto excedido nem recusa de esforço.
+
+    O 400 do item ``reasoning`` órfão não tem marcador de arquivo ("input" sozinho não casa
+    com ``input_file``), então também não é lido como recusa de arquivo.
+    """
     if err.status != 400 or _rejects_reasoning(err):
         return False
     _type, message, param, code = _http_parts(err)
@@ -362,17 +445,25 @@ def _rejects_file(err: HttpStatusError) -> bool:
 
 
 def _accepted_effort(message: str, wanted: str) -> Optional[str]:
-    """Maior nível citado na mensagem abaixo de ``wanted``, ou ``None``.
+    """Nível citado na mensagem para a nova tentativa, ou ``None``.
 
-    O nível só conta com palavra inteira: ``high`` não casa dentro de ``xhigh``.
+    Ordem: o maior nível citado abaixo de ``wanted``; se não houver, o menor citado acima;
+    sem nenhum, ``None`` (sem reasoning). O próprio ``wanted`` é ignorado, porque a mensagem
+    costuma repetir o valor recusado. O nível só conta com palavra inteira: ``high`` não casa
+    dentro de ``xhigh`` nem ``max`` dentro de ``max_output_tokens``.
     """
     if wanted not in EFFORT_LEVELS:
         return None
     low = (message or "").lower()
-    below = EFFORT_LEVELS[:EFFORT_LEVELS.index(wanted)]
-    for candidate in reversed(below):
-        if re.search(rf"\b{re.escape(candidate)}\b", low):
-            return candidate
+    cited = [level for level in EFFORT_LEVELS
+             if level != wanted and re.search(rf"\b{re.escape(level)}\b", low)]
+    position = EFFORT_LEVELS.index(wanted)
+    below = [level for level in cited if EFFORT_LEVELS.index(level) < position]
+    if below:
+        return below[-1]
+    above = [level for level in cited if EFFORT_LEVELS.index(level) > position]
+    if above:
+        return above[0]
     return None
 
 
@@ -418,6 +509,40 @@ def _message_text(items: Sequence[dict]) -> str:
             if part.get("type") == "output_text":
                 parts.append(_text(part.get("text")))
     return "".join(parts)
+
+
+def _has_refusal(items: Sequence[dict]) -> bool:
+    """Algum item ``message`` tem uma parte ``refusal`` (recusa do modelo)?"""
+    for item in items:
+        if _dict(item).get("type") != "message":
+            continue
+        content = item.get("content")
+        for part in content if isinstance(content, list) else []:
+            if isinstance(part, dict) and part.get("type") == "refusal":
+                return True
+    return False
+
+
+def _is_reasoning(item: Any) -> bool:
+    return _dict(item).get("type") == "reasoning"
+
+
+def _resendable(raw: list) -> list:
+    """Lista nova (com os mesmos objetos, sem alterá-los) só com o que a API aceita de volta.
+
+    1) retira os itens ``reasoning`` sem ``encrypted_content`` em texto não vazio: com
+       ``store: false`` o servidor não os tem guardados;
+    2) retira do fim os ``reasoning`` que ficaram sem item seguinte (órfãos), que a API
+       recusa com 400.
+
+    Os demais itens ficam intactos e na ordem.
+    """
+    kept = [item for item in raw
+            if not (_is_reasoning(item) and not _text(item.get("encrypted_content")))]
+    end = len(kept)
+    while end and _is_reasoning(kept[end - 1]):
+        end -= 1
+    return kept[:end]
 
 
 def _parse_usage(usage: Any) -> Usage:
@@ -489,7 +614,11 @@ class _StreamState:
         return []
 
     def _reason(self, items: Sequence[dict]) -> StopReason:
+        """Motivo de parada. Numa resposta ``completed``, uma parte ``refusal`` numa mensagem
+        vira ``REFUSAL``; um ``function_call`` vira ``TOOL_USE``; senão ``END``."""
         if self.status == "completed":
+            if _has_refusal(items):
+                return StopReason.REFUSAL
             if any(item.get("type") == "function_call" for item in items):
                 return StopReason.TOOL_USE
             return StopReason.END
@@ -510,7 +639,10 @@ class _StreamState:
 
         O ``raw`` traz os itens de ``output_item.done`` na ordem dos índices, sem alteração
         (ou, sem nenhum, uma cópia de ``response.output``). Fora de ``TOOL_USE``, os
-        ``function_call`` saem do ``raw``: estão incompletos e não podem ser reenviados.
+        ``function_call`` saem do ``raw``: estão incompletos e não podem ser reenviados. Em
+        seguida, para qualquer motivo de parada, saem os ``reasoning`` sem
+        ``encrypted_content`` e os ``reasoning`` órfãos (sem item seguinte), que a API não
+        aceita de volta. Os ``ToolCall`` vêm sempre dos itens completos.
         """
         ordered = [self.items[index] for index in sorted(self.items)]
         if not ordered and isinstance(self.final_output, list):
@@ -526,6 +658,7 @@ class _StreamState:
             raw = ordered
         else:
             raw = [item for item in ordered if item.get("type") != "function_call"]
+        raw = _resendable(raw)
         if not self.text_seen:
             text = _message_text(raw)
             if text:
@@ -595,8 +728,9 @@ class OpenAIClient(ModelClient):
         """``output`` de um ``function_call_output``.
 
         Sem binário, o texto. Imagem vai como ``input_image`` (data URL) e PDF como
-        ``input_file``, depois do texto. Um tipo recusado pelo modelo nesta execução, ou outro
-        binário, vai só como texto com uma nota fixa, com aviso uma vez por tipo.
+        ``input_file`` com ``file_data`` em URL de dados (``data:application/pdf;base64,...``),
+        depois do texto. Um tipo recusado pelo modelo nesta execução, ou outro binário, vai só
+        como texto com uma nota fixa, com aviso uma vez por tipo.
         """
         result = output.result
         text = result.text if isinstance(result.text, str) else ""
@@ -627,7 +761,7 @@ class OpenAIClient(ModelClient):
                           "detail": "auto"})
         else:
             parts.append({"type": "input_file", "filename": _PDF_FILENAME,
-                          "file_data": encoded})
+                          "file_data": f"data:application/pdf;base64,{encoded}"})
         return parts
 
     def build_input(self, history: Sequence[Message]) -> list:
@@ -660,10 +794,12 @@ class OpenAIClient(ModelClient):
     def build_body(self, *, instructions: str, history: Sequence[Message],
                    tools: Sequence[Any], model: str, effort: str,
                    allow_tools: bool) -> dict:
-        """Corpo de ``POST /v1/responses``, só com os campos do anexo.
+        """Corpo de ``POST /v1/responses``.
 
-        Com nível de esforço vão ``reasoning`` e ``include`` (raciocínio cifrado); sem, nenhum
-        dos dois. ``max_output_tokens`` não vai para o modelo que já o recusou.
+        Com ferramentas e ``allow_tools=False`` vai ``tool_choice: "none"`` logo depois de
+        ``tools``, com a mesma lista; sem ferramentas o campo não vai. Com nível de esforço vão
+        ``reasoning`` e ``include`` (raciocínio cifrado); sem, nenhum dos dois.
+        ``max_output_tokens`` não vai para o modelo que já o recusou.
         """
         body: dict[str, Any] = {"model": model}
         if instructions:
@@ -673,9 +809,11 @@ class OpenAIClient(ModelClient):
                       "parameters": spec.parameters, "strict": False} for spec in tools]
         if tool_defs:
             body["tools"] = tool_defs
-        # allow_tools=False não envia tool_choice, que não consta no anexo da API: a lista de
-        # ferramentas fica igual (mantém o raciocínio válido) e, se o modelo ainda assim pedir
-        # uma leitura, o loop trata a leitura indevida.
+            # allow_tools=False envia tool_choice "none" (aceito pela Responses API, embora o
+            # anexo não o cite): o modelo para de pedir leituras. A lista tools fica igual para
+            # manter o raciocínio válido; sem ferramentas o campo não vai.
+            if not allow_tools:
+                body["tool_choice"] = "none"
         body["stream"] = True
         body["store"] = False
         if str(model) not in self.memory.no_max_output:
@@ -692,18 +830,26 @@ class OpenAIClient(ModelClient):
         """Ajusta o pedido para uma recusa conhecida; ``True`` quando vale repetir.
 
         Cada tipo de ajuste (esforço, ``max_output_tokens``, arquivo) acontece uma vez só por
-        chamada.
+        chamada. A recusa do raciocínio cifrado (``include``) segue o fluxo da recusa do
+        esforço: nova tentativa sem ``reasoning`` e sem ``include``, aviso e decisão guardada
+        no provedor, na mesma tentativa única.
         """
         if exc.status != 400:
             return False
-        if "reasoning" not in adjusted and "reasoning" in body and _rejects_reasoning(exc):
+        if ("reasoning" not in adjusted and ("reasoning" in body or "include" in body)
+                and _rejects_reasoning(exc)):
             adjusted.add("reasoning")
             requested = _normalize_effort(effort)
-            sent = _text(_dict(body.get("reasoning")).get("effort"))
-            accepted = _accepted_effort(_http_parts(exc)[1], sent)
+            if _rejects_include(exc):
+                accepted: Optional[str] = None
+                message = (f"o modelo {model} não aceita o raciocínio cifrado (include); "
+                           f"enviando sem esforço")
+            else:
+                sent = _text(_dict(body.get("reasoning")).get("effort"))
+                accepted = _accepted_effort(_http_parts(exc)[1], sent)
+                message = _effort_message(model, requested, accepted)
             self.memory.efforts[(str(model), requested)] = accepted
-            self._warn(("effort", str(model), requested, accepted),
-                       _effort_message(model, requested, accepted))
+            self._warn(("effort", str(model), requested, accepted), message)
             return True
         if ("max_output" not in adjusted and _MAX_OUTPUT_FIELD in body
                 and _rejects_max_output(exc)):
@@ -798,7 +944,11 @@ class OpenAIClient(ModelClient):
 
 # ──────────────────────────── provedor ────────────────────────────
 def filter_models(entries: Any) -> list[str]:
-    """Ids de ``data[]`` na ordem da API, sem os modelos que claramente não servem para texto."""
+    """Ids de ``data[]`` na ordem da API, sem os modelos que claramente não servem para texto.
+
+    Esconde também os modelos de conclusão antigos (``davinci-002``, ``babbage-002``, com
+    comparação exata, e os ``*-instruct``), que não funcionam na Responses API.
+    """
     ids: list[str] = []
     for entry in entries if isinstance(entries, list) else []:
         model_id = _dict(entry).get("id")
@@ -806,6 +956,8 @@ def filter_models(entries: Any) -> list[str]:
             continue
         low = model_id.lower()
         if any(marker in low for marker in _HIDDEN_MODEL_MARKERS):
+            continue
+        if low in _HIDDEN_MODEL_IDS or _INSTRUCT_MARKER in low:
             continue
         ids.append(model_id)
     return ids

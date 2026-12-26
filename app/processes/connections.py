@@ -13,10 +13,15 @@ as tarefas e migração inicial.
 * O teste rápido (``test``) chama ``Provider.test_connection`` com tempo limite e traduz as
   falhas para português (``reason_for``); o resultado fica gravado na conexão. Por defesa, a
   chave é trocada por ``****`` na mensagem antes do corte em ``_MESSAGE_MAX``.
+* A lista de modelos (``models``) marca com ``tested`` os modelos de
+  ``registry.TESTED_MODELS``; os demais só ganham um aviso na tela, nada é bloqueado.
 * A remoção é recusada (409) enquanto uma tarefa não concluída ou um repositório usa a
   conexão. Ao remover, o arquivo de chave dela é apagado antes da linha do banco: se ele não
   puder ser apagado, a remoção responde erro (500) e a conexão é mantida.
 * ``snapshot`` devolve a cópia do nome e do tipo gravada na tarefa.
+* Os erros de validação (``ConnectionsError`` com 422) dizem o campo que falhou (``field``:
+  ``kind``, ``name``, ``base_url``, ``api_key`` ou ``connection_id``), para a interface mostrar
+  a mensagem junto dele.
 
 Nunca registra em log o corpo das requisições nem a chave.
 """
@@ -65,11 +70,17 @@ _EMPTY_SNAPSHOT = {"connection_name": "", "connection_kind": ""}
 
 
 class ConnectionsError(Exception):
-    """Falha de uma operação com conexão, com o status HTTP correspondente."""
+    """Falha de uma operação com conexão, com o status HTTP correspondente.
 
-    def __init__(self, status_code: int, message: str) -> None:
+    ``field`` diz qual campo causou a falha (``kind``, ``name``, ``base_url``, ``api_key`` ou
+    ``connection_id``), para a interface mostrar a mensagem junto dele. Fica ``None`` quando a
+    falha não é de um campo (404, 409, 500 e 502).
+    """
+
+    def __init__(self, status_code: int, message: str, field: Optional[str] = None) -> None:
         super().__init__(message)
         self.status_code = status_code
+        self.field = field
 
 
 # ──────────────────────────── leitura ────────────────────────────
@@ -136,7 +147,7 @@ def get(connection_id: str) -> dict:
 
 
 def available_kinds() -> list[dict]:
-    """Tipos que podem ser cadastrados nesta versão."""
+    """Tipos que podem ser cadastrados nesta versão, com modo, uso de chave e comandos."""
     return registry.available_kinds()
 
 
@@ -144,16 +155,17 @@ def available_kinds() -> list[dict]:
 def _kind_meta(kind: str) -> dict:
     meta = registry.CONNECTION_KINDS.get(kind)
     if meta is None:
-        raise ConnectionsError(422, "Tipo de conexão desconhecido.")
+        raise ConnectionsError(422, "Tipo de conexão desconhecido.", field="kind")
     if not registry.is_available(kind):
-        raise ConnectionsError(422, f"O tipo {meta['label']} ainda não está disponível nesta versão.")
+        raise ConnectionsError(
+            422, f"O tipo {meta['label']} ainda não está disponível nesta versão.", field="kind")
     return meta
 
 
 def _clean_name(name: Optional[str]) -> str:
     cleaned = (name or "").strip()
     if not cleaned:
-        raise ConnectionsError(422, "Informe o nome da conexão.")
+        raise ConnectionsError(422, "Informe o nome da conexão.", field="name")
     return cleaned
 
 
@@ -161,10 +173,12 @@ def _clean_base_url(meta: dict, base_url: Optional[str]) -> str:
     url = (base_url or "").strip()
     if not meta.get("uses_base_url"):
         if url:
-            raise ConnectionsError(422, f"O tipo {meta['label']} não usa endereço.")
+            raise ConnectionsError(422, f"O tipo {meta['label']} não usa endereço.",
+                                   field="base_url")
         return ""
     if not url.lower().startswith(("http://", "https://")):
-        raise ConnectionsError(422, "Informe um endereço que comece com http:// ou https://.")
+        raise ConnectionsError(422, "Informe um endereço que comece com http:// ou https://.",
+                               field="base_url")
     return url
 
 
@@ -179,7 +193,7 @@ def _check_key(key: str) -> None:
     mensagem nunca leva a chave nem um pedaço dela.
     """
     if key and not is_valid_secret(key):
-        raise ConnectionsError(422, _KEY_INVALID)
+        raise ConnectionsError(422, _KEY_INVALID, field="api_key")
 
 
 def _save_key(connection_id: str, key: str) -> None:
@@ -346,7 +360,11 @@ async def test(connection_id: str) -> dict:
 
 
 async def models(connection_id: str) -> dict:
-    """Modelos da conexão: ``{models: [...], free_text}``; ``free_text`` quando a lista é vazia."""
+    """Modelos da conexão: ``{models: [...], free_text}``; ``free_text`` quando a lista é vazia.
+
+    Cada modelo traz ``name``, ``context_window``, ``max_output_tokens`` e ``tested``
+    (verdadeiro quando o nome está em ``registry.TESTED_MODELS``).
+    """
     row = _get_row(connection_id)
     key: Optional[str] = None
     try:
@@ -359,9 +377,10 @@ async def models(connection_id: str) -> dict:
     except Exception as exc:
         _log_unexpected("listar os modelos", connection_id, exc)
         raise ConnectionsError(502, _mask(reason_for(exc), key)) from None
+    tested = registry.TESTED_MODELS
     listed = [
         {"name": item.name, "context_window": item.context_window,
-         "max_output_tokens": item.max_output_tokens}
+         "max_output_tokens": item.max_output_tokens, "tested": item.name in tested}
         for item in items or []
     ]
     return {"models": listed, "free_text": not listed}
@@ -371,23 +390,23 @@ async def models(connection_id: str) -> dict:
 def snapshot(connection_id: Optional[str], strict: bool = True) -> dict:
     """Cópia do nome e do tipo da conexão para a tarefa.
 
-    Sem id, devolve campos vazios. Com um id que não existe, ``strict`` responde 422 e o
-    modo não estrito devolve campos vazios.
+    Sem id, devolve campos vazios. Com um id que não existe, ``strict`` responde 422 (campo
+    ``connection_id``) e o modo não estrito devolve campos vazios.
     """
     if not connection_id:
         return dict(_EMPTY_SNAPSHOT)
     row = database.get_connection(connection_id) if _valid_uuid(connection_id) else None
     if row is None:
         if strict:
-            raise ConnectionsError(422, _NOT_FOUND_CHOOSE)
+            raise ConnectionsError(422, _NOT_FOUND_CHOOSE, field="connection_id")
         return dict(_EMPTY_SNAPSHOT)
     return {"connection_name": row["name"], "connection_kind": row["kind"]}
 
 
 def validate_id(connection_id: str) -> None:
-    """422 se a conexão não existir."""
+    """422 (campo ``connection_id``) se a conexão não existir."""
     if not _valid_uuid(connection_id) or database.get_connection(connection_id) is None:
-        raise ConnectionsError(422, _NOT_FOUND_CHOOSE)
+        raise ConnectionsError(422, _NOT_FOUND_CHOOSE, field="connection_id")
 
 
 # ──────────────────────────── migração ────────────────────────────

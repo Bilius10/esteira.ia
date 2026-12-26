@@ -5,7 +5,7 @@ import { clickOnKeys, formatElapsed, escapeHtml, repoShortName, prLink, showToas
 import { initPlanModal, openPlanModal, closePlanModal, clearPlanDraft } from './plan-modal.js';
 import { confirmAction } from './confirm-modal.js';
 import { openEditForm } from './form.js';
-import { issueBadgesHtml } from './board.js';
+import { issueBadgesHtml, cardModelText } from './board.js';
 
 const RECONNECT_MS = 3000;
 
@@ -206,6 +206,19 @@ function issueCloseHtml() {
   return '';
 }
 
+/**
+ * "conexão · modelo" da tarefa. O detalhe traz ``model`` e ``connection_name`` no topo (run
+ * viva: ``summary()``; concluída: colunas do banco e ``run_connection_fields``); o
+ * ``task_input`` fica como reserva. Sem conexão, só o modelo.
+ */
+function runConnectionText() {
+  const input = _run.task_input || _run.outputs['task_input.json'] || {};
+  return cardModelText({
+    connection_name: _run.connection_name || input.connection_name || '',
+    model: _run.model || input.model || '',
+  });
+}
+
 /* ── Cabeçalho e ações ── */
 function runStatus() {
   if (_run.queued) return ['idle', 'na fila, aguardando vaga'];
@@ -222,6 +235,7 @@ function renderHeader() {
       <span class="status-badge ${cls}">${escapeHtml(label)}</span>
       <span id="detailElapsed">${runElapsed()}</span>
       <span>${escapeHtml(repoShortName(_run.repo_url))}</span>
+      <span class="conn-chip">${escapeHtml(runConnectionText())}</span>
       ${issueBadgesHtml(runIssue())}
       ${issueCloseHtml()}
     </div>`;

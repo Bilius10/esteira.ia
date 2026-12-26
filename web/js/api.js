@@ -1,12 +1,50 @@
 const BASE = '/api';
 
+/** Campo de um erro 422 do pydantic: o último item texto de ``loc``, sem contar 'body'. */
+function _locField(loc) {
+  if (!Array.isArray(loc)) return null;
+  const names = loc.filter(part => typeof part === 'string' && part !== 'body');
+  return names.length ? names[names.length - 1] : null;
+}
+
+/** Mensagem em português para o tipo do erro de validação do pydantic. */
+function _validationMessage(type) {
+  return type === 'missing' || type === 'string_too_short' ? 'Campo obrigatório.' : 'Valor inválido.';
+}
+
+/**
+ * Erro montado a partir do corpo da resposta. ``error.field`` diz o campo que falhou (ou
+ * ``null``); ``error.detail`` traz a mensagem do servidor e ``error.errors`` a lista
+ * ``{field, message}`` de um 422 do pydantic. ``error.status`` é o status HTTP.
+ */
+function _buildError(status, body) {
+  const detail = body ? body.detail : undefined;
+  let error;
+  if (typeof detail === 'string') {
+    error = new Error(detail);
+    error.detail = detail;
+    error.field = typeof body.field === 'string' && body.field ? body.field : null;
+  } else if (Array.isArray(detail) && detail.length) {
+    const errors = detail.map(item => ({
+      field: _locField(item && item.loc),
+      message: _validationMessage(item && item.type),
+    }));
+    error = new Error(errors[0].message);
+    error.field = errors[0].field;
+    error.errors = errors;
+  } else {
+    error = new Error(`Erro ${status} no servidor`);
+    error.field = null;
+  }
+  error.status = status;
+  return error;
+}
+
 async function _fetch(path, opts = {}) {
   const res = await fetch(BASE + path, opts);
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
-    const error = new Error(typeof body.detail === 'string' ? body.detail : `Erro ${res.status} no servidor`);
-    error.status = res.status;
-    throw error;
+    throw _buildError(res.status, body);
   }
   return res.json();
 }
@@ -131,4 +169,48 @@ export async function deleteRepo(repoId) {
 /** Busca agora as issues novas do repositório: ``{ imported, repo }``. */
 export async function syncRepo(repoId) {
   return _fetch(`/repos/${repoId}/sync`, { method: 'POST' });
+}
+
+// ── conexões de LLM ──
+
+/** Tipos que podem ser cadastrados, com modo, uso de chave e comandos: ``{ kinds }``. */
+export async function fetchConnectionKinds() {
+  return _fetch('/connections/kinds');
+}
+
+/** Conexões cadastradas, sem as chaves: ``{ connections }``. */
+export async function fetchConnections() {
+  return _fetch('/connections');
+}
+
+/** Cadastra a conexão. A chave só vai no corpo; a resposta traz só o final dela. */
+export async function createConnection(data) {
+  return _fetch('/connections', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(data),
+  });
+}
+
+/** Edita nome, endereço e chave. Sem ``api_key`` no corpo, a chave atual fica. */
+export async function updateConnection(connectionId, data) {
+  return _fetch(`/connections/${encodeURIComponent(connectionId)}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(data),
+  });
+}
+
+export async function deleteConnection(connectionId) {
+  return _fetch(`/connections/${encodeURIComponent(connectionId)}`, { method: 'DELETE' });
+}
+
+/** Teste rápido da conexão: ``{ ok, message, connection }``. */
+export async function testConnection(connectionId) {
+  return _fetch(`/connections/${encodeURIComponent(connectionId)}/test`, { method: 'POST' });
+}
+
+/** Modelos da conexão: ``{ models: [{name, context_window, tested, ...}], free_text }``. */
+export async function fetchConnectionModels(connectionId) {
+  return _fetch(`/connections/${encodeURIComponent(connectionId)}/models`);
 }

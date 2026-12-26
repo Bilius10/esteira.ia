@@ -1,10 +1,16 @@
 import * as api from './api.js';
 import { overlayOpened, dismissOverlay } from './overlay.js';
 import { openRepoCreate } from './repo-form.js';
+import { openConnectionCreate } from './connections.js';
+import { createModelCombo } from './model-combo.js';
 import { repoShortName } from './utils.js';
 
-const FIELD_IDS = ['fTitle', 'fDesc', 'fRepo', 'fBranch', 'fModel', 'fEffort', 'fRetries', 'fCheckpoint', 'fLint', 'fCogBase'];
-const EXTENSIBLE_SELECTS = new Set(['fModel', 'fEffort']);
+const FIELD_IDS = ['fTitle', 'fDesc', 'fRepo', 'fBranch', 'fConn', 'fModel', 'fEffort', 'fRetries', 'fCheckpoint', 'fLint', 'fCogBase'];
+const EXTENSIBLE_SELECTS = new Set(['fEffort']);
+
+const CONN_GONE_TASK = 'A conexão desta tarefa não existe mais. Escolha outra.';
+const CONN_NONE_TASK = 'Escolha uma conexão para esta tarefa.';
+const CONN_GONE_REPO = 'A conexão padrão deste repositório não existe mais. Escolha outra.';
 
 let _containerEl = null;
 let _editTaskId = null;
@@ -17,6 +23,10 @@ let _limits = null;          // limites de anexos do servidor (/api/health)
 let _repos = [];             // repositórios cadastrados (GET /api/repos)
 let _editIssue = null;       // issue de origem da tarefa em edição (o repositório fica bloqueado)
 let _completing = false;     // modo "Completar tarefa": importada de uma issue e ainda incompleta
+let _connections = [];       // conexões cadastradas (GET /api/connections), sem as chaves
+let _connectionsLoaded = false;
+let _modelCombo = null;      // campo Modelo (model-combo.js)
+let _comboConnId = null;     // conexão cujos modelos estão no campo Modelo
 
 export function initForm(containerEl) {
   _containerEl = containerEl;
@@ -46,21 +56,19 @@ export function initForm(containerEl) {
             <label class="field-label" for="fDesc">Descrição</label>
             <textarea id="fDesc" placeholder="Descreva o que deve ser feito..."></textarea>
           </div>
-          <div class="field-row">
-            <div class="field">
-              <label class="field-label" for="fBranch">Branch Base</label>
-              <input type="text" autocapitalize="off" id="fBranch" value="main">
-            </div>
-            <div class="field">
-              <label class="field-label" for="fModel">Modelo</label>
-              <select id="fModel">
-                <option value="default">Default</option>
-                <option value="opus">Opus</option>
-                <option value="sonnet">Sonnet</option>
-                <option value="haiku">Haiku</option>
-              </select>
-            </div>
+          <div class="field">
+            <label class="field-label" for="fBranch">Branch Base</label>
+            <input type="text" autocapitalize="off" id="fBranch" value="main">
           </div>
+          <div class="field" id="fConnField">
+            <div class="field-label-row">
+              <label class="field-label" for="fConn">Conexão</label>
+              <button type="button" class="link-btn" id="fConnNew">+ Nova conexão</button>
+            </div>
+            <select id="fConn"><option value="">Escolha uma conexão</option></select>
+            <div class="repo-empty" id="fConnEmpty" hidden>Nenhuma conexão cadastrada. <button type="button" class="link-btn" id="fConnEmptyBtn">Cadastrar conexão</button></div>
+          </div>
+          <div class="field" id="fModelField"></div>
           <div class="field-row">
             <div class="field">
               <label class="field-label" for="fEffort">Effort</label>
@@ -111,12 +119,19 @@ export function initForm(containerEl) {
     </div>
   `;
 
+  // O input do campo Modelo mantém o id fModel.
+  _modelCombo = createModelCombo(containerEl.querySelector('#fModelField'), { idPrefix: 'fModel' });
+  _modelCombo.setValue('default');
+
   containerEl.querySelector('#formClose').addEventListener('click', closeForm);
   containerEl.querySelector('#formCancel').addEventListener('click', closeForm);
   containerEl.querySelector('#formSubmit').addEventListener('click', submitForm);
   containerEl.querySelector('#fRepoNew').addEventListener('click', () => openRepoCreate());
+  containerEl.querySelector('#fConnNew').addEventListener('click', () => openConnectionCreate());
+  containerEl.querySelector('#fConnEmptyBtn').addEventListener('click', () => openConnectionCreate());
   // Só em ação do usuário: abrir uma tarefa para edição não sobrescreve os valores dela.
   containerEl.querySelector('#fRepo').addEventListener('change', _applyRepoDefaults);
+  containerEl.querySelector('#fConn').addEventListener('change', _onConnectionChange);
 
   const overlay = containerEl.querySelector('#newTaskModal');
   overlay.addEventListener('click', (e) => {
@@ -141,17 +156,27 @@ export function initForm(containerEl) {
  *
  * Com ``repoId`` (aba de repositório escolhida no quadro), o repositório já vem
  * selecionado. Se o rascunho estava sem repositório ou com outro, vale o da aba e só
- * os padrões do repositório são trocados (branch, modelo, effort, tentativas,
+ * os padrões do repositório são trocados (branch, conexão, modelo, effort, tentativas,
  * checkpoint, lint e base cognitiva); título, descrição e anexos do rascunho ficam.
  * Se o rascunho já está com esse repositório, nada muda, para não perder ajustes
- * manuais nos padrões. O modo edição nunca é afetado.
+ * manuais nos padrões. O modo edição nunca é afetado. Sem nenhuma conexão (e já com
+ * repositório), o foco vai para o botão de cadastrar conexão.
  */
 export function openForm(repoId = null) {
   _containerEl.querySelector('#newTaskModal').classList.add('open');
   _containerEl.querySelector('#fRepo').focus();
   overlayOpened(hideForm);
-  _loadRepos().then((loaded) => {
-    if (loaded && !_repos.length && _isOpen()) _containerEl.querySelector('#fRepoNew').focus();
+  const connectionsLoad = _loadConnections();
+  _loadRepos().then(async (loaded) => {
+    const connectionsLoaded = await connectionsLoad;
+    if (connectionsLoaded) _syncComboConnection();
+    if (loaded && _isOpen()) {
+      if (!_repos.length) {
+        _containerEl.querySelector('#fRepoNew').focus();
+      } else if (connectionsLoaded && !_connections.length && _editTaskId === null) {
+        _containerEl.querySelector('#fConnEmptyBtn').focus();
+      }
+    }
     if (!loaded || repoId === null || repoId === undefined) return;
     if (_editTaskId !== null || !_isOpen() || !_repoById(repoId)) return;
     const select = _containerEl.querySelector('#fRepo');
@@ -166,7 +191,8 @@ export function openForm(repoId = null) {
  * Abre o formulário em modo edição, preenchido com o ``task_input`` de uma run não iniciada.
  *
  * Numa tarefa trazida de uma issue, mostra o aviso de que o GitHub não muda e bloqueia o
- * repositório. Enquanto ela estiver incompleta, o formulário vira "Completar tarefa".
+ * repositório. Enquanto ela estiver incompleta, o formulário vira "Completar tarefa". Se a
+ * conexão da tarefa não existe mais (ou ela não tem conexão), o campo fica vazio e marcado.
  */
 export async function openEditForm(taskId, taskInput, onSaved) {
   if (_editTaskId === null) {
@@ -184,6 +210,7 @@ export async function openEditForm(taskId, taskInput, onSaved) {
     fDesc: taskInput.description ?? '',
     fRepo: String(taskInput.repo_id ?? ''),
     fBranch: taskInput.base_branch || 'main',
+    fConn: taskInput.connection_id || '',
     fModel: taskInput.model ?? 'default',
     fEffort: taskInput.effort ?? 'medium',
     fRetries: String(settings.retry_max ?? 3),
@@ -201,7 +228,7 @@ export async function openEditForm(taskId, taskInput, onSaved) {
   _containerEl.querySelector(_completing ? '#fDesc' : '#fTitle').focus();
   overlayOpened(hideForm);
 
-  await _loadRepos();
+  const [, connectionsLoaded] = await Promise.all([_loadRepos(), _loadConnections()]);
   if (_editTaskId !== taskId) return;   // o formulário foi fechado ou trocou de tarefa
   let repo = _repoById(taskInput.repo_id);
   if (!repo && taskInput.repo_url) {
@@ -213,6 +240,7 @@ export async function openEditForm(taskId, taskInput, onSaved) {
   select.value = repo ? String(repo.id) : '';
   if (_editIssue !== null) select.disabled = true;   // o reload das opções não desbloqueia
   _setRepoHint(Boolean(repo));
+  if (connectionsLoaded) _applyTaskConnection(taskInput.connection_id);
 }
 
 export function closeForm() {
@@ -225,6 +253,19 @@ export async function reloadRepos(selectId = null) {
   if (selectId === null || selectId === undefined) return;
   _containerEl.querySelector('#fRepo').value = String(selectId);
   _applyRepoDefaults();
+}
+
+/**
+ * Recarrega o select de conexões. Com ``selectId`` (conexão recém-cadastrada), escolhe essa
+ * conexão e troca a lista de modelos, como numa escolha do usuário.
+ */
+export async function reloadConnections(selectId = null) {
+  if (!_containerEl) return;
+  const loaded = await _loadConnections();
+  if (!loaded || !selectId || !_connById(selectId)) return;
+  _connSelect().value = String(selectId);
+  _clearFieldError('fConn');
+  _setComboConnection(String(selectId), false);
 }
 
 function _isOpen() {
@@ -242,6 +283,7 @@ function _leaveEditMode() {
   _containerEl.querySelectorAll('option[data-extra]').forEach(o => o.remove());
   if (_draft) _writeValues(_draft);
   _draft = null;
+  _setComboConnection(_connSelect().value || null, true);
   _pendingFiles = _draftFiles || [];
   _draftFiles = null;
   _savedAttachments = [];
@@ -291,15 +333,25 @@ function _submitLabel() {
 /** Valores crus (sem trim) dos campos, para guardar e restaurar o rascunho. */
 function _readValues() {
   const values = {};
-  for (const id of FIELD_IDS) values[id] = _containerEl.querySelector(`#${id}`).value;
+  for (const id of FIELD_IDS) {
+    values[id] = id === 'fModel' ? _modelCombo.getValue() : _containerEl.querySelector(`#${id}`).value;
+  }
   return values;
 }
 
 /** Preenche os campos só por ``.value``: dados do usuário nunca viram HTML. */
 function _writeValues(values) {
   for (const id of FIELD_IDS) {
-    const el = _containerEl.querySelector(`#${id}`);
     const value = values[id] ?? '';
+    if (id === 'fModel') {
+      _modelCombo.setValue(value);
+      continue;
+    }
+    const el = _containerEl.querySelector(`#${id}`);
+    if (id === 'fConn') {
+      _ensureConn(el, value);
+      continue;
+    }
     if (EXTENSIBLE_SELECTS.has(id)) _ensureOption(el, value);
     el.value = value;
   }
@@ -312,6 +364,11 @@ function _ensureOption(select, value) {
   option.textContent = value;
   option.dataset.extra = '1';
   select.appendChild(option);
+}
+
+/** Escolhe a conexão no select só se ela ainda existir; senão o select fica vazio. */
+function _ensureConn(select, value) {
+  select.value = _connById(value) ? String(value) : '';
 }
 
 // ── repositório ──
@@ -355,7 +412,7 @@ async function _loadRepos() {
 }
 
 /** Preenche os campos com os padrões do repositório escolhido (continuam editáveis). */
-function _applyRepoDefaults() {
+async function _applyRepoDefaults() {
   const repo = _repoById(_containerEl.querySelector('#fRepo').value);
   if (!repo) {
     _setRepoHint(false);
@@ -364,8 +421,7 @@ function _applyRepoDefaults() {
   const model = repo.model || 'default';
   const effort = repo.effort || 'medium';
   _containerEl.querySelector('#fBranch').value = repo.base_branch || 'main';
-  _ensureOption(_containerEl.querySelector('#fModel'), model);
-  _containerEl.querySelector('#fModel').value = model;
+  _modelCombo.setValue(model);
   _ensureOption(_containerEl.querySelector('#fEffort'), effort);
   _containerEl.querySelector('#fEffort').value = effort;
   _containerEl.querySelector('#fRetries').value = String(repo.retry_max ?? 3);
@@ -373,6 +429,98 @@ function _applyRepoDefaults() {
   _containerEl.querySelector('#fLint').value = String(repo.lint_enabled ?? true);
   _containerEl.querySelector('#fCogBase').value = repo.cognitive_base_url || '';
   _setRepoHint(true);
+  // A conexão padrão só é conferida com a lista de conexões carregada.
+  if (!_connectionsLoaded && !(await _loadConnections())) return;
+  if (_containerEl.querySelector('#fRepo').value !== String(repo.id)) return;   // trocou no meio
+  _applyRepoConnection(repo.connection_id);
+}
+
+// ── conexão ──
+function _connSelect() {
+  return _containerEl.querySelector('#fConn');
+}
+
+function _connById(id) {
+  if (id === null || id === undefined || id === '') return null;
+  return _connections.find(c => String(c.id) === String(id)) || null;
+}
+
+/** Troca a conexão cujos modelos aparecem no campo Modelo. */
+function _setComboConnection(id, keepValue) {
+  _comboConnId = id || null;
+  _modelCombo.setConnection(_comboConnId, { keepValue });
+}
+
+/** Garante que o campo Modelo mostra os modelos da conexão escolhida, sem mexer no valor. */
+function _syncComboConnection() {
+  const id = _connSelect().value || null;
+  if (id !== _comboConnId) _setComboConnection(id, true);
+}
+
+/** Troca de conexão feita pelo usuário: o modelo some se não estiver na lista nova. */
+function _onConnectionChange() {
+  _clearFieldError('fConn');
+  _setComboConnection(_connSelect().value || null, false);
+}
+
+/**
+ * Busca as conexões e recria as opções do select. O nome entra só por ``textContent``.
+ * Mantém a escolha atual se ela ainda existir. Devolve se deu certo.
+ */
+async function _loadConnections() {
+  let connections;
+  try {
+    ({ connections } = await api.fetchConnections());
+  } catch (e) {
+    _showFooterError(`Erro ao carregar conexões: ${e.message}`);
+    return false;
+  }
+  _connections = connections || [];
+  _connectionsLoaded = true;
+  const select = _connSelect();
+  const current = select.value;
+  const placeholder = document.createElement('option');
+  placeholder.value = '';
+  placeholder.textContent = 'Escolha uma conexão';
+  const options = _connections.map((conn) => {
+    const option = document.createElement('option');
+    option.value = String(conn.id);
+    option.textContent = conn.name + (conn.last_test && conn.last_test.ok === false ? ' (com problema)' : '');
+    return option;
+  });
+  select.replaceChildren(placeholder, ...options);
+  select.value = _connById(current) ? current : '';
+  if (current && !select.value) _setComboConnection(null, true);   // a conexão escolhida sumiu
+  const empty = _connections.length === 0;
+  select.disabled = empty;
+  _containerEl.querySelector('#fConnEmpty').hidden = !empty;
+  return true;
+}
+
+/** Conexão de uma tarefa em edição: vazia e marcada se não existir mais. */
+function _applyTaskConnection(connectionId) {
+  const select = _connSelect();
+  _clearFieldError('fConn');
+  if (connectionId && _connById(connectionId)) {
+    select.value = String(connectionId);
+  } else {
+    select.value = '';
+    _fieldError('fConn', connectionId ? CONN_GONE_TASK : CONN_NONE_TASK);
+  }
+  _setComboConnection(select.value || null, true);
+}
+
+/** Conexão padrão do repositório: vazia e marcada se não existir mais. */
+function _applyRepoConnection(connectionId) {
+  const select = _connSelect();
+  _clearFieldError('fConn');
+  if (connectionId && _connById(connectionId)) {
+    select.value = String(connectionId);
+  } else {
+    select.value = '';
+    if (connectionId) _fieldError('fConn', CONN_GONE_REPO);
+  }
+  _setComboConnection(select.value || null, true);
 }
 
 // ── anexos ──
@@ -469,7 +617,9 @@ function resetForm() {
   _containerEl.querySelector('#fRepo').value = '';
   _setRepoHint(false);
   _containerEl.querySelector('#fBranch').value = 'main';
-  _containerEl.querySelector('#fModel').value = 'default';
+  _connSelect().value = '';
+  _setComboConnection(null, true);
+  _modelCombo.setValue('default');
   _containerEl.querySelector('#fEffort').value = 'medium';
   _containerEl.querySelector('#fRetries').value = '3';
   _containerEl.querySelector('#fCheckpoint').value = 'true';
@@ -483,6 +633,24 @@ function resetForm() {
 function _clearErrors() {
   _containerEl.querySelectorAll('.field.error').forEach(f => f.classList.remove('error'));
   _containerEl.querySelectorAll('.error-msg').forEach(m => m.remove());
+}
+
+function _clearFieldError(id) {
+  const field = _containerEl.querySelector(`#${id}`).closest('.field');
+  field.classList.remove('error');
+  field.querySelectorAll('.error-msg').forEach(m => m.remove());
+}
+
+/** Mensagem junto do campo. No Modelo, ela vai logo abaixo da combobox. */
+function _fieldError(id, text) {
+  const el = _containerEl.querySelector(`#${id}`);
+  const field = el.closest('.field');
+  field.classList.add('error');
+  field.querySelectorAll('.error-msg').forEach(m => m.remove());
+  const errEl = document.createElement('div');
+  errEl.className = 'error-msg';
+  errEl.textContent = text;
+  (el.closest('.combo') || el).after(errEl);
 }
 
 function _showFooterError(text) {
@@ -503,6 +671,7 @@ function validateForm() {
     { id: 'fRepo', msg: 'Escolha um repositório' },
     { id: 'fTitle', msg: 'Título é obrigatório' },
     { id: 'fDesc', msg: 'Descrição é obrigatória' },
+    { id: 'fConn', msg: _connections.length ? 'Escolha uma conexão' : 'Cadastre uma conexão para criar a tarefa' },
   ];
   for (const f of fields) {
     const el = _containerEl.querySelector(`#${f.id}`);
@@ -512,7 +681,11 @@ function validateForm() {
       valid = false;
     }
   }
-  _containerEl.querySelector('.field.error')?.querySelector('input, textarea, select').focus();
+  // Primeiro campo com erro; sem conexões o select fica desabilitado e o foco vai ao cadastro.
+  const first = _containerEl.querySelector('.field.error');
+  const target = first?.querySelector('input, textarea, select');
+  if (target && !target.disabled) target.focus();
+  else first?.querySelector('.repo-empty button')?.focus();
   return valid;
 }
 
@@ -525,9 +698,10 @@ function collectFormData() {
     repo_id: Number(repoValue),
     repo_url: _repoById(repoValue)?.url || '',
     base_branch: _containerEl.querySelector('#fBranch').value.trim() || 'main',
-    model: _containerEl.querySelector('#fModel').value,
+    model: _modelCombo.getValue().trim() || 'default',
     effort: _containerEl.querySelector('#fEffort').value,
     cognitive_base_url: _containerEl.querySelector('#fCogBase').value.trim(),
+    connection_id: _connSelect().value,
     settings: {
       checkpoint_enabled: _containerEl.querySelector('#fCheckpoint').value === 'true',
       lint_enabled: _containerEl.querySelector('#fLint').value === 'true',
@@ -576,7 +750,10 @@ async function submitForm() {
       closeForm();
     }
   } catch (e) {
-    _showFooterError(`Erro: ${e.message}`);
+    // Erro de um campo (ex.: conexão removida no meio) aparece junto dele.
+    if (e.field === 'connection_id') _fieldError('fConn', e.message);
+    else if (e.field === 'model') _fieldError('fModel', e.message);
+    else _showFooterError(`Erro: ${e.message}`);
   } finally {
     btn.disabled = false;
     btn.textContent = _submitLabel();

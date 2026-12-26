@@ -73,6 +73,16 @@ export function issueBadgesHtml(issue) {
   return `<div class="card-issue">${badge}${labels}</div>`;
 }
 
+/**
+ * Texto "conexão · modelo" da tarefa (texto puro: quem monta HTML precisa escapar).
+ * As tarefas antigas, sem ``connection_name``, mostram só o modelo.
+ */
+export function cardModelText(run) {
+  const model = (run && run.model) || 'default';
+  const name = run && run.connection_name;
+  return name ? `${name} · ${model}` : model;
+}
+
 export function initBoard(containerEl, onCardClick) {
   _onCardClick = onCardClick;
   containerEl.innerHTML = '';
@@ -144,6 +154,7 @@ function renderCard(run) {
   const finished = run.status === 'done' || run.status === 'error';
   const incomplete = run.status === 'idle' && Boolean(run.needs_completion);
   const label = cardLabel(run);
+  const modelText = cardModelText(run);
   const el = document.createElement('div');
   el.className = `card ${run.status}${incomplete ? ' incomplete' : ''}`;
   el.dataset.taskId = taskId;
@@ -164,7 +175,7 @@ function renderCard(run) {
     ${prLink(run.pr_url, 'card-pr')}
     <div class="card-footer">
       <span class="card-time" data-started="${run.started_at || ''}">${run.started_at ? formatElapsed(run.started_at, finished ? run.ended_at : null) : ''}</span>
-      <span class="card-model">${escapeHtml(run.model || 'default')}</span>
+      <span class="card-model" title="${escapeHtml(modelText)}">${escapeHtml(modelText)}</span>
     </div>
   `;
 

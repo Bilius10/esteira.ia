@@ -3,7 +3,8 @@
   /* Alvos de toque confortáveis */
   .btn-new, .card-start-btn, .card-complete-btn, .card-pr, .action-btn, .btn-cancel, .btn-start, .btn-plan,
   .notif-badge, .detail-tab, .artifact-name, .logs-toolbar select,
-  .btn-repo, .link-btn, .repo-item .action-btn, #rVerify, .repo-issue-item, .repo-sync-toggle {
+  .btn-repo, .link-btn, .repo-item .action-btn, #rVerify, .repo-issue-item, .repo-sync-toggle,
+  .conn-item-actions .action-btn, .cmd .action-btn {
     min-height: 44px;
     font-size: 14px;
   }
@@ -42,6 +43,18 @@
   .repo-verify-row #rVerify { flex: 1 0 100%; }
   .repo-item { flex-wrap: wrap; }
   .ntd-footer #rRemove { flex: 1 0 100%; margin-right: 0; }
+
+  /* Conexões: painel, formulário e campo Modelo */
+  .conn-item-actions { width: 100%; }
+  .conn-item-actions .action-btn { flex: 1; }
+  .ntd-footer #cRemove { flex: 1 0 100%; margin-right: 0; }
+  .seg label { padding: 10px 8px; }
+  .combo input { font-size: 16px; }
+  .combo-list { max-height: 50vh; }
+
+  /* Primeiro uso: os modos empilhados */
+  .first-use { margin-top: 16px; padding: 20px 16px; }
+  .first-use .seg { grid-auto-flow: row; grid-template-columns: minmax(0, 1fr); }
 
   /* Quadro: raias empilhadas, só as que têm tarefa */
   .board { flex-direction: column; gap: 16px; padding: 12px; min-height: calc(100vh - 60px); overflow-x: visible; }

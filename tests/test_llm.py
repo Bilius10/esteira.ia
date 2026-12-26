@@ -197,7 +197,7 @@ def test_registro_devolve_o_provedor_do_claude(monkeypatch):
 def test_registro_com_tipo_desconhecido_para_com_erro_claro(kind):
     with pytest.raises(PermanentError, match="tipo de conexão desconhecido") as err:
         registry.get_provider(kind)
-    assert "Disponíveis: anthropic_api, claude_cli" in str(err.value)
+    assert "Disponíveis: anthropic_api, claude_cli, openai_api" in str(err.value)
     assert not err.value.retryable
 
 
@@ -211,10 +211,13 @@ def test_registro_lista_so_os_tipos_com_provedor():
          "uses_key": False, "install_command": "npm install -g @anthropic-ai/claude-code",
          "login_command": "claude auth login"},
         {"kind": "anthropic_api", "label": "Anthropic (API)", "mode": "api",
+         "uses_base_url": False, "uses_key": True, "install_command": "", "login_command": ""},
+        {"kind": "openai_api", "label": "OpenAI (API)", "mode": "api",
          "uses_base_url": False, "uses_key": True, "install_command": "", "login_command": ""}]
     assert registry.is_available("claude_cli") and registry.is_available(" claude_cli ")
     assert registry.is_available("anthropic_api")
-    assert not registry.is_available("openai_api") and not registry.is_available("xpto")
+    assert registry.is_available("openai_api")
+    assert not registry.is_available("gemini_api") and not registry.is_available("xpto")
     assert not registry.is_available("") and not registry.is_available(None)
 
 

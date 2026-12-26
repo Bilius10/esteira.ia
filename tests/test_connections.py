@@ -36,6 +36,8 @@ KINDS = [
      "login_command": "claude auth login"},
     {"kind": "anthropic_api", "label": "Anthropic (API)", "mode": "api", "uses_base_url": False,
      "uses_key": True, "install_command": "", "login_command": ""},
+    {"kind": "openai_api", "label": "OpenAI (API)", "mode": "api", "uses_base_url": False,
+     "uses_key": True, "install_command": "", "login_command": ""},
 ]
 
 
@@ -74,7 +76,7 @@ def test_kinds_lista_so_os_tipos_com_provedor(client):
 
 def test_kinds_nao_expoem_tipos_sem_provedor(client):
     kinds = client.get("/api/connections/kinds").json()["kinds"]
-    assert {item["kind"] for item in kinds} == {"claude_cli", "anthropic_api"}
+    assert {item["kind"] for item in kinds} == {"claude_cli", "anthropic_api", "openai_api"}
     assert {item["mode"] for item in kinds} == {"cli", "api"}
 
 
@@ -97,7 +99,7 @@ def test_criar_sem_chave(client):
 
 
 @pytest.mark.parametrize("body, fragment", [
-    ({"kind": "openai_api", "name": "OpenAI"}, "ainda não está disponível"),
+    ({"kind": "gemini_api", "name": "Gemini"}, "ainda não está disponível"),
     ({"kind": "ollama", "name": "Local", "base_url": "http://localhost:11434"},
      "ainda não está disponível"),
     ({"kind": "xpto", "name": "X"}, "Tipo de conexão desconhecido"),
@@ -113,7 +115,7 @@ def test_criar_recusa_com_mensagem_em_portugues(client, body, fragment):
     assert _key_files() == []
 
 
-@pytest.mark.parametrize("kind", ["claude_cli", "anthropic_api"])
+@pytest.mark.parametrize("kind", ["claude_cli", "anthropic_api", "openai_api"])
 @pytest.mark.parametrize("bad_key", INVALID_KEYS, ids=INVALID_IDS)
 def test_criar_recusa_chave_com_caracteres_invalidos(client, kind, bad_key):
     response = client.post("/api/connections",
@@ -162,7 +164,7 @@ def test_corpo_invalido_nao_devolve_a_chave(client):
 @pytest.mark.parametrize("method, body, field", [
     ("post", {"kind": "claude_cli", "name": "   ", "api_key": KEY}, "name"),
     ("post", {"kind": "xpto", "name": "X", "api_key": KEY}, "kind"),
-    ("post", {"kind": "openai_api", "name": "OpenAI", "api_key": KEY}, "kind"),
+    ("post", {"kind": "gemini_api", "name": "Gemini", "api_key": KEY}, "kind"),
     ("post", {"kind": "claude_cli", "name": "C", "base_url": "http://x", "api_key": KEY},
      "base_url"),
     ("post", {"kind": "claude_cli", "name": "C", "api_key": "sk-ant abc-SEGREDO"}, "api_key"),

@@ -321,7 +321,8 @@ function _setComboConnection(id, keepValue) {
 
 /**
  * Busca as conexões e recria as opções do select (nome só por ``textContent``). Mantém a
- * escolha atual se ela ainda existir. Devolve se deu certo.
+ * escolha atual se ela ainda existir; se ela sumiu, limpa a lista de modelos e o aviso (o
+ * modelo digitado fica). Devolve se deu certo.
  */
 async function _loadConnections() {
   let connections;
@@ -346,22 +347,32 @@ async function _loadConnections() {
   });
   select.replaceChildren(placeholder, ...options);
   select.value = _connById(current) ? current : '';
+  if (current && !select.value) _setComboConnection(null, true);   // a conexão escolhida sumiu: limpa a lista e o aviso
   return true;
 }
 
 /**
- * Recarrega o select de conexões. Com ``selectId`` (conexão recém-cadastrada) e o painel
- * aberto no cadastro ou na edição, escolhe essa conexão e troca a lista de modelos.
+ * Recarrega o select de conexões. Com o painel aberto no cadastro ou na edição:
+ * ``selectId`` (conexão recém-cadastrada) escolhe essa conexão e troca a lista de modelos;
+ * ``changedId`` (conexão editada ou testada) recarrega a lista de modelos só se ela é a
+ * conexão escolhida, mantendo o modelo digitado.
  */
-export async function reloadConnections(selectId = null) {
+export async function reloadConnections(selectId = null, changedId = null) {
   if (!_containerEl) return;
   const loaded = await _loadConnections();
-  if (!loaded || !selectId || !_open || (_mode !== 'create' && _mode !== 'edit')) return;
-  if (!_connById(selectId)) return;
-  _el('rConn').value = String(selectId);
-  _clearFieldError('rConn');
-  _clearFieldError('rModel');
-  _setComboConnection(String(selectId), false);
+  if (!loaded || !_open || (_mode !== 'create' && _mode !== 'edit')) return;
+  if (selectId) {
+    if (!_connById(selectId)) return;
+    _el('rConn').value = String(selectId);
+    _clearFieldError('rConn');
+    _clearFieldError('rModel');
+    _setComboConnection(String(selectId), false);
+    return;
+  }
+  if (changedId && _connById(changedId) && _el('rConn').value === String(changedId)) {
+    _clearFieldError('rModel');
+    _setComboConnection(String(changedId), true);
+  }
 }
 
 /**

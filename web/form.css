@@ -419,6 +419,11 @@
 
 #cRemove { margin-right: auto; }
 
+/* O erro do rodapé (ex.: o 409 da remoção) ocupa uma linha própria acima dos botões e quebra
+   o texto; os botões não esticam. */
+.conn-modal .ntd-footer { flex-wrap: wrap; align-items: center; }
+.conn-modal .ntd-footer .error-msg { order: -1; flex: 1 0 100%; min-width: 0; overflow-wrap: anywhere; color: var(--warn); font-size: 13px; line-height: 1.45; }
+
 .conn-item-actions .action-btn:focus-visible,
 .cmd .action-btn:focus-visible {
   outline: 2px solid var(--accent);

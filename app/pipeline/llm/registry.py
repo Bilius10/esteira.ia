@@ -23,12 +23,13 @@ DEFAULT_CONNECTION = "claude_cli"
 
 # Tipos de conexão previstos. Os que ainda não têm provedor ficam só previstos.
 # mode: 'cli' (programa oficial com a assinatura), 'api' (chave paga por uso) ou 'local'.
-# O login do CLI usa 'claude login', o mesmo comando citado nas mensagens de claude_cli.py.
+# O login do CLI usa 'claude auth login' (o CLI atual não tem 'claude login'), o mesmo comando
+# citado nas mensagens de claude_cli.py.
 CONNECTION_KINDS: dict[str, dict] = {
     "claude_cli": {"label": "Claude (CLI)", "uses_base_url": False, "mode": "cli",
                    "uses_key": False,
                    "install_command": "npm install -g @anthropic-ai/claude-code",
-                   "login_command": "claude login"},
+                   "login_command": "claude auth login"},
     "codex_cli": {"label": "Codex (CLI)", "uses_base_url": False, "mode": "cli",
                   "uses_key": False, "install_command": "", "login_command": ""},
     "anthropic_api": {"label": "Anthropic (API)", "uses_base_url": False, "mode": "api",

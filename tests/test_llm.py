@@ -85,10 +85,28 @@ def test_resultado_ausente_e_erro_definitivo():
 
 def test_cli_ausente_e_erro_definitivo(monkeypatch, tmp_path):
     monkeypatch.setattr(claude_cli, "claude_cli_path", lambda: None)
-    with pytest.raises(PermanentError, match="CLI do Claude não encontrado"):
+    with pytest.raises(PermanentError, match="CLI do Claude não encontrado") as exc:
         asyncio.run(claude_cli.run_agent_async("default", "s", "u", workspace=tmp_path))
+    assert "claude auth login" in str(exc.value) and "claude login" not in str(exc.value)
+    with pytest.raises(PermanentError, match="CLI do Claude não encontrado") as exc:
+        claude_cli._build_agent_args("default", "s", "medium")
+    assert "claude auth login" in str(exc.value) and "claude login" not in str(exc.value)
     with pytest.raises(PermanentError, match="não existe mais"):
         asyncio.run(claude_cli.run_agent_async("default", "s", "u", workspace=None))
+
+
+def test_comando_de_login_e_claude_auth_login():
+    [cli_kind] = [item for item in registry.available_kinds() if item["kind"] == "claude_cli"]
+    texts = (
+        claude_cli._NOT_INSTALLED,
+        claude_cli._NO_LOGIN,
+        cli_kind["login_command"],
+        registry.CONNECTION_KINDS["claude_cli"]["login_command"],
+    )
+    for text in texts:
+        assert "claude auth login" in text
+        assert "claude login" not in text
+    assert cli_kind["login_command"] == "claude auth login"
 
 
 # ── retry_agent_call decide pelo tipo ──
@@ -191,7 +209,7 @@ def test_registro_lista_so_os_tipos_com_provedor():
     assert registry.available_kinds() == [
         {"kind": "claude_cli", "label": "Claude (CLI)", "mode": "cli", "uses_base_url": False,
          "uses_key": False, "install_command": "npm install -g @anthropic-ai/claude-code",
-         "login_command": "claude login"},
+         "login_command": "claude auth login"},
         {"kind": "anthropic_api", "label": "Anthropic (API)", "mode": "api",
          "uses_base_url": False, "uses_key": True, "install_command": "", "login_command": ""}]
     assert registry.is_available("claude_cli") and registry.is_available(" claude_cli ")

@@ -265,15 +265,25 @@ export async function reloadRepos(selectId = null) {
 
 /**
  * Recarrega o select de conexões. Com ``selectId`` (conexão recém-cadastrada), escolhe essa
- * conexão e troca a lista de modelos, como numa escolha do usuário.
+ * conexão e troca a lista de modelos, como numa escolha do usuário. Com ``changedId``
+ * (conexão editada ou testada), recarrega a lista de modelos só se ela é a conexão escolhida,
+ * mantendo o modelo digitado; as outras conexões não recarregam a lista.
  */
-export async function reloadConnections(selectId = null) {
+export async function reloadConnections(selectId = null, changedId = null) {
   if (!_containerEl) return;
   const loaded = await _loadConnections();
-  if (!loaded || !selectId || !_connById(selectId)) return;
-  _connSelect().value = String(selectId);
-  _clearFieldError('fConn');
-  _setComboConnection(String(selectId), false);
+  if (!loaded) return;
+  if (selectId) {
+    if (!_connById(selectId)) return;
+    _connSelect().value = String(selectId);
+    _clearFieldError('fConn');
+    _setComboConnection(String(selectId), false);
+    return;
+  }
+  if (changedId && _connById(changedId) && _connSelect().value === String(changedId)) {
+    _clearFieldError('fModel');
+    _setComboConnection(String(changedId), true);
+  }
 }
 
 function _isOpen() {
@@ -463,10 +473,13 @@ function _setComboConnection(id, keepValue) {
   _modelCombo.setConnection(_comboConnId, { keepValue });
 }
 
-/** Garante que o campo Modelo mostra os modelos da conexão escolhida, sem mexer no valor. */
+/**
+ * Garante que o campo Modelo mostra os modelos da conexão escolhida, sem mexer no valor, ou
+ * tenta de novo se a última carga da lista falhou.
+ */
 function _syncComboConnection() {
   const id = _connSelect().value || null;
-  if (id !== _comboConnId) _setComboConnection(id, true);
+  if (id !== _comboConnId || (id && _modelCombo.failed())) _setComboConnection(id, true);
 }
 
 /** Troca de conexão feita pelo usuário: o modelo some se não estiver na lista nova. */

@@ -8,6 +8,13 @@
  * * ``'default'`` (o modelo padrão da conta no CLI) só fica no campo quando a conexão o
  *   oferece; nas demais ele é limpo assim que a lista chega, e o campo vazio é preenchido com
  *   ``'default'`` quando a conexão o oferece.
+ * * Quando a lista falha depois de uma troca de conexão feita pelo usuário, um ``'default'``
+ *   no campo é limpo (sem lista não dá para saber se a conexão o aceita) e o aviso pede o nome
+ *   do modelo. Os outros nomes digitados ficam.
+ * * O aviso de falha tem o formato "Não foi possível listar os modelos (motivo). Digite o nome
+ *   do modelo.", sem o ponto final do motivo vindo do servidor.
+ * * ``failed()`` diz se a última carga da conexão atual falhou, e ``reload()`` tenta de novo
+ *   com a mesma conexão, mantendo o valor.
  * * Todo texto vindo do servidor entra só por ``textContent``.
  */
 import * as api from './api.js';
@@ -22,7 +29,12 @@ const TOKENS = new Intl.NumberFormat('pt-BR');
 /**
  * Monta o campo dentro de ``fieldEl`` (um ``.field``). O input recebe o id ``idPrefix``.
  * Devolve ``{ setConnection(id, {keepValue}), setValue(v), getValue(), offers(nome), ready(),
- * focus() }``.
+ * failed(), reload(), focus() }``.
+ *
+ * ``failed()`` é verdadeiro quando há conexão e a última carga da lista dela falhou;
+ * ``reload()`` carrega de novo a lista da mesma conexão, mantendo o valor (``keepValue``).
+ * Se a lista falha depois de uma troca do usuário (``keepValue`` falso), um ``'default'`` no
+ * campo é limpo e o aviso pede o nome do modelo.
  */
 export function createModelCombo(fieldEl, { idPrefix = 'model' } = {}) {
   const listId = `${idPrefix}List`;
@@ -70,6 +82,7 @@ export function createModelCombo(fieldEl, { idPrefix = 'model' } = {}) {
   let requestSeq = 0;       // descarta respostas de pedidos antigos
   let loading = null;       // promessa da última carga da lista (ready())
   let loadError = '';       // aviso da falha ao listar os modelos
+  let failedLoad = false;   // a última carga da conexão atual falhou?
   let query = '';           // texto digitado que filtra a lista ('' = todos)
   let visible = [];         // modelos mostrados, depois do filtro
   let activeIndex = -1;     // opção ativa (navegação por teclado)
@@ -215,6 +228,7 @@ export function createModelCombo(fieldEl, { idPrefix = 'model' } = {}) {
     const target = id || null;
     connectionId = target;
     loadError = '';
+    failedLoad = false;
     models = [];
     close();
     updateHint();
@@ -224,7 +238,15 @@ export function createModelCombo(fieldEl, { idPrefix = 'model' } = {}) {
       result = await api.fetchConnectionModels(target);
     } catch (e) {
       if (seq !== requestSeq || connectionId !== target) return;
-      loadError = `Não foi possível listar os modelos (${e.message}). Digite o nome do modelo.`;
+      failedLoad = true;
+      // Sem o ponto final do motivo: a frase já termina com o próprio ponto.
+      const reason = String((e && e.message) || '').trim().replace(/[.\s]+$/, '');
+      loadError = `Não foi possível listar os modelos (${reason}). Digite o nome do modelo.`;
+      // Troca feita pelo usuário: sem lista, 'default' pode não valer nesta conexão.
+      if (!keepValue && input.value.trim() === DEFAULT_MODEL) {
+        input.value = '';
+        query = '';
+      }
       updateHint();
       return;
     }
@@ -249,6 +271,16 @@ export function createModelCombo(fieldEl, { idPrefix = 'model' } = {}) {
   /** Espera a última carga da lista de modelos (nunca falha). */
   function ready() {
     return loading || Promise.resolve();
+  }
+
+  /** A última carga da lista da conexão atual falhou? */
+  function failed() {
+    return Boolean(connectionId) && failedLoad;
+  }
+
+  /** Carrega de novo a lista da conexão atual, mantendo o valor do campo. */
+  function reload() {
+    return setConnection(connectionId, { keepValue: true });
   }
 
   function setValue(value) {
@@ -316,6 +348,8 @@ export function createModelCombo(fieldEl, { idPrefix = 'model' } = {}) {
     getValue,
     offers,
     ready,
+    failed,
+    reload,
     focus: () => input.focus(),
   };
 }

@@ -45,11 +45,14 @@ function init() {
   });
   initConnections(document.getElementById('connContainer'), {
     // Depois de cadastrar, editar, testar ou remover: recarrega os selects de conexão dos
-    // formulários (a recém-cadastrada já vem escolhida) e o bloco de primeiro uso.
+    // formulários (a recém-cadastrada já vem escolhida) e o bloco de primeiro uso. Se a
+    // conexão editada ou testada é a escolhida num formulário, a lista de modelos dela é
+    // recarregada.
     onChanged: (conn, action) => {
       const created = action === 'created' ? conn.id : null;
-      reloadConnectionsForm(created);
-      reloadConnectionsRepo(created);
+      const changed = (action === 'updated' || action === 'tested') && conn ? conn.id : null;
+      reloadConnectionsForm(created, changed);
+      reloadConnectionsRepo(created, changed);
       refreshFirstUse();
     },
   });

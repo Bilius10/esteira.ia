@@ -16,8 +16,9 @@ as tarefas e migração inicial.
 * A lista de modelos (``models``) marca com ``tested`` os modelos de
   ``registry.TESTED_MODELS``; os demais só ganham um aviso na tela, nada é bloqueado.
 * A remoção é recusada (409) enquanto uma tarefa não concluída ou um repositório usa a
-  conexão. Ao remover, o arquivo de chave dela é apagado antes da linha do banco: se ele não
-  puder ser apagado, a remoção responde erro (500) e a conexão é mantida.
+  conexão; a mensagem cita as tarefas pelo título e os repositórios pelo nome. Ao remover, o
+  arquivo de chave dela é apagado antes da linha do banco: se ele não puder ser apagado, a
+  remoção responde erro (500) e a conexão é mantida.
 * ``snapshot`` devolve a cópia do nome e do tipo gravada na tarefa.
 * Os erros de validação (``ConnectionsError`` com 422) dizem o campo que falhou (``field``:
   ``kind``, ``name``, ``base_url``, ``api_key`` ou ``connection_id``), para a interface mostrar
@@ -257,9 +258,10 @@ def update(connection_id: str, req: ConnectionUpdateRequest) -> dict:
 def remove(connection_id: str) -> None:
     """Remove a conexão; recusa (409) enquanto tarefas não concluídas ou repositórios a usam.
 
-    O arquivo de chave é apagado antes da linha do banco. Se ele não puder ser apagado,
-    responde 500 e a conexão é mantida, sem deixar uma chave órfã em disco. Nada da chave é
-    registrado em log.
+    A mensagem do 409 cita as tarefas só pelo título (sem o id interno) e os repositórios pelo
+    nome completo. O arquivo de chave é apagado antes da linha do banco. Se ele não puder ser
+    apagado, responde 500 e a conexão é mantida, sem deixar uma chave órfã em disco. Nada da
+    chave é registrado em log.
     """
     row = _get_row(connection_id)
     usage = database.connection_usage(connection_id)
@@ -267,7 +269,7 @@ def remove(connection_id: str) -> None:
         parts = []
         if usage["runs"]:
             parts.append("tarefas: " + ", ".join(
-                f"'{run['title']}' ({run['id']})" for run in usage["runs"]))
+                f"'{run['title']}'" for run in usage["runs"]))
         if usage["repos"]:
             parts.append("repositórios: " + ", ".join(repo["full_name"] for repo in usage["repos"]))
         raise ConnectionsError(

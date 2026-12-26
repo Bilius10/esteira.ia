@@ -28,7 +28,7 @@ Tudo roda de verdade, sem modo simulado. São necessários:
 | Recurso | Para quê |
 |---|---|
 | **Python 3.10+** com `pip` e `venv` | rodar o servidor |
-| **CLI do Claude** autenticado (`claude login`) | os quatro agentes |
+| **CLI do Claude** autenticado (`claude auth login`) | os quatro agentes |
 | **git** com nome e e-mail configurados | clonar, comitar e enviar a branch |
 | **gh** (GitHub CLI) autenticado (`gh auth login`) | cadastro de repositórios, push, PR, CI e reviews |
 | **Docker** | build, testes e lint do projeto |
@@ -152,7 +152,7 @@ Todas as variáveis são **opcionais** (veja [`.env.example`](.env.example)):
 
 | Variável | Padrão | Descrição |
 |---|---|---|
-| `ANTHROPIC_API_KEY` | — | Repassada ao CLI do Claude; sem ela, vale o `claude login`. |
+| `ANTHROPIC_API_KEY` | — | Repassada ao CLI do Claude; sem ela, vale o `claude auth login`. |
 | `GITHUB_TOKEN` | — | Repassado ao `gh`; sem ele, vale o `gh auth login`. |
 | `ESTEIRA_CI_POLL` | `10` | Intervalo (s) entre consultas ao PR (CI, reviews e comentários). |
 | `ESTEIRA_ISSUE_SYNC_INTERVAL` | `300` | Intervalo (s) entre as buscas automáticas de issues novas, só nos repositórios com 'Continuar trazendo issues novas' ligado (mínimo 30). |

@@ -33,7 +33,7 @@ INVALID_IDS = ["quebra", "espaco", "acento", "controle", "tab"]
 KINDS = [
     {"kind": "claude_cli", "label": "Claude (CLI)", "mode": "cli", "uses_base_url": False,
      "uses_key": False, "install_command": "npm install -g @anthropic-ai/claude-code",
-     "login_command": "claude login"},
+     "login_command": "claude auth login"},
     {"kind": "anthropic_api", "label": "Anthropic (API)", "mode": "api", "uses_base_url": False,
      "uses_key": True, "install_command": "", "login_command": ""},
 ]
@@ -304,7 +304,7 @@ def test_testar_grava_o_resultado(client, monkeypatch):
     assert ok["ok"] is True and ok["message"] == ""
     assert ok["connection"]["last_test"]["ok"] is True and ok["connection"]["last_test"]["at"]
 
-    reason = "CLI do Claude sem login. Rode claude login (ou defina ANTHROPIC_API_KEY)."
+    reason = "CLI do Claude sem login. Rode claude auth login (ou defina ANTHROPIC_API_KEY)."
     monkeypatch.setattr(ViaRunAgent, "test_result", ConnectionTestResult(False, reason))
     failed = client.post(f"/api/connections/{cid}/test").json()
     assert failed["ok"] is False and failed["message"] == reason
@@ -427,7 +427,11 @@ def test_remover_recusa_em_uso_e_apaga_so_a_chave_dela(client):
     run_id = client.post("/api/runs", json={**NEW_RUN, "connection_id": cid}).json()["task_id"]
     busy = client.delete(f"/api/connections/{cid}")
     assert busy.status_code == 409
-    assert "'Tarefa que usa'" in busy.json()["detail"] and run_id in busy.json()["detail"]
+    detail = busy.json()["detail"]
+    assert "'Tarefa que usa'" in detail
+    assert run_id not in detail
+    assert "está em uso" in detail
+    assert "field" not in busy.json()
 
     database.update_run_status(run_id, "done")       # tarefa concluída não bloqueia
     repo = database.create_repo({**REPO, "connection_id": cid})

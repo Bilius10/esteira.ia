@@ -8,6 +8,9 @@
  *   recebe o valor salvo, é limpo depois de salvar e ao fechar o painel, e a chave nunca é
  *   guardada em variável de módulo nem colocada em atributo.
  * * Depois de salvar, a conexão é testada. Dá para salvar mesmo com o teste falhando.
+ * * O botão "Testar conexão" do formulário testa a conexão gravada, sem salvar, na edição.
+ *   No cadastro, a API só testa conexões já gravadas: ele salva, testa e continua no
+ *   formulário (agora em edição), com o resultado ao lado.
  * * Todo nome, rótulo e mensagem vindo do servidor entra só por ``textContent`` ou
  *   ``.value``; só as notas fixas deste arquivo usam ``innerHTML``.
  */
@@ -37,8 +40,14 @@ const NOTES = {
 };
 const EDIT_NOTE = 'Dá para salvar mesmo com falha no teste. As tarefas desta conexão só iniciam depois que ela funcionar.';
 const SAVED_BUT_FAILED = 'Conexão salva, mas o teste falhou. Corrija e salve de novo, ou feche para manter assim.';
+const TESTED_SAVED_CONFIG = 'O teste usou a configuração salva. Salve para testar a nova chave ou o novo endereço.';
 const KEY_HINT_CREATE = 'Fica em um arquivo protegido neste computador, fora do banco e do repositório. Depois de salva, só os 4 últimos caracteres aparecem.';
 const KEY_HINT_EDIT = 'A chave salva nunca volta para a tela. Para trocar, cole a nova.';
+const TEST_LABEL = 'Testar conexão';
+const TEST_TITLE_CREATE = 'Salva a conexão e faz o teste';
+const TEST_TITLE_EDIT = 'Testa a conexão salva, sem salvar as mudanças';
+const OK_NOW = 'Funcionando · testada agora';
+const FAIL_DEFAULT = 'Falha ao testar a conexão.';
 
 // Campo do erro devolvido pela API -> input do formulário.
 const FIELD_INPUTS = { name: 'cName', api_key: 'cKey', base_url: 'cBaseUrl', kind: 'cKind' };
@@ -95,7 +104,10 @@ export function initConnections(containerEl, { onChanged } = {}) {
               <input type="url" id="cBaseUrl" autocapitalize="off" spellcheck="false" placeholder="http://localhost:11434">
             </div>
             <ol class="steps-cli" id="cSteps" hidden></ol>
-            <div class="test-row"><span class="conn-state" id="cState" role="status"></span></div>
+            <div class="test-row">
+              <button type="button" class="action-btn" id="cTest">${TEST_LABEL}</button>
+              <span class="conn-state" id="cState" role="status"></span>
+            </div>
             <p class="note" id="cWarn" role="alert" hidden></p>
             <p class="note" id="cNote" hidden></p>
             <p class="note" id="cEditNote" hidden>${EDIT_NOTE}</p>
@@ -119,6 +131,7 @@ export function initConnections(containerEl, { onChanged } = {}) {
   _el('connListNew').addEventListener('click', () => openConnectionCreate());
   _el('cKind').addEventListener('change', _applyKind);
   _el('cSubmit').addEventListener('click', _submit);
+  _el('cTest').addEventListener('click', _onTestClick);
   _el('cRemove').addEventListener('click', _remove);
   for (const id of ['cName', 'cKey', 'cBaseUrl']) {
     _el(id).addEventListener('keydown', (e) => {
@@ -173,6 +186,29 @@ function _resetSubmit() {
   btn.textContent = _submitLabel();
 }
 
+function _resetTestButton() {
+  const btn = _el('cTest');
+  btn.disabled = false;
+  btn.textContent = TEST_LABEL;
+  btn.title = _view === 'edit' ? TEST_TITLE_EDIT : TEST_TITLE_CREATE;
+}
+
+function _resetButtons() {
+  _resetSubmit();
+  _resetTestButton();
+}
+
+/** Salvar e testar não rodam juntos: os dois botões ficam desabilitados durante a ação. */
+function _setBusy(activeBtn, text) {
+  _el('cSubmit').disabled = true;
+  _el('cTest').disabled = true;
+  activeBtn.textContent = text;
+}
+
+function _isBusy() {
+  return _el('cSubmit').disabled || _el('cTest').disabled;
+}
+
 // ── mensagens ──
 function _clearErrors() {
   _containerEl.querySelectorAll('.field.error').forEach(f => f.classList.remove('error'));
@@ -224,6 +260,12 @@ function _setWarning(text) {
   const el = _el('cWarn');
   el.textContent = text;
   el.hidden = !text;
+}
+
+/** Resultado de um teste feito no formulário, ao lado do botão. */
+function _showTestResult(result) {
+  if (result.ok) _setState(OK_NOW, 'ok');
+  else _setState(result.message || FAIL_DEFAULT, 'err');
 }
 
 // ── tipos ──
@@ -387,6 +429,7 @@ function _resetForm() {
   _clearErrors();
   _setWarning('');
   _setState('', '');
+  _resetButtons();
   _el('cName').value = '';
   _el('cKey').value = '';
   _el('cBaseUrl').value = '';
@@ -514,6 +557,7 @@ function _applyKind() {
   _el('cKeyHint').textContent = editing ? KEY_HINT_EDIT : KEY_HINT_CREATE;
   _el('cKeyField').hidden = !(meta && meta.uses_key);
   _el('cBaseUrlField').hidden = !(meta && meta.uses_base_url);
+  _el('cTest').title = editing ? TEST_TITLE_EDIT : TEST_TITLE_CREATE;
   _renderCliSteps(meta);
   const note = meta ? NOTES[meta.mode] || '' : '';
   _el('cNote').innerHTML = note;   // texto fixo deste arquivo
@@ -585,14 +629,62 @@ export async function openConnectionEdit(conn) {
   _el('cName').focus();
 }
 
+// ── testar pelo formulário ──
+function _onTestClick() {
+  if (_view === 'edit' && _conn) _testSaved();
+  else if (_view === 'create') _save({ stay: true });   // a API só testa conexões gravadas
+}
+
+/** Há chave nova ou endereço diferente ainda não salvos? O teste usa só o que está gravado. */
+function _hasUnsavedConfig(conn) {
+  const meta = _currentMeta();
+  if (!meta) return false;
+  if (meta.uses_key && _el('cKey').value.trim()) return true;
+  return Boolean(meta.uses_base_url && _el('cBaseUrl').value.trim() !== (conn.base_url || ''));
+}
+
+/** Edição: testa a conexão gravada, sem salvar, e mostra o resultado ao lado do botão. */
+async function _testSaved() {
+  const conn = _conn;
+  if (!conn || _isBusy()) return;
+  _clearErrors();
+  _setWarning('');
+  const unsaved = _hasUnsavedConfig(conn);
+  const seq = _seq;
+  _setBusy(_el('cTest'), 'Testando...');
+  _setState('Testando a conexão...', '');
+  let result;
+  try {
+    result = await api.testConnection(conn.id);
+  } catch (e) {
+    result = { ok: false, message: e.message, connection: null };
+  }
+  if (result.connection) _onChanged?.(result.connection, 'tested');
+  if (seq !== _seq) return;   // outra tela foi aberta: ela já reiniciou os botões
+  _resetButtons();
+  if (result.connection) _conn = result.connection;
+  _showTestResult(result);
+  if (unsaved) _setWarning(TESTED_SAVED_CONFIG);
+}
+
 // ── salvar ──
 async function _submit() {
+  await _save({ stay: false });
+}
+
+/**
+ * Salva (POST no cadastro, PUT na edição) e testa a conexão gravada.
+ *
+ * Com ``stay`` falso (botão Salvar), o teste ok fecha o formulário; com ``stay`` verdadeiro
+ * (botão "Testar conexão" no cadastro), o formulário continua aberto, em edição, com o
+ * resultado ao lado do botão. O teste com falha sempre deixa o formulário aberto.
+ */
+async function _save({ stay }) {
   _clearErrors();
   _setWarning('');
   const editing = _view === 'edit' ? _conn : null;
   if (_view !== 'create' && !editing) return;
-  const btn = _el('cSubmit');
-  if (btn.disabled) return;
+  if (_isBusy()) return;
   const meta = _currentMeta();
   if (!meta) {
     _showFooterError('Escolha o tipo de conexão.');
@@ -613,8 +705,8 @@ async function _submit() {
   if (meta.uses_key && keyInput.value.trim()) body.api_key = keyInput.value.trim();
 
   const seq = _seq;
-  btn.disabled = true;
-  btn.textContent = 'Salvando...';
+  const activeBtn = stay ? _el('cTest') : _el('cSubmit');
+  _setBusy(activeBtn, 'Salvando...');
   let saved;
   try {
     saved = editing
@@ -622,7 +714,7 @@ async function _submit() {
       : await api.createConnection(body);
   } catch (e) {
     if (seq === _seq) _showApiError(e);
-    _resetSubmit();
+    _resetButtons();
     return;
   } finally {
     delete body.api_key;
@@ -630,7 +722,7 @@ async function _submit() {
   if (seq === _seq) {
     keyInput.value = '';
     _setState('Testando a conexão...', '');
-    btn.textContent = 'Testando...';
+    activeBtn.textContent = 'Testando...';
   }
 
   let result;
@@ -641,23 +733,28 @@ async function _submit() {
   }
   const conn = result.connection || saved;
   _onChanged?.(conn, editing ? 'updated' : 'created');
-  _resetSubmit();
+  _resetButtons();
   if (seq !== _seq) return;   // painel fechado ou em outra tela: só avisa quem usa as conexões
 
-  if (result.ok) {
+  if (result.ok && !stay) {
     showToast('Conexão salva e funcionando');
     if (_fromList) openConnectionList();
     else close();
     return;
   }
-  // Teste com falha: fica no formulário, agora editando a conexão gravada.
+  // Fica no formulário, agora editando a conexão gravada.
   _conn = conn;
   if (_view !== 'edit') _show('edit');
   _fillEdit(conn);
-  _resetSubmit();
-  _setState(result.message || 'Falha ao testar a conexão.', 'err');
-  _setWarning(SAVED_BUT_FAILED);
-  _el('cName').focus();
+  _resetButtons();
+  _showTestResult(result);
+  if (result.ok) {
+    showToast('Conexão salva e funcionando');
+    _el('cTest').focus();
+  } else {
+    _setWarning(SAVED_BUT_FAILED);
+    _el('cName').focus();
+  }
 }
 
 // ── remover ──

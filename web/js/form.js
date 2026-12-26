@@ -11,6 +11,9 @@ const EXTENSIBLE_SELECTS = new Set(['fEffort']);
 const CONN_GONE_TASK = 'A conexão desta tarefa não existe mais. Escolha outra.';
 const CONN_NONE_TASK = 'Escolha uma conexão para esta tarefa.';
 const CONN_GONE_REPO = 'A conexão padrão deste repositório não existe mais. Escolha outra.';
+const MODEL_REQUIRED = 'Escolha ou digite o modelo';
+// Modelo padrão da conta no CLI: só vale quando a conexão o oferece na lista de modelos.
+const DEFAULT_MODEL = 'default';
 
 let _containerEl = null;
 let _editTaskId = null;
@@ -119,9 +122,13 @@ export function initForm(containerEl) {
     </div>
   `;
 
-  // O input do campo Modelo mantém o id fModel.
+  // O input do campo Modelo mantém o id fModel. Começa vazio: 'default' só entra quando a
+  // conexão escolhida o oferece.
   _modelCombo = createModelCombo(containerEl.querySelector('#fModelField'), { idPrefix: 'fModel' });
-  _modelCombo.setValue('default');
+  _modelCombo.setValue('');
+  const modelInput = containerEl.querySelector('#fModel');
+  modelInput.addEventListener('input', () => _clearFieldError('fModel'));
+  modelInput.addEventListener('change', () => _clearFieldError('fModel'));
 
   containerEl.querySelector('#formClose').addEventListener('click', closeForm);
   containerEl.querySelector('#formCancel').addEventListener('click', closeForm);
@@ -193,6 +200,7 @@ export function openForm(repoId = null) {
  * Numa tarefa trazida de uma issue, mostra o aviso de que o GitHub não muda e bloqueia o
  * repositório. Enquanto ela estiver incompleta, o formulário vira "Completar tarefa". Se a
  * conexão da tarefa não existe mais (ou ela não tem conexão), o campo fica vazio e marcado.
+ * Um modelo ``'default'`` some quando a conexão da tarefa não o oferece.
  */
 export async function openEditForm(taskId, taskInput, onSaved) {
   if (_editTaskId === null) {
@@ -211,7 +219,7 @@ export async function openEditForm(taskId, taskInput, onSaved) {
     fRepo: String(taskInput.repo_id ?? ''),
     fBranch: taskInput.base_branch || 'main',
     fConn: taskInput.connection_id || '',
-    fModel: taskInput.model ?? 'default',
+    fModel: taskInput.model ?? DEFAULT_MODEL,
     fEffort: taskInput.effort ?? 'medium',
     fRetries: String(settings.retry_max ?? 3),
     fCheckpoint: String(settings.checkpoint_enabled ?? true),
@@ -411,17 +419,21 @@ async function _loadRepos() {
   return true;
 }
 
-/** Preenche os campos com os padrões do repositório escolhido (continuam editáveis). */
+/**
+ * Preenche os campos com os padrões do repositório escolhido (continuam editáveis). O modelo
+ * padrão ``'default'`` some quando a conexão padrão não o oferece (ver model-combo.js).
+ */
 async function _applyRepoDefaults() {
   const repo = _repoById(_containerEl.querySelector('#fRepo').value);
   if (!repo) {
     _setRepoHint(false);
     return;
   }
-  const model = repo.model || 'default';
+  const model = repo.model || DEFAULT_MODEL;
   const effort = repo.effort || 'medium';
   _containerEl.querySelector('#fBranch').value = repo.base_branch || 'main';
   _modelCombo.setValue(model);
+  _clearFieldError('fModel');
   _ensureOption(_containerEl.querySelector('#fEffort'), effort);
   _containerEl.querySelector('#fEffort').value = effort;
   _containerEl.querySelector('#fRetries').value = String(repo.retry_max ?? 3);
@@ -460,6 +472,7 @@ function _syncComboConnection() {
 /** Troca de conexão feita pelo usuário: o modelo some se não estiver na lista nova. */
 function _onConnectionChange() {
   _clearFieldError('fConn');
+  _clearFieldError('fModel');
   _setComboConnection(_connSelect().value || null, false);
 }
 
@@ -521,6 +534,16 @@ function _applyRepoConnection(connectionId) {
     if (connectionId) _fieldError('fConn', CONN_GONE_REPO);
   }
   _setComboConnection(select.value || null, true);
+}
+
+/**
+ * Modelo a enviar: o digitado ou escolhido; vazio só vale como ``'default'`` quando a conexão
+ * escolhida oferece esse modelo (CLI). Devolve '' quando falta o modelo.
+ */
+function _resolvedModel() {
+  const value = _modelCombo.getValue().trim();
+  if (value) return value;
+  return _modelCombo.offers(DEFAULT_MODEL) ? DEFAULT_MODEL : '';
 }
 
 // ── anexos ──
@@ -619,7 +642,7 @@ function resetForm() {
   _containerEl.querySelector('#fBranch').value = 'main';
   _connSelect().value = '';
   _setComboConnection(null, true);
-  _modelCombo.setValue('default');
+  _modelCombo.setValue('');
   _containerEl.querySelector('#fEffort').value = 'medium';
   _containerEl.querySelector('#fRetries').value = '3';
   _containerEl.querySelector('#fCheckpoint').value = 'true';
@@ -681,6 +704,12 @@ function validateForm() {
       valid = false;
     }
   }
+  // Modelo: obrigatório com a conexão escolhida. Vazio só vale quando ela oferece 'default'
+  // (CLI); numa conexão por API, 'default' seria recusado pelo provedor na execução.
+  if (_connSelect().value && !_resolvedModel()) {
+    _fieldError('fModel', MODEL_REQUIRED);
+    valid = false;
+  }
   // Primeiro campo com erro; sem conexões o select fica desabilitado e o foco vai ao cadastro.
   const first = _containerEl.querySelector('.field.error');
   const target = first?.querySelector('input, textarea, select');
@@ -698,7 +727,7 @@ function collectFormData() {
     repo_id: Number(repoValue),
     repo_url: _repoById(repoValue)?.url || '',
     base_branch: _containerEl.querySelector('#fBranch').value.trim() || 'main',
-    model: _modelCombo.getValue().trim() || 'default',
+    model: _resolvedModel(),
     effort: _containerEl.querySelector('#fEffort').value,
     cognitive_base_url: _containerEl.querySelector('#fCogBase').value.trim(),
     connection_id: _connSelect().value,
@@ -711,12 +740,22 @@ function collectFormData() {
 }
 
 async function submitForm() {
+  const btn = _containerEl.querySelector('#formSubmit');
+  if (btn.disabled) return;
+  if (!_modelCombo.getValue().trim()) {
+    // A lista de modelos ainda pode estar chegando: é ela que diz se 'default' vale.
+    btn.disabled = true;
+    try {
+      await _modelCombo.ready();
+    } finally {
+      btn.disabled = false;
+    }
+  }
   const fieldsOk = validateForm();
   const filesOk = _validateFiles();
   if (!fieldsOk || !filesOk) return;
   const editId = _editTaskId;
   const onSaved = _onSaved;
-  const btn = _containerEl.querySelector('#formSubmit');
   btn.disabled = true;
   btn.textContent = editId !== null ? 'Salvando...' : 'Criando...';
   try {

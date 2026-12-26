@@ -5,6 +5,9 @@
  *
  * * As respostas atrasadas da lista de modelos são descartadas (contador de pedido).
  * * O selo "testado" só informa: nenhum modelo é bloqueado.
+ * * ``'default'`` (o modelo padrão da conta no CLI) só fica no campo quando a conexão o
+ *   oferece; nas demais ele é limpo assim que a lista chega, e o campo vazio é preenchido com
+ *   ``'default'`` quando a conexão o oferece.
  * * Todo texto vindo do servidor entra só por ``textContent``.
  */
 import * as api from './api.js';
@@ -13,11 +16,13 @@ const PLACEHOLDER = 'Escolha ou digite o modelo';
 const FREE_TEXT = 'Não está na lista? Digite o nome do modelo.';
 const TESTED_HINT = 'Testado pela esteira.';
 const UNTESTED_HINT = 'Este modelo ainda não foi testado pela esteira.';
+const DEFAULT_MODEL = 'default';
 const TOKENS = new Intl.NumberFormat('pt-BR');
 
 /**
  * Monta o campo dentro de ``fieldEl`` (um ``.field``). O input recebe o id ``idPrefix``.
- * Devolve ``{ setConnection(id, {keepValue}), setValue(v), getValue(), focus() }``.
+ * Devolve ``{ setConnection(id, {keepValue}), setValue(v), getValue(), offers(nome), ready(),
+ * focus() }``.
  */
 export function createModelCombo(fieldEl, { idPrefix = 'model' } = {}) {
   const listId = `${idPrefix}List`;
@@ -63,6 +68,7 @@ export function createModelCombo(fieldEl, { idPrefix = 'model' } = {}) {
   let models = [];          // modelos da conexão atual: [{name, context_window, tested}]
   let connectionId = null;  // conexão cujos modelos estão (ou estarão) na lista
   let requestSeq = 0;       // descarta respostas de pedidos antigos
+  let loading = null;       // promessa da última carga da lista (ready())
   let loadError = '';       // aviso da falha ao listar os modelos
   let query = '';           // texto digitado que filtra a lista ('' = todos)
   let visible = [];         // modelos mostrados, depois do filtro
@@ -74,6 +80,11 @@ export function createModelCombo(fieldEl, { idPrefix = 'model' } = {}) {
 
   function optionId(index) {
     return `${listId}-opt-${index}`;
+  }
+
+  /** A conexão atual oferece o modelo ``name`` (lista já carregada)? */
+  function offers(name) {
+    return models.some(m => m.name === name);
   }
 
   function optionEl(model, index) {
@@ -188,11 +199,18 @@ export function createModelCombo(fieldEl, { idPrefix = 'model' } = {}) {
   }
 
   /**
-   * Troca a conexão cujos modelos aparecem na lista. Com ``keepValue`` falso (troca feita
-   * pelo usuário), o valor some se não estiver na lista nova; verdadeiro (carga de uma tarefa
-   * ou repositório), o valor fica como está.
+   * Ajusta o valor à lista recém-carregada. Com ``keepValue`` falso (troca feita pelo
+   * usuário), o valor some se não estiver na lista nova. Em qualquer caso, ``'default'`` só
+   * fica quando a conexão o oferece, e o campo vazio recebe ``'default'`` quando ela o oferece.
    */
-  async function setConnection(id, { keepValue = false } = {}) {
+  function fitValueToList(keepValue) {
+    const value = input.value.trim();
+    if (!keepValue && models.length && !offers(value)) input.value = '';
+    if (input.value.trim() === DEFAULT_MODEL && !offers(DEFAULT_MODEL)) input.value = '';
+    if (!input.value.trim() && offers(DEFAULT_MODEL)) input.value = DEFAULT_MODEL;
+  }
+
+  async function loadModels(id, keepValue) {
     const seq = ++requestSeq;
     const target = id || null;
     connectionId = target;
@@ -212,11 +230,25 @@ export function createModelCombo(fieldEl, { idPrefix = 'model' } = {}) {
     }
     if (seq !== requestSeq || connectionId !== target) return;   // resposta atrasada
     models = Array.isArray(result && result.models) ? result.models : [];
-    if (!keepValue && models.length && !models.some(m => m.name === input.value.trim())) {
-      input.value = '';
-    }
+    fitValueToList(keepValue);
     if (isOpen()) renderList();
     updateHint();
+  }
+
+  /**
+   * Troca a conexão cujos modelos aparecem na lista. Com ``keepValue`` falso (troca feita
+   * pelo usuário), o valor some se não estiver na lista nova; verdadeiro (carga de uma tarefa
+   * ou repositório), o valor fica como está, exceto um ``'default'`` que a conexão não oferece.
+   */
+  function setConnection(id, { keepValue = false } = {}) {
+    const promise = loadModels(id, keepValue);
+    loading = promise;
+    return promise;
+  }
+
+  /** Espera a última carga da lista de modelos (nunca falha). */
+  function ready() {
+    return loading || Promise.resolve();
   }
 
   function setValue(value) {
@@ -282,6 +314,8 @@ export function createModelCombo(fieldEl, { idPrefix = 'model' } = {}) {
     setConnection,
     setValue,
     getValue,
+    offers,
+    ready,
     focus: () => input.focus(),
   };
 }

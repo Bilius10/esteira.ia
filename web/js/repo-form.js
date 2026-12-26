@@ -4,6 +4,9 @@
  * opção "Continuar trazendo issues novas", a conexão e o modelo padrão) e remoção. Todo
  * texto vindo do usuário ou do GitHub entra só por ``textContent`` ou ``.value``, nunca
  * como HTML.
+ *
+ * Com conexão padrão, o modelo padrão é obrigatório; vazio só vale (como ``'default'``)
+ * quando a conexão oferece esse modelo. Sem conexão padrão, o vazio continua ``'default'``.
  */
 import * as api from './api.js';
 import { overlayOpened, dismissOverlay } from './overlay.js';
@@ -19,6 +22,9 @@ const TITLES = {
 };
 const VERIFY_LABEL = 'Verificar no GitHub';
 const CONN_GONE = 'A conexão padrão deste repositório não existe mais. Escolha outra.';
+const MODEL_REQUIRED = 'Escolha ou digite o modelo';
+// Modelo padrão da conta no CLI: com conexão padrão, só vale quando ela o oferece.
+const DEFAULT_MODEL = 'default';
 
 let _containerEl = null;
 let _onChanged = null;
@@ -127,8 +133,11 @@ export function initRepoForm(containerEl, { onChanged } = {}) {
     </div>
   `;
 
+  // Começa vazio: 'default' só entra quando a conexão escolhida o oferece.
   _modelCombo = createModelCombo(_el('rModelField'), { idPrefix: 'rModel' });
-  _modelCombo.setValue('default');
+  _modelCombo.setValue('');
+  _el('rModel').addEventListener('input', () => _clearFieldError('rModel'));
+  _el('rModel').addEventListener('change', () => _clearFieldError('rModel'));
 
   _el('repoClose').addEventListener('click', close);
   _el('rCancel').addEventListener('click', close);
@@ -143,6 +152,7 @@ export function initRepoForm(containerEl, { onChanged } = {}) {
   _el('rConnNew').addEventListener('click', () => openConnectionCreate());
   _el('rConn').addEventListener('change', () => {
     _clearFieldError('rConn');
+    _clearFieldError('rModel');
     _setComboConnection(_el('rConn').value || null, false);
   });
 
@@ -350,6 +360,7 @@ export async function reloadConnections(selectId = null) {
   if (!_connById(selectId)) return;
   _el('rConn').value = String(selectId);
   _clearFieldError('rConn');
+  _clearFieldError('rModel');
   _setComboConnection(String(selectId), false);
 }
 
@@ -368,6 +379,17 @@ function _writeConnection(connectionId) {
     if (id && _connectionsLoaded) _fieldError('rConn', CONN_GONE);
   }
   _setComboConnection(select.value || null, true);
+}
+
+/**
+ * Modelo padrão a gravar. Vazio vira ``'default'`` sem conexão padrão ou quando a conexão
+ * oferece ``'default'`` (CLI); com outra conexão, devolve ``null`` (falta o modelo).
+ */
+function _resolvedModel(connectionId) {
+  const value = _modelCombo.getValue().trim();
+  if (value) return value;
+  if (!connectionId || _modelCombo.offers(DEFAULT_MODEL)) return DEFAULT_MODEL;
+  return null;
 }
 
 // ── campos ──
@@ -391,7 +413,8 @@ function _writeDefaults(values) {
   _removeExtraOptions();
   _el('rSync').checked = Boolean(values.sync_issues);
   _el('rBranch').value = values.base_branch ?? '';
-  _modelCombo.setValue(values.model || 'default');
+  // Um 'default' que a conexão padrão não oferece some quando a lista chega (model-combo.js).
+  _modelCombo.setValue(values.model || '');
   _writeConnection(values.connection_id);
   _setSelect('rEffort', values.effort || 'medium');
   _el('rRetries').value = String(values.retry_max ?? 3);
@@ -404,9 +427,17 @@ function _writeDefaults(values) {
 function _readDefaults() {
   const branch = _el('rBranch').value.trim();
   const retries = Number(_el('rRetries').value);
+  // Sem a lista de conexões (falha ao carregar), o campo fica de fora e o servidor mantém o
+  // padrão atual.
+  const connectionId = _connectionsLoaded ? _el('rConn').value : null;
+  const model = _resolvedModel(connectionId);
   let valid = true;
   if (!branch) {
     _fieldError('rBranch', 'Informe a branch base.');
+    valid = false;
+  }
+  if (model === null) {
+    _fieldError('rModel', MODEL_REQUIRED);
     valid = false;
   }
   if (!Number.isInteger(retries) || retries < 1 || retries > 10) {
@@ -419,7 +450,7 @@ function _readDefaults() {
   }
   const defaults = {
     base_branch: branch,
-    model: _modelCombo.getValue().trim() || 'default',
+    model,
     effort: _el('rEffort').value,
     checkpoint_enabled: _el('rCheckpoint').value === 'true',
     lint_enabled: _el('rLint').value === 'true',
@@ -427,9 +458,8 @@ function _readDefaults() {
     cognitive_base_url: _el('rCogBase').value.trim(),
     sync_issues: _el('rSync').checked,
   };
-  // '' remove o padrão na edição e significa "sem padrão" no cadastro. Sem a lista de
-  // conexões (falha ao carregar), o campo fica de fora e o servidor mantém o padrão atual.
-  if (_connectionsLoaded) defaults.connection_id = _el('rConn').value;
+  // '' remove o padrão na edição e significa "sem padrão" no cadastro.
+  if (connectionId !== null) defaults.connection_id = connectionId;
   return defaults;
 }
 
@@ -483,8 +513,9 @@ export async function openRepoCreate() {
   _verified = null;
   _autoBranch = '';
   _el('rUrl').value = '';
+  // O modelo começa vazio: 'default' só é preenchido quando a conexão escolhida o oferece.
   const defaults = {
-    base_branch: '', model: 'default', effort: 'medium', retry_max: 3,
+    base_branch: '', model: '', effort: 'medium', retry_max: 3,
     checkpoint_enabled: true, lint_enabled: true, cognitive_base_url: '',
     sync_issues: true, connection_id: '',
   };
@@ -544,11 +575,20 @@ async function _submit() {
     _setResult('Verifique o repositório no GitHub antes de cadastrar.', 'err');
     return;
   }
+  const btn = _el('rSubmit');
+  if (btn.disabled) return;
+  const mode = _mode;
+  const seq = _openSeq;
+  if (!_modelCombo.getValue().trim()) {
+    // A lista de modelos ainda pode estar chegando: é ela que diz se 'default' vale.
+    btn.disabled = true;
+    await _modelCombo.ready();
+    btn.disabled = false;
+    if (seq !== _openSeq || _mode !== mode || !_open) return;   // outra tela no meio
+  }
   const defaults = _readDefaults();
   if (!defaults) return;
-  const mode = _mode;
   const editing = _repo;
-  const btn = _el('rSubmit');
   btn.disabled = true;
   btn.textContent = mode === 'edit' ? 'Salvando...' : 'Cadastrando...';
   try {
@@ -571,6 +611,7 @@ async function _submit() {
     }
   } catch (e) {
     if (e.field === 'connection_id') _fieldError('rConn', e.message);
+    else if (e.field === 'model') _fieldError('rModel', e.message);
     else _showFooterError(e.message);
   } finally {
     btn.disabled = _mode === 'create' && !_verified;

@@ -1,12 +1,18 @@
 /**
  * Painel lateral de repositórios: lista, cadastro (com verificação no GitHub e escolha
  * das issues abertas que viram tarefas), edição dos padrões das tarefas (inclusive a
- * opção "Continuar trazendo issues novas") e remoção. Todo texto vindo do usuário ou do
- * GitHub entra só por ``textContent`` ou ``.value``, nunca como HTML.
+ * opção "Continuar trazendo issues novas", a conexão e o modelo padrão) e remoção. Todo
+ * texto vindo do usuário ou do GitHub entra só por ``textContent`` ou ``.value``, nunca
+ * como HTML.
+ *
+ * Com conexão padrão, o modelo padrão é obrigatório; vazio só vale (como ``'default'``)
+ * quando a conexão oferece esse modelo. Sem conexão padrão, o vazio continua ``'default'``.
  */
 import * as api from './api.js';
 import { overlayOpened, dismissOverlay } from './overlay.js';
 import { confirmAction } from './confirm-modal.js';
+import { openConnectionCreate } from './connections.js';
+import { createModelCombo } from './model-combo.js';
 import { showToast } from './utils.js';
 
 const TITLES = {
@@ -15,6 +21,10 @@ const TITLES = {
   edit: 'Editar repositório',
 };
 const VERIFY_LABEL = 'Verificar no GitHub';
+const CONN_GONE = 'A conexão padrão deste repositório não existe mais. Escolha outra.';
+const MODEL_REQUIRED = 'Escolha ou digite o modelo';
+// Modelo padrão da conta no CLI: com conexão padrão, só vale quando ela o oferece.
+const DEFAULT_MODEL = 'default';
 
 let _containerEl = null;
 let _onChanged = null;
@@ -24,6 +34,10 @@ let _verified = null;   // resposta da última verificação ok para a URL atual
 let _open = false;
 let _autoBranch = '';   // última branch preenchida automaticamente pela verificação
 let _issues = [];       // issues abertas devolvidas pela última verificação ok
+let _connections = [];  // conexões cadastradas (GET /api/connections), sem as chaves
+let _connectionsLoaded = false;
+let _modelCombo = null; // campo Modelo (model-combo.js)
+let _openSeq = 0;       // muda a cada tela aberta: cargas de telas antigas são ignoradas
 
 function _el(id) {
   return _containerEl.querySelector(`#${id}`);
@@ -60,21 +74,18 @@ export function initRepoForm(containerEl, { onChanged } = {}) {
               <label class="repo-sync-toggle" for="rSync"><input type="checkbox" id="rSync" aria-describedby="rSyncHint"><span>Continuar trazendo issues novas</span></label>
               <p class="field-hint" id="rSyncHint">A esteira consulta o GitHub de tempos em tempos e coloca as issues novas no backlog, sem iniciar nenhuma tarefa.</p>
             </div>
-            <div class="field-row">
-              <div class="field">
-                <label class="field-label" for="rBranch">Branch base</label>
-                <input type="text" id="rBranch" autocapitalize="off" spellcheck="false">
-              </div>
-              <div class="field">
-                <label class="field-label" for="rModel">Modelo</label>
-                <select id="rModel">
-                  <option value="default">Default</option>
-                  <option value="opus">Opus</option>
-                  <option value="sonnet">Sonnet</option>
-                  <option value="haiku">Haiku</option>
-                </select>
-              </div>
+            <div class="field">
+              <label class="field-label" for="rBranch">Branch base</label>
+              <input type="text" id="rBranch" autocapitalize="off" spellcheck="false">
             </div>
+            <div class="field">
+              <div class="field-label-row">
+                <label class="field-label" for="rConn">Conexão</label>
+                <button type="button" class="link-btn" id="rConnNew">+ Nova conexão</button>
+              </div>
+              <select id="rConn"><option value="">Sem conexão padrão</option></select>
+            </div>
+            <div class="field" id="rModelField"></div>
             <div class="field-row">
               <div class="field">
                 <label class="field-label" for="rEffort">Effort</label>
@@ -122,6 +133,12 @@ export function initRepoForm(containerEl, { onChanged } = {}) {
     </div>
   `;
 
+  // Começa vazio: 'default' só entra quando a conexão escolhida o oferece.
+  _modelCombo = createModelCombo(_el('rModelField'), { idPrefix: 'rModel' });
+  _modelCombo.setValue('');
+  _el('rModel').addEventListener('input', () => _clearFieldError('rModel'));
+  _el('rModel').addEventListener('change', () => _clearFieldError('rModel'));
+
   _el('repoClose').addEventListener('click', close);
   _el('rCancel').addEventListener('click', close);
   const overlay = _el('repoModal');
@@ -132,6 +149,12 @@ export function initRepoForm(containerEl, { onChanged } = {}) {
   _el('rVerify').addEventListener('click', _verify);
   _el('rSubmit').addEventListener('click', _submit);
   _el('rRemove').addEventListener('click', _remove);
+  _el('rConnNew').addEventListener('click', () => openConnectionCreate());
+  _el('rConn').addEventListener('change', () => {
+    _clearFieldError('rConn');
+    _clearFieldError('rModel');
+    _setComboConnection(_el('rConn').value || null, false);
+  });
 
   const urlInput = _el('rUrl');
   urlInput.addEventListener('input', () => {
@@ -206,6 +229,12 @@ function _clearErrors() {
   _containerEl.querySelectorAll('.error-msg').forEach(m => m.remove());
 }
 
+function _clearFieldError(id) {
+  const field = _el(id).closest('.field');
+  field.classList.remove('error');
+  field.querySelectorAll('.error-msg').forEach(m => m.remove());
+}
+
 function _showFooterError(text) {
   const footer = _containerEl.querySelector('.ntd-footer');
   let errEl = footer.querySelector('.error-msg');
@@ -218,13 +247,16 @@ function _showFooterError(text) {
   errEl.textContent = text;
 }
 
+/** Mensagem junto do campo. No Modelo, ela vai logo abaixo da combobox. */
 function _fieldError(id, text) {
   const el = _el(id);
-  el.closest('.field').classList.add('error');
+  const field = el.closest('.field');
+  field.classList.add('error');
+  field.querySelectorAll('.error-msg').forEach(m => m.remove());
   const errEl = document.createElement('div');
   errEl.className = 'error-msg';
   errEl.textContent = text;
-  el.after(errEl);
+  (el.closest('.combo') || el).after(errEl);
 }
 
 // ── issues abertas ──
@@ -277,6 +309,100 @@ function _offeredIssues() {
   return _issues.map(issue => Number(issue.number));
 }
 
+// ── conexão ──
+function _connById(id) {
+  if (id === null || id === undefined || id === '') return null;
+  return _connections.find(c => String(c.id) === String(id)) || null;
+}
+
+function _setComboConnection(id, keepValue) {
+  _modelCombo.setConnection(id || null, { keepValue });
+}
+
+/**
+ * Busca as conexões e recria as opções do select (nome só por ``textContent``). Mantém a
+ * escolha atual se ela ainda existir; se ela sumiu, limpa a lista de modelos e o aviso (o
+ * modelo digitado fica). Devolve se deu certo.
+ */
+async function _loadConnections() {
+  let connections;
+  try {
+    ({ connections } = await api.fetchConnections());
+  } catch (e) {
+    _showFooterError(`Erro ao carregar conexões: ${e.message}`);
+    return false;
+  }
+  _connections = connections || [];
+  _connectionsLoaded = true;
+  const select = _el('rConn');
+  const current = select.value;
+  const placeholder = document.createElement('option');
+  placeholder.value = '';
+  placeholder.textContent = 'Sem conexão padrão';
+  const options = _connections.map((conn) => {
+    const option = document.createElement('option');
+    option.value = String(conn.id);
+    option.textContent = conn.name + (conn.last_test && conn.last_test.ok === false ? ' (com problema)' : '');
+    return option;
+  });
+  select.replaceChildren(placeholder, ...options);
+  select.value = _connById(current) ? current : '';
+  if (current && !select.value) _setComboConnection(null, true);   // a conexão escolhida sumiu: limpa a lista e o aviso
+  return true;
+}
+
+/**
+ * Recarrega o select de conexões. Com o painel aberto no cadastro ou na edição:
+ * ``selectId`` (conexão recém-cadastrada) escolhe essa conexão e troca a lista de modelos;
+ * ``changedId`` (conexão editada ou testada) recarrega a lista de modelos só se ela é a
+ * conexão escolhida, mantendo o modelo digitado.
+ */
+export async function reloadConnections(selectId = null, changedId = null) {
+  if (!_containerEl) return;
+  const loaded = await _loadConnections();
+  if (!loaded || !_open || (_mode !== 'create' && _mode !== 'edit')) return;
+  if (selectId) {
+    if (!_connById(selectId)) return;
+    _el('rConn').value = String(selectId);
+    _clearFieldError('rConn');
+    _clearFieldError('rModel');
+    _setComboConnection(String(selectId), false);
+    return;
+  }
+  if (changedId && _connById(changedId) && _el('rConn').value === String(changedId)) {
+    _clearFieldError('rModel');
+    _setComboConnection(String(changedId), true);
+  }
+}
+
+/**
+ * Conexão padrão nos campos. Um id que não existe mais deixa o select vazio e marcado (só
+ * depois de a lista de conexões ter sido carregada, para não acusar à toa).
+ */
+function _writeConnection(connectionId) {
+  const select = _el('rConn');
+  _clearFieldError('rConn');
+  const id = connectionId || '';
+  if (id && _connById(id)) {
+    select.value = String(id);
+  } else {
+    select.value = '';
+    if (id && _connectionsLoaded) _fieldError('rConn', CONN_GONE);
+  }
+  _setComboConnection(select.value || null, true);
+}
+
+/**
+ * Modelo padrão a gravar. Vazio vira ``'default'`` sem conexão padrão ou quando a conexão
+ * oferece ``'default'`` (CLI); com outra conexão, devolve ``null`` (falta o modelo).
+ */
+function _resolvedModel(connectionId) {
+  const value = _modelCombo.getValue().trim();
+  if (value) return value;
+  if (!connectionId || _modelCombo.offers(DEFAULT_MODEL)) return DEFAULT_MODEL;
+  return null;
+}
+
 // ── campos ──
 function _removeExtraOptions() {
   _containerEl.querySelectorAll('option[data-extra]').forEach(o => o.remove());
@@ -298,7 +424,9 @@ function _writeDefaults(values) {
   _removeExtraOptions();
   _el('rSync').checked = Boolean(values.sync_issues);
   _el('rBranch').value = values.base_branch ?? '';
-  _setSelect('rModel', values.model || 'default');
+  // Um 'default' que a conexão padrão não oferece some quando a lista chega (model-combo.js).
+  _modelCombo.setValue(values.model || '');
+  _writeConnection(values.connection_id);
   _setSelect('rEffort', values.effort || 'medium');
   _el('rRetries').value = String(values.retry_max ?? 3);
   _el('rCheckpoint').value = String(values.checkpoint_enabled ?? true);
@@ -310,9 +438,17 @@ function _writeDefaults(values) {
 function _readDefaults() {
   const branch = _el('rBranch').value.trim();
   const retries = Number(_el('rRetries').value);
+  // Sem a lista de conexões (falha ao carregar), o campo fica de fora e o servidor mantém o
+  // padrão atual.
+  const connectionId = _connectionsLoaded ? _el('rConn').value : null;
+  const model = _resolvedModel(connectionId);
   let valid = true;
   if (!branch) {
     _fieldError('rBranch', 'Informe a branch base.');
+    valid = false;
+  }
+  if (model === null) {
+    _fieldError('rModel', MODEL_REQUIRED);
     valid = false;
   }
   if (!Number.isInteger(retries) || retries < 1 || retries > 10) {
@@ -323,9 +459,9 @@ function _readDefaults() {
     _containerEl.querySelector('#repoFormView .field.error')?.querySelector('input, select')?.focus();
     return null;
   }
-  return {
+  const defaults = {
     base_branch: branch,
-    model: _el('rModel').value,
+    model,
     effort: _el('rEffort').value,
     checkpoint_enabled: _el('rCheckpoint').value === 'true',
     lint_enabled: _el('rLint').value === 'true',
@@ -333,6 +469,9 @@ function _readDefaults() {
     cognitive_base_url: _el('rCogBase').value.trim(),
     sync_issues: _el('rSync').checked,
   };
+  // '' remove o padrão na edição e significa "sem padrão" no cadastro.
+  if (connectionId !== null) defaults.connection_id = connectionId;
+  return defaults;
 }
 
 // ── lista ──
@@ -370,6 +509,7 @@ async function _renderList() {
 }
 
 export function openRepoList() {
+  _openSeq += 1;
   _repo = null;
   _show('list');
   _renderList();
@@ -377,21 +517,28 @@ export function openRepoList() {
 }
 
 // ── cadastro ──
-export function openRepoCreate() {
+export async function openRepoCreate() {
+  _openSeq += 1;
+  const seq = _openSeq;
   _repo = null;
   _verified = null;
   _autoBranch = '';
   _el('rUrl').value = '';
-  _writeDefaults({
-    base_branch: '', model: 'default', effort: 'medium', retry_max: 3,
+  // O modelo começa vazio: 'default' só é preenchido quando a conexão escolhida o oferece.
+  const defaults = {
+    base_branch: '', model: '', effort: 'medium', retry_max: 3,
     checkpoint_enabled: true, lint_enabled: true, cognitive_base_url: '',
-    sync_issues: true,
-  });
+    sync_issues: true, connection_id: '',
+  };
+  _writeDefaults(defaults);
   _setResult('', null);
   _clearIssues();
   _el('rSubmit').disabled = true;
   _show('create');
   _el('rUrl').focus();
+  // A lista de conexões é recarregada antes de escrever a conexão padrão.
+  const loaded = await _loadConnections();
+  if (loaded && seq === _openSeq) _writeConnection(defaults.connection_id);
 }
 
 async function _verify() {
@@ -439,11 +586,20 @@ async function _submit() {
     _setResult('Verifique o repositório no GitHub antes de cadastrar.', 'err');
     return;
   }
+  const btn = _el('rSubmit');
+  if (btn.disabled) return;
+  const mode = _mode;
+  const seq = _openSeq;
+  if (!_modelCombo.getValue().trim()) {
+    // A lista de modelos ainda pode estar chegando: é ela que diz se 'default' vale.
+    btn.disabled = true;
+    await _modelCombo.ready();
+    btn.disabled = false;
+    if (seq !== _openSeq || _mode !== mode || !_open) return;   // outra tela no meio
+  }
   const defaults = _readDefaults();
   if (!defaults) return;
-  const mode = _mode;
   const editing = _repo;
-  const btn = _el('rSubmit');
   btn.disabled = true;
   btn.textContent = mode === 'edit' ? 'Salvando...' : 'Cadastrando...';
   try {
@@ -465,7 +621,9 @@ async function _submit() {
       _onChanged?.(repo, 'updated');
     }
   } catch (e) {
-    _showFooterError(e.message);
+    if (e.field === 'connection_id') _fieldError('rConn', e.message);
+    else if (e.field === 'model') _fieldError('rModel', e.message);
+    else _showFooterError(e.message);
   } finally {
     btn.disabled = _mode === 'create' && !_verified;
     btn.textContent = _submitLabel();
@@ -473,7 +631,9 @@ async function _submit() {
 }
 
 // ── edição e remoção ──
-export function openRepoEdit(repo) {
+export async function openRepoEdit(repo) {
+  _openSeq += 1;
+  const seq = _openSeq;
   _repo = repo;
   _verified = null;
   _el('rUrl').value = repo.url || '';
@@ -483,6 +643,9 @@ export function openRepoEdit(repo) {
   _el('rSubmit').disabled = false;
   _show('edit');
   _el('rBranch').focus();
+  // A lista de conexões é recarregada antes de conferir a conexão padrão.
+  const loaded = await _loadConnections();
+  if (loaded && seq === _openSeq) _writeConnection(repo.connection_id);
 }
 
 async function _remove() {

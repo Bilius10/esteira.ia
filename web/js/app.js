@@ -3,18 +3,32 @@ import {
   setBoardFilter, mergeRuns, findRun, isCardVisible,
 } from './board.js';
 import { initDrawer, openDrawer, runDeleted } from './drawer.js';
-import { initForm, openForm, reloadRepos } from './form.js';
+import { initForm, openForm, reloadRepos, reloadConnections as reloadConnectionsForm } from './form.js';
 import { initConfirmModal } from './confirm-modal.js';
-import { initRepoForm, openRepoCreate, openRepoEdit, openRepoList } from './repo-form.js';
+import {
+  initRepoForm, openRepoCreate, openRepoEdit, openRepoList,
+  reloadConnections as reloadConnectionsRepo,
+} from './repo-form.js';
+import { initConnections, openConnectionList, openConnectionCreate } from './connections.js';
 import {
   initRepoTabs, setRepos, selectRepoTab, getSelectedRepoId, hasRepo, setRepoSyncing,
 } from './repo-tabs.js';
 import { connectBoardSSE } from './sse.js';
-import { fetchRepos, fetchRuns, fetchSummary, syncRepo } from './api.js';
+import {
+  fetchConnectionKinds, fetchHealth, fetchRepos, fetchRuns, fetchSummary, syncRepo,
+} from './api.js';
 import { formatElapsed, showToast } from './utils.js';
 
 const RECONNECT_MS = 3000;
+// Modos do primeiro uso, na ordem em que aparecem. Só entram os que têm tipo em /kinds, e o
+// texto usa só os rótulos desses tipos (nenhum provedor fora de /kinds é citado).
+const FIRST_USE_MODES = [
+  { mode: 'api', title: 'API', text: labels => `Você tem uma chave de API: ${labels}.` },
+  { mode: 'cli', title: 'CLI', text: labels => `Você já usa ${labels} com a sua assinatura.` },
+  { mode: 'local', title: 'Ollama', text: () => 'Você quer rodar o modelo no seu computador.' },
+];
 let _summaryTimer = null;
+let _firstUseWays = null;   // promessa do preenchimento dos modos do primeiro uso (feito uma vez)
 
 function init() {
   initBoard(document.getElementById('board'), openDrawer);
@@ -27,6 +41,19 @@ function init() {
     onChanged: (repo, action) => {
       reloadRepos(action === 'created' ? repo.id : null);
       updateSummary();
+    },
+  });
+  initConnections(document.getElementById('connContainer'), {
+    // Depois de cadastrar, editar, testar ou remover: recarrega os selects de conexão dos
+    // formulários (a recém-cadastrada já vem escolhida) e o bloco de primeiro uso. Se a
+    // conexão editada ou testada é a escolhida num formulário, a lista de modelos dela é
+    // recarregada.
+    onChanged: (conn, action) => {
+      const created = action === 'created' ? conn.id : null;
+      const changed = (action === 'updated' || action === 'tested') && conn ? conn.id : null;
+      reloadConnectionsForm(created, changed);
+      reloadConnectionsRepo(created, changed);
+      refreshFirstUse();
     },
   });
   initRepoTabs(document.getElementById('repoTabs'), document.getElementById('repoContext'), {
@@ -46,6 +73,7 @@ function init() {
   document.getElementById('btnNewTask').addEventListener('click', () => openForm(getSelectedRepoId()));
   document.getElementById('btnNewRepo').addEventListener('click', () => openRepoCreate());
   document.getElementById('btnRepoList').addEventListener('click', () => openRepoList());
+  document.getElementById('btnConnList').addEventListener('click', () => openConnectionList());
   document.getElementById('notifBadge').addEventListener('click', () => focusAwaiting());
 }
 
@@ -94,6 +122,7 @@ async function syncBoard() {
     setBoardFilter(getSelectedRepoId());
     renderBoard(runs);
     applySummary(summary);
+    refreshFirstUse();
     const selected = getSelectedRepoId();
     if (selected !== null) loadRepoRuns(selected);
     connectBoardSSE(lastId, {
@@ -114,6 +143,59 @@ async function syncBoard() {
     console.error('Failed to load board:', e);
     setTimeout(syncBoard, RECONNECT_MS);
   }
+}
+
+/**
+ * Primeiro uso: sem nenhuma conexão (``health.has_connection`` falso), o quadro dá lugar ao
+ * bloco que leva ao cadastro. Se ``/api/health`` falhar, nada muda.
+ */
+async function refreshFirstUse() {
+  let health;
+  try {
+    health = await fetchHealth();
+  } catch {
+    return;
+  }
+  const firstUse = document.getElementById('firstUse');
+  const board = document.getElementById('board');
+  if (health && health.has_connection) {
+    firstUse.hidden = true;
+    board.hidden = false;
+    return;
+  }
+  firstUse.hidden = false;
+  board.hidden = true;
+  fillFirstUseWays();
+}
+
+/** Um botão por modo com tipo registrado em /kinds. Todo texto entra por ``textContent``. */
+function fillFirstUseWays() {
+  if (!_firstUseWays) {
+    _firstUseWays = fetchConnectionKinds()
+      .then(({ kinds }) => {
+        const list = Array.isArray(kinds) ? kinds : [];
+        const ways = FIRST_USE_MODES
+          .map(({ mode, title, text }) => {
+            const labels = list.filter(k => k.mode === mode).map(k => k.label);
+            if (!labels.length) return null;
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'way';
+            const titleEl = document.createElement('b');
+            titleEl.textContent = title;
+            btn.append(titleEl, document.createTextNode(text(labels.join(', '))));
+            btn.addEventListener('click', () => openConnectionCreate(mode));
+            return btn;
+          })
+          .filter(Boolean);
+        document.getElementById('firstUseWays').replaceChildren(...ways);
+      })
+      .catch((e) => {
+        _firstUseWays = null;   // tenta de novo no próximo refresh
+        console.error('Failed to load connection kinds:', e);
+      });
+  }
+  return _firstUseWays;
 }
 
 function scheduleSummary() {

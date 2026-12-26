@@ -85,10 +85,28 @@ def test_resultado_ausente_e_erro_definitivo():
 
 def test_cli_ausente_e_erro_definitivo(monkeypatch, tmp_path):
     monkeypatch.setattr(claude_cli, "claude_cli_path", lambda: None)
-    with pytest.raises(PermanentError, match="CLI do Claude não encontrado"):
+    with pytest.raises(PermanentError, match="CLI do Claude não encontrado") as exc:
         asyncio.run(claude_cli.run_agent_async("default", "s", "u", workspace=tmp_path))
+    assert "claude auth login" in str(exc.value) and "claude login" not in str(exc.value)
+    with pytest.raises(PermanentError, match="CLI do Claude não encontrado") as exc:
+        claude_cli._build_agent_args("default", "s", "medium")
+    assert "claude auth login" in str(exc.value) and "claude login" not in str(exc.value)
     with pytest.raises(PermanentError, match="não existe mais"):
         asyncio.run(claude_cli.run_agent_async("default", "s", "u", workspace=None))
+
+
+def test_comando_de_login_e_claude_auth_login():
+    [cli_kind] = [item for item in registry.available_kinds() if item["kind"] == "claude_cli"]
+    texts = (
+        claude_cli._NOT_INSTALLED,
+        claude_cli._NO_LOGIN,
+        cli_kind["login_command"],
+        registry.CONNECTION_KINDS["claude_cli"]["login_command"],
+    )
+    for text in texts:
+        assert "claude auth login" in text
+        assert "claude login" not in text
+    assert cli_kind["login_command"] == "claude auth login"
 
 
 # ── retry_agent_call decide pelo tipo ──
@@ -186,14 +204,23 @@ def test_registro_com_tipo_desconhecido_para_com_erro_claro(kind):
 def test_registro_lista_so_os_tipos_com_provedor():
     assert set(registry.CONNECTION_KINDS) == {"claude_cli", "codex_cli", "anthropic_api",
                                               "openai_api", "gemini_api", "ollama"}
-    assert registry.CONNECTION_KINDS["ollama"] == {"label": "Ollama", "uses_base_url": True}
+    assert registry.CONNECTION_KINDS["ollama"] == {"label": "Ollama", "uses_base_url": True,
+                                                   "mode": "local", "uses_key": False}
     assert registry.available_kinds() == [
-        {"kind": "claude_cli", "label": "Claude (CLI)", "uses_base_url": False},
-        {"kind": "anthropic_api", "label": "Anthropic (API)", "uses_base_url": False}]
+        {"kind": "claude_cli", "label": "Claude (CLI)", "mode": "cli", "uses_base_url": False,
+         "uses_key": False, "install_command": "npm install -g @anthropic-ai/claude-code",
+         "login_command": "claude auth login"},
+        {"kind": "anthropic_api", "label": "Anthropic (API)", "mode": "api",
+         "uses_base_url": False, "uses_key": True, "install_command": "", "login_command": ""}]
     assert registry.is_available("claude_cli") and registry.is_available(" claude_cli ")
     assert registry.is_available("anthropic_api")
     assert not registry.is_available("openai_api") and not registry.is_available("xpto")
     assert not registry.is_available("") and not registry.is_available(None)
+
+
+def test_tested_models_comeca_vazia():
+    assert registry.TESTED_MODELS == frozenset()
+    assert isinstance(registry.TESTED_MODELS, frozenset)
 
 
 def test_provedor_do_claude_repassa_o_pedido(monkeypatch, tmp_path):

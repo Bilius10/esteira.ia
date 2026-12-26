@@ -104,7 +104,15 @@ async def _on_repo_error(_: Request, exc: repos.RepoError) -> JSONResponse:
 
 @app.exception_handler(connections.ConnectionsError)
 async def _on_connections_error(_: Request, exc: connections.ConnectionsError) -> JSONResponse:
-    return JSONResponse({"detail": str(exc)}, status_code=exc.status_code)
+    """Erro de conexão: ``{detail}`` e, quando a falha é de um campo, também ``field``.
+
+    Vale para as rotas de conexão e para as de tarefas e repositórios que validam o
+    ``connection_id`` (``field = 'connection_id'``). O status continua o do erro.
+    """
+    content: dict[str, Any] = {"detail": str(exc)}
+    if exc.field:
+        content["field"] = exc.field
+    return JSONResponse(content, status_code=exc.status_code)
 
 
 @app.exception_handler(RequestValidationError)

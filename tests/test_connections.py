@@ -29,6 +29,14 @@ EMPTY_TEST = {"at": None, "ok": None, "message": ""}
 INVALID_KEYS = ["sk-ant-abc\nSEGREDO-1", "sk-ant abc-SEGREDO", "sk-ant-SEGREDO-ação",
                 "sk-ant-\x01-SEGREDO", "sk-ant-\tSEGREDO"]
 INVALID_IDS = ["quebra", "espaco", "acento", "controle", "tab"]
+# Tipos que podem ser cadastrados, com os metadados que a tela usa para montar os modos.
+KINDS = [
+    {"kind": "claude_cli", "label": "Claude (CLI)", "mode": "cli", "uses_base_url": False,
+     "uses_key": False, "install_command": "npm install -g @anthropic-ai/claude-code",
+     "login_command": "claude auth login"},
+    {"kind": "anthropic_api", "label": "Anthropic (API)", "mode": "api", "uses_base_url": False,
+     "uses_key": True, "install_command": "", "login_command": ""},
+]
 
 
 @pytest.fixture
@@ -61,9 +69,13 @@ def _provider():
 def test_kinds_lista_so_os_tipos_com_provedor(client):
     response = client.get("/api/connections/kinds")
     assert response.status_code == 200
-    assert response.json() == {"kinds": [
-        {"kind": "claude_cli", "label": "Claude (CLI)", "uses_base_url": False},
-        {"kind": "anthropic_api", "label": "Anthropic (API)", "uses_base_url": False}]}
+    assert response.json() == {"kinds": KINDS}
+
+
+def test_kinds_nao_expoem_tipos_sem_provedor(client):
+    kinds = client.get("/api/connections/kinds").json()["kinds"]
+    assert {item["kind"] for item in kinds} == {"claude_cli", "anthropic_api"}
+    assert {item["mode"] for item in kinds} == {"cli", "api"}
 
 
 def test_criar_com_chave_devolve_so_o_sufixo(client):
@@ -144,6 +156,59 @@ def test_corpo_invalido_nao_devolve_a_chave(client):
     response = client.put(f"/api/connections/{created['id']}", json={"name": 5, "api_key": [KEY]})
     assert response.status_code == 422 and SECRET not in response.text
     assert database.count_connections() == 1 and _key_files() == []
+
+
+# ── o erro diz o campo ──
+@pytest.mark.parametrize("method, body, field", [
+    ("post", {"kind": "claude_cli", "name": "   ", "api_key": KEY}, "name"),
+    ("post", {"kind": "xpto", "name": "X", "api_key": KEY}, "kind"),
+    ("post", {"kind": "openai_api", "name": "OpenAI", "api_key": KEY}, "kind"),
+    ("post", {"kind": "claude_cli", "name": "C", "base_url": "http://x", "api_key": KEY},
+     "base_url"),
+    ("post", {"kind": "claude_cli", "name": "C", "api_key": "sk-ant abc-SEGREDO"}, "api_key"),
+    ("put", {"name": "Outro", "api_key": "sk-ant abc-SEGREDO"}, "api_key"),
+    ("put", {"name": "   "}, "name"),
+], ids=["nome", "tipo-desconhecido", "tipo-indisponivel", "endereco", "chave-post",
+        "chave-put", "nome-put"])
+def test_erros_dizem_o_campo(client, method, body, field):
+    if method == "post":
+        response = client.post("/api/connections", json=body)
+    else:
+        cid = _create(client, api_key=KEY)["id"]
+        response = client.put(f"/api/connections/{cid}", json=body)
+    assert response.status_code == 422
+    assert response.json()["field"] == field
+    assert isinstance(response.json()["detail"], str) and response.json()["detail"]
+    assert SECRET not in response.text
+
+
+def test_conexao_inexistente_em_run_e_repo_cai_no_campo(client):
+    missing = str(uuid.uuid4())
+    response = client.post("/api/runs", json={**NEW_RUN, "connection_id": missing})
+    assert response.status_code == 422
+    assert response.json() == {"detail": connections._NOT_FOUND_CHOOSE, "field": "connection_id"}
+
+    repo = database.create_repo(REPO)
+    for bad in (missing, "nao-e-uuid"):
+        response = client.put(f"/api/repos/{repo['id']}",
+                              json={"base_branch": "main", "connection_id": bad})
+        assert response.status_code == 422
+        assert response.json()["field"] == "connection_id"
+        assert response.json()["detail"] == connections._NOT_FOUND_CHOOSE
+    assert database.get_repo(repo["id"])["connection_id"] is None
+
+
+def test_erros_sem_campo_nao_trazem_field(client):
+    missing = client.get(f"/api/connections/{uuid.uuid4()}")
+    assert missing.status_code == 404
+    assert "field" not in missing.json()
+
+    cid = _create(client)["id"]
+    client.post("/api/runs", json={**NEW_RUN, "connection_id": cid})
+    busy = client.delete(f"/api/connections/{cid}")
+    assert busy.status_code == 409
+    assert "field" not in busy.json()
+    assert "está em uso" in busy.json()["detail"]
 
 
 # ── edição, leitura e 404 ──
@@ -239,7 +304,7 @@ def test_testar_grava_o_resultado(client, monkeypatch):
     assert ok["ok"] is True and ok["message"] == ""
     assert ok["connection"]["last_test"]["ok"] is True and ok["connection"]["last_test"]["at"]
 
-    reason = "CLI do Claude sem login. Rode claude login (ou defina ANTHROPIC_API_KEY)."
+    reason = "CLI do Claude sem login. Rode claude auth login (ou defina ANTHROPIC_API_KEY)."
     monkeypatch.setattr(ViaRunAgent, "test_result", ConnectionTestResult(False, reason))
     failed = client.post(f"/api/connections/{cid}/test").json()
     assert failed["ok"] is False and failed["message"] == reason
@@ -327,8 +392,17 @@ def test_modelos_do_claude_cli(client, monkeypatch):
     result = client.get(f"/api/connections/{cid}/models").json()
     assert [m["name"] for m in result["models"]] == ["default", "opus", "sonnet", "haiku"]
     assert result["models"][0] == {"name": "default", "context_window": None,
-                                   "max_output_tokens": None}
+                                   "max_output_tokens": None, "tested": False}
     assert result["free_text"] is False
+
+
+def test_modelos_marcam_os_testados(client, monkeypatch):
+    cid = _create(client)["id"]
+    monkeypatch.setitem(llm_registry._PROVIDERS, "claude_cli", ClaudeCliProvider())
+    monkeypatch.setattr(llm_registry, "TESTED_MODELS", frozenset({"opus"}))
+    models = client.get(f"/api/connections/{cid}/models").json()["models"]
+    assert {m["name"]: m["tested"] for m in models} == {
+        "default": False, "opus": True, "sonnet": False, "haiku": False}
 
 
 def test_modelos_vazios_liberam_texto_livre_e_falha_responde_502(client, monkeypatch):
@@ -341,6 +415,7 @@ def test_modelos_vazios_liberam_texto_livre_e_falha_responde_502(client, monkeyp
     response = client.get(f"/api/connections/{cid}/models")
     assert response.status_code == 502
     assert response.json()["detail"] == "Chave inválida ou sem login."
+    assert "field" not in response.json()
 
 
 # ── remoção ──
@@ -352,7 +427,11 @@ def test_remover_recusa_em_uso_e_apaga_so_a_chave_dela(client):
     run_id = client.post("/api/runs", json={**NEW_RUN, "connection_id": cid}).json()["task_id"]
     busy = client.delete(f"/api/connections/{cid}")
     assert busy.status_code == 409
-    assert "'Tarefa que usa'" in busy.json()["detail"] and run_id in busy.json()["detail"]
+    detail = busy.json()["detail"]
+    assert "'Tarefa que usa'" in detail
+    assert run_id not in detail
+    assert "está em uso" in detail
+    assert "field" not in busy.json()
 
     database.update_run_status(run_id, "done")       # tarefa concluída não bloqueia
     repo = database.create_repo({**REPO, "connection_id": cid})

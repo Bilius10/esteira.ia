@@ -293,7 +293,7 @@ def _build_agent_args(model: str, system_prompt: str, effort: str,
                       partial: bool = False) -> tuple[list[str], dict[str, str]]:
     claude = claude_cli_path()
     if not claude:
-        raise PermanentError("CLI do Claude não encontrado. Instale-o e rode `claude login`.")
+        raise PermanentError("CLI do Claude não encontrado. Instale-o e rode `claude auth login`.")
     args = [claude, "-p", *_ISOLATION, "--output-format", "stream-json", "--verbose"]
     if partial:
         args.append("--include-partial-messages")
@@ -464,7 +464,7 @@ async def run_agent_async(
         raise PermanentError("o repositório clonado desta tarefa não existe mais")
     claude = claude_cli_path()
     if not claude:
-        raise PermanentError("CLI do Claude não encontrado. Instale-o e rode `claude login`.")
+        raise PermanentError("CLI do Claude não encontrado. Instale-o e rode `claude auth login`.")
     partial = await _partial_messages_supported(claude)
     args, env = _build_agent_args(model, system_prompt, effort, partial=partial)
     proc = await asyncio.create_subprocess_exec(
@@ -524,8 +524,8 @@ async def run_agent_async(
 # tempo, como a sondagem do ``--help``. Os valores ficam no nível do módulo para os testes
 # trocarem.
 _TEST_TIMEOUT_S = 10
-# Arquivos que o ``claude login`` costuma deixar na pasta do usuário. Só valem na alternativa
-# para o CLI antigo, que não conhece ``claude auth status``.
+# Arquivos que o ``claude auth login`` costuma deixar na pasta do usuário. Só valem na
+# alternativa para o CLI antigo, que não conhece ``claude auth status``.
 _LOGIN_MARKERS: tuple[Path, ...] = (
     Path.home() / ".claude" / ".credentials.json",
     Path.home() / ".claude.json",
@@ -533,9 +533,9 @@ _LOGIN_MARKERS: tuple[Path, ...] = (
 # Aliases aceitos pelo CLI: "default" usa o modelo padrão da conta.
 _CLI_MODELS = ("default", "opus", "sonnet", "haiku")
 
-_NOT_INSTALLED = "CLI do Claude não instalado. Instale-o e rode claude login."
+_NOT_INSTALLED = "CLI do Claude não instalado. Instale-o e rode claude auth login."
 _NO_ANSWER = "O CLI do Claude não respondeu a tempo."
-_NO_LOGIN = "CLI do Claude sem login. Rode claude login (ou defina ANTHROPIC_API_KEY)."
+_NO_LOGIN = "CLI do Claude sem login. Rode claude auth login (ou defina ANTHROPIC_API_KEY)."
 
 
 def _cli_failed(code: Any) -> ConnectionTestResult:

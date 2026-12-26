@@ -6,6 +6,7 @@
 * ``claude_cli``: provedor que roda o CLI do Claude;
 * ``anthropic_api``: provedor da API da Anthropic (Messages), sobre o loop do harness;
 * ``openai_api``: provedor da API da OpenAI (Responses), sobre o loop do harness;
+* ``gemini_api``: provedor da API do Google Gemini (generateContent), sobre o loop do harness;
 * ``transport``: transporte HTTP comum dos provedores de API (SSE/NDJSON em pedaços, limpeza
   da chave nas mensagens de erro e proxy do sistema);
 * ``registry``: devolve o provedor pelo tipo da conexão;
@@ -15,11 +16,12 @@
 
 Este ``__init__`` reexporta só o contrato e os erros. Quem precisa do registro ou de um
 provedor importa ``app.pipeline.llm.registry``, ``app.pipeline.llm.claude_cli``,
-``app.pipeline.llm.anthropic_api`` ou ``app.pipeline.llm.openai_api`` explicitamente; quem
-precisa do transporte importa ``app.pipeline.llm.transport``; e quem precisa das ferramentas
-ou do loop importa ``app.pipeline.llm.tools`` ou ``app.pipeline.llm.loop`` explicitamente.
-Nada disso é reexportado: assim importar o contrato não carrega o httpx, nenhum provedor nem
-as ferramentas.
+``app.pipeline.llm.anthropic_api``, ``app.pipeline.llm.openai_api`` ou
+``app.pipeline.llm.gemini_api`` explicitamente; quem precisa do transporte importa
+``app.pipeline.llm.transport``; e quem precisa das ferramentas ou do loop importa
+``app.pipeline.llm.tools`` ou ``app.pipeline.llm.loop`` explicitamente. Nada disso é
+reexportado: assim importar o contrato não carrega o httpx, nenhum provedor nem as
+ferramentas.
 """
 from app.pipeline.llm.base import (
     Activity,

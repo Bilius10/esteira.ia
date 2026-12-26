@@ -4,11 +4,11 @@
 ``api`` ou ``local``), se usam chave (``uses_key``) e se usam endereço (``uses_base_url``);
 os tipos CLI trazem também os comandos de instalação e de login mostrados na tela. Só os que
 têm provedor em ``_PROVIDERS`` podem ser cadastrados (``available_kinds`` e
-``is_available``); os disponíveis são ``claude_cli`` (o padrão), ``anthropic_api`` e
-``openai_api``. ``available_kinds`` devolve esses metadados para a interface montar os modos
-e o formulário sozinha: um provedor novo aparece sem mudar a tela. Um tipo desconhecido em
-``get_provider`` gera um erro definitivo (não repetido pelo retry) com a lista dos tipos
-disponíveis.
+``is_available``); os disponíveis são ``claude_cli`` (o padrão), ``anthropic_api``,
+``openai_api`` e ``gemini_api``. ``available_kinds`` devolve esses metadados para a interface
+montar os modos e o formulário sozinha: um provedor novo aparece sem mudar a tela. Um tipo
+desconhecido em ``get_provider`` gera um erro definitivo (não repetido pelo retry) com a lista
+dos tipos disponíveis.
 
 ``TESTED_MODELS`` é a lista única dos modelos que a esteira já testou de ponta a ponta. Ela só
 alimenta o selo "testado" da tela: os demais modelos ganham um aviso, nada é bloqueado.
@@ -19,6 +19,7 @@ from app.pipeline.llm.anthropic_api import AnthropicApiProvider
 from app.pipeline.llm.base import Provider
 from app.pipeline.llm.claude_cli import ClaudeCliProvider
 from app.pipeline.llm.errors import PermanentError
+from app.pipeline.llm.gemini_api import GeminiApiProvider
 from app.pipeline.llm.openai_api import OpenAIApiProvider
 
 DEFAULT_CONNECTION = "claude_cli"
@@ -52,6 +53,7 @@ _PROVIDERS: dict[str, Provider] = {
     "claude_cli": ClaudeCliProvider(),
     "anthropic_api": AnthropicApiProvider(),
     "openai_api": OpenAIApiProvider(),
+    "gemini_api": GeminiApiProvider(),
 }
 
 

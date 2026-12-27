@@ -5,6 +5,7 @@ e ``POST /api/chat`` (NDJSON em pedaços) a partir de respostas roteiradas e gra
 As ferramentas são as de verdade, num workspace temporário: nada sai da máquina.
 """
 import asyncio
+import base64
 import json
 import socket
 import threading
@@ -14,6 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 import app.config as app_config
+from app.pipeline.llm import loop as loop_mod
 from app.pipeline.llm import ollama, registry, tools
 from app.pipeline.llm import transport as transport_mod
 from app.pipeline.llm.base import AgentRequest, ConnectionConfig, ConnectionTestResult, ModelInfo
@@ -23,6 +25,9 @@ from app.pipeline.llm.transport import HttpStatusError
 MODEL = 'llama-teste:latest'
 SYSTEM = 'instruções do agente'
 MAIN_PY = 'VALOR = 4242\n'
+OUTRO_PY = 'OUTRO = 7\n'
+PNG_BYTES = b'\x89PNG\r\n\x1a\nimagem-falsa'
+PDF_BYTES = b'%PDF-1.4\n1 0 obj << /Type /Page >> endobj\n%%EOF\n'
 CHAT = '/api/chat'
 TAGS = '/api/tags'
 SHOW = '/api/show'
@@ -41,8 +46,10 @@ def ndjson_response(*payloads, piece=13):
             'chunks': [data[i:i + piece] for i in range(0, len(data), piece)]}
 
 
-def message_line(content='', tool_calls=None):
+def message_line(content='', tool_calls=None, thinking=None):
     message = {'role': 'assistant', 'content': content}
+    if thinking:
+        message['thinking'] = thinking
     if tool_calls:
         message['tool_calls'] = list(tool_calls)
     return {'model': MODEL, 'message': message, 'done': False}
@@ -68,10 +75,21 @@ def read_response(path='app/main.py'):
                            done_line())
 
 
-def show_body(capabilities=('completion', 'tools'), context=131072):
-    return {'capabilities': list(capabilities),
-            'model_info': {'general.architecture': 'llama', 'llama.context_length': context},
+def reads_response(*paths):
+    """Uma resposta com uma chamada Read por caminho, todas na mesma mensagem."""
+    calls = [tool_call('Read', {'file_path': path}) for path in paths]
+    return ndjson_response(message_line(tool_calls=calls), done_line())
+
+
+def show_body(capabilities=('completion', 'tools'), context=131072, thinking=None):
+    model_info = {'general.architecture': 'llama'}
+    if context is not None:
+        model_info['llama.context_length'] = context
+    body = {'capabilities': list(capabilities), 'model_info': model_info,
             'details': {'family': 'llama'}}
+    if thinking is not None:
+        body['thinking'] = {'values': list(thinking)}
+    return body
 
 
 def tag(name, size):
@@ -264,6 +282,21 @@ def ws(tmp_path):
     return root
 
 
+@pytest.fixture
+def context_spy(monkeypatch):
+    """Registra o ``context_window`` com que o provedor cria o ``LoopProvider``."""
+    seen = []
+    original = ollama.LoopProvider
+
+    class _SpyLoopProvider(original):
+        def __init__(self, *args, **kwargs):
+            seen.append(kwargs.get('context_window'))
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(ollama, 'LoopProvider', _SpyLoopProvider)
+    return seen
+
+
 def make_request(workspace, url, warnings=None, num_ctx=8192, **overrides):
     """Pedido da conexão ollama; ``warnings`` (lista) coleta os avisos da etapa."""
     fields = {'model': MODEL, 'system_prompt': SYSTEM, 'user_message': 'pergunta',
@@ -280,6 +313,17 @@ def provider():
 
 def run(request):
     return asyncio.run(provider().run(request))
+
+
+def _after_assistant(body):
+    """(índice da última mensagem assistant, mensagens depois dela) no corpo do chat."""
+    messages = body['messages']
+    index = max(i for i, m in enumerate(messages) if m['role'] == 'assistant')
+    return index, messages[index + 1:]
+
+
+def _tool_messages(body):
+    return [m for m in body['messages'] if m['role'] == 'tool']
 
 
 # ──────────────────────────── unitários (sem servidor) ────────────────────────────
@@ -384,6 +428,7 @@ def test_lista_os_modelos_com_tamanho_e_ferramentas(fake):
     assert [m.name for m in models] == [MODEL, 'semtools:latest']
     assert [m.size_bytes for m in models] == [4_100_000_000, 900_000_000]
     assert [m.supports_tools for m in models] == [True, False]
+    assert [m.context_window for m in models] == [131072, 4096]
     assert sorted(_show_model(r) for r in fake.posts(SHOW)) == sorted([MODEL, 'semtools:latest'])
     assert fake.posts(CHAT) == []
 
@@ -436,35 +481,109 @@ def test_resposta_simples_e_corpo_do_chat(fake, ws):
     fake.chats = [answer_response('pronto')]
     result = run(make_request(ws, fake.url, []))
     assert result.text == 'pronto' and result.total_tokens == 15
+    assert result.input_tokens == 10 and result.output_tokens == 5
     (show,) = fake.posts(SHOW)
     assert _show_model(show) == MODEL
     (body,) = fake.chat_bodies()
     assert body['model'] == MODEL and body['stream'] is True
-    assert body['options']['num_ctx'] == 8192 and body['options']['num_predict'] == -1
+    assert body['options'] == {'num_ctx': 8192, 'num_predict': -1}
     assert body['keep_alive'] == ollama.KEEP_ALIVE
+    assert 'think' not in body
     first = body['messages'][0]
     assert first['role'] == 'system' and first['content'] == SYSTEM
     assert any(m['role'] == 'user' and 'pergunta' in m['content'] for m in body['messages'])
     names = {item['function']['name'] for item in body['tools']}
     assert names == {spec.name for spec in tools.TOOL_SPECS}
+    for item in body['tools']:
+        assert item['type'] == 'function'
+        assert set(item['function']) == {'name', 'description', 'parameters'}
     for record in fake.requests:
         assert 'authorization' not in record['headers']
 
 
+# ── contexto efetivo ──
+def test_contexto_limitado_ao_maximo_do_modelo(fake, ws, context_spy):
+    fake.shows[MODEL] = json_response(200, show_body(context=4096))
+    fake.chats = [answer_response('pronto')]
+    assert run(make_request(ws, fake.url, num_ctx=8192)).text == 'pronto'
+    (body,) = fake.chat_bodies()
+    assert body['options']['num_ctx'] == 4096
+    assert context_spy == [4096]
+
+
+def test_contexto_da_conexao_quando_menor_que_o_do_modelo(fake, ws, context_spy):
+    fake.chats = [answer_response('pronto')]
+    assert run(make_request(ws, fake.url, num_ctx=8192)).text == 'pronto'
+    (body,) = fake.chat_bodies()
+    assert body['options']['num_ctx'] == 8192
+    assert context_spy == [8192]
+
+
+def test_show_sem_contexto_usa_o_da_conexao(fake, ws, context_spy):
+    fake.shows[MODEL] = json_response(200, show_body(context=None))
+    fake.chats = [answer_response('pronto')]
+    assert run(make_request(ws, fake.url, num_ctx=8192)).text == 'pronto'
+    (body,) = fake.chat_bodies()
+    assert body['options']['num_ctx'] == 8192
+    assert context_spy == [8192]
+
+
+def test_conexao_sem_contexto_usa_o_padrao(fake, ws, context_spy):
+    fake.chats = [answer_response('pronto')]
+    assert run(make_request(ws, fake.url, num_ctx=None)).text == 'pronto'
+    (body,) = fake.chat_bodies()
+    assert body['options']['num_ctx'] == ollama.DEFAULT_NUM_CTX == 32768
+    assert context_spy == [ollama.DEFAULT_NUM_CTX]
+
+
+# ── ferramentas ──
 def test_ferramentas_ida_e_volta(fake, ws):
-    fake.chats = [read_response(), answer_response('feito')]
+    (ws / 'app' / 'outro.py').write_text(OUTRO_PY, encoding='utf-8')
+    calls = [tool_call('Read', {'file_path': 'app/main.py'}),
+             tool_call('Read', {'file_path': 'app/outro.py', 'offset': 1})]
+    fake.chats = [
+        ndjson_response(message_line('vou ', thinking='pen'),
+                        message_line('ler', thinking='sando'),
+                        message_line(tool_calls=calls),
+                        done_line()),
+        answer_response('feito'),
+    ]
     result = run(make_request(ws, fake.url))
     assert result.text == 'feito'
     first, second = fake.chat_bodies()
-    assistant = [m for m in second['messages'] if m['role'] == 'assistant']
-    assert assistant
-    assert assistant[-1]['tool_calls'][0]['function'] == {
-        'name': 'Read', 'arguments': {'file_path': 'app/main.py'}}
-    (tool_message,) = [m for m in second['messages'] if m['role'] == 'tool']
-    assert tool_message['tool_name'] == 'Read'
-    assert 'VALOR = 4242' in tool_message['content']
-    assert 'tool_call_id' not in tool_message
+
+    # a mensagem assistant volta inteira, como veio
+    index, after = _after_assistant(second)
+    assert second['messages'][index] == {'role': 'assistant', 'content': 'vou ler',
+                                         'thinking': 'pensando', 'tool_calls': calls}
+    # depois dela, uma mensagem tool por chamada, na ordem, sem nenhum id
+    assert len(after) == 2
+    for message in after:
+        assert set(message) == {'role', 'tool_name', 'content'}
+        assert message['role'] == 'tool' and message['tool_name'] == 'Read'
+    assert 'VALOR = 4242' in after[0]['content'] and 'OUTRO = 7' not in after[0]['content']
+    assert 'OUTRO = 7' in after[1]['content'] and 'VALOR = 4242' not in after[1]['content']
+    assert ollama._LOCAL_ID_PREFIX not in json.dumps(second)
+
+    # lista de ferramentas estável e no formato function
     assert second['tools'] == first['tools']
+    assert all(item['type'] == 'function' for item in first['tools'])
+
+
+# ── resposta cortada ──
+def test_resposta_cortada_continua_e_junta_as_partes(fake, ws):
+    fake.chats = [
+        ndjson_response(message_line('primeira '), message_line('parte, '), done_line('length')),
+        answer_response('segunda parte'),
+    ]
+    result = run(make_request(ws, fake.url))
+    assert result.text == 'primeira parte, segunda parte'
+    assert result.total_tokens == 30
+    assert len(fake.posts(CHAT)) == 2
+    _first, second = fake.chat_bodies()
+    index, after = _after_assistant(second)
+    assert second['messages'][index] == {'role': 'assistant', 'content': 'primeira parte, '}
+    assert after == [{'role': 'user', 'content': loop_mod.CONTINUE_PROMPT}]
 
 
 def test_erro_passageiro_no_meio_do_stream_repete(fake, ws):
@@ -514,7 +633,7 @@ def test_modelo_sem_ferramentas_roda_so_com_o_prompt(fake, ws):
     assert run(make_request(ws, fake.url, warnings)).text == 'só texto'
     (body,) = fake.chat_bodies()
     assert 'tools' not in body
-    assert any('não usa ferramentas' in warning for warning in warnings)
+    assert sum('não usa ferramentas' in warning for warning in warnings) == 1
 
 
 def test_modelo_nao_instalado_para_antes_do_chat(fake, ws):
@@ -536,11 +655,108 @@ def test_detalhes_que_falham_viram_aviso(fake, ws):
 
 
 def test_prompt_maior_que_o_contexto_para_antes_do_chat(fake, ws):
-    request = make_request(ws, fake.url, num_ctx=2048, user_message='palavra ' * 20000)
+    user_message = 'palavra ' * 20000
+    request = make_request(ws, fake.url, num_ctx=2048, user_message=user_message)
     with pytest.raises(ContextFullError) as raised:
         run(request)
-    assert 'contexto' in str(raised.value)
+    estimated = (loop_mod._estimated_tokens(len(SYSTEM) + len(user_message))
+                 + min(loop_mod.RESPONSE_RESERVE_TOKENS, 2048 // 4))
+    message = str(raised.value)
+    assert 'contexto' in message
+    assert f'cerca de {estimated} tokens' in message
+    assert 'é de 2048 tokens' in message
     assert fake.posts(CHAT) == []
+
+
+# ── raciocínio (think) ──
+def test_think_com_esforco_max_vai_high(fake, ws):
+    fake.shows[MODEL] = json_response(
+        200, show_body(thinking=('low', 'medium', 'high')))
+    fake.chats = [answer_response('pronto')]
+    warnings = []
+    assert run(make_request(ws, fake.url, warnings, effort='max')).text == 'pronto'
+    (body,) = fake.chat_bodies()
+    assert body['think'] == 'high'
+    assert not any('raciocínio' in warning for warning in warnings)
+
+
+def test_think_fora_dos_niveis_vai_sem_think_e_avisa_uma_vez(fake, ws):
+    fake.shows[MODEL] = json_response(200, show_body(thinking=('high',)))
+    fake.chats = [read_response(), answer_response('pronto')]
+    warnings = []
+    assert run(make_request(ws, fake.url, warnings, effort='low')).text == 'pronto'
+    bodies = fake.chat_bodies()
+    assert len(bodies) == 2
+    assert all('think' not in body for body in bodies)
+    think_warnings = [w for w in warnings if 'nível de raciocínio' in w]
+    assert len(think_warnings) == 1
+    assert 'low' in think_warnings[0] and MODEL in think_warnings[0]
+
+
+def test_sem_niveis_de_think_nunca_envia_think(fake, ws):
+    fake.chats = [read_response(), answer_response('pronto')]
+    warnings = []
+    assert run(make_request(ws, fake.url, warnings, effort='max')).text == 'pronto'
+    assert all('think' not in body for body in fake.chat_bodies())
+    assert not any('raciocínio' in warning for warning in warnings)
+
+
+# ── imagem e PDF ──
+def test_imagem_com_vision_vai_em_images_e_pdf_vira_nota(fake, ws):
+    (ws / 'app' / 'foto.png').write_bytes(PNG_BYTES)
+    (ws / 'app' / 'doc.pdf').write_bytes(PDF_BYTES)
+    fake.shows[MODEL] = json_response(
+        200, show_body(capabilities=('completion', 'tools', 'vision')))
+    fake.chats = [reads_response('app/foto.png', 'app/doc.pdf'), answer_response('vi')]
+    warnings = []
+    assert run(make_request(ws, fake.url, warnings, num_ctx=65536)).text == 'vi'
+    _first, second = fake.chat_bodies()
+    image, pdf = _tool_messages(second)
+    assert image['images'] == [base64.b64encode(PNG_BYTES).decode('ascii')]
+    assert ollama._UNSUPPORTED_FILE_NOTE not in image['content']
+    assert 'images' not in pdf
+    assert pdf['content'].endswith(ollama._UNSUPPORTED_FILE_NOTE)
+    assert warnings.count(ollama._FILE_WARNINGS['pdf']) == 1
+    assert ollama._FILE_WARNINGS['image'] not in warnings
+
+
+def test_sem_vision_imagem_e_pdf_viram_nota_com_aviso_uma_vez_por_tipo(fake, ws):
+    (ws / 'app' / 'foto.png').write_bytes(PNG_BYTES)
+    (ws / 'app' / 'outra.png').write_bytes(PNG_BYTES + b'-2')
+    (ws / 'app' / 'doc.pdf').write_bytes(PDF_BYTES)
+    (ws / 'app' / 'outro.pdf').write_bytes(PDF_BYTES + b'%2\n')
+    fake.chats = [reads_response('app/foto.png', 'app/doc.pdf'),
+                  reads_response('app/outra.png', 'app/outro.pdf'),
+                  answer_response('feito')]
+    warnings = []
+    assert run(make_request(ws, fake.url, warnings, num_ctx=65536)).text == 'feito'
+    last = fake.chat_bodies()[-1]
+    messages = _tool_messages(last)
+    assert len(messages) == 4
+    for message in messages:
+        assert 'images' not in message
+        assert message['content'].endswith(ollama._UNSUPPORTED_FILE_NOTE)
+    assert warnings.count(ollama._FILE_WARNINGS['image']) == 1
+    assert warnings.count(ollama._FILE_WARNINGS['pdf']) == 1
+
+
+# ── aviso de carga do modelo ──
+def test_aviso_de_carga_antes_da_primeira_chamada_uma_vez_por_execucao(fake, ws):
+    events = []
+
+    def on_warning(message):
+        events.append((message, len(fake.posts(CHAT))))
+
+    load = f'Carregando o modelo {MODEL} no Ollama; a primeira resposta pode demorar.'
+    fake.chats = [read_response(), answer_response('pronto')]
+    assert run(make_request(ws, fake.url, on_warning=on_warning)).text == 'pronto'
+    assert len(fake.posts(CHAT)) == 2
+    assert [chats for message, chats in events if message == load] == [0]
+
+    events.clear()
+    fake.chats = [answer_response('de novo')]
+    assert run(make_request(ws, fake.url, on_warning=on_warning)).text == 'de novo'
+    assert [chats for message, chats in events if message == load] == [2]
 
 
 # ──────────────────────────── fila por endereço ────────────────────────────

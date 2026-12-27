@@ -5,6 +5,10 @@
  *
  * * As respostas atrasadas da lista de modelos são descartadas (contador de pedido).
  * * O selo "testado" só informa: nenhum modelo é bloqueado.
+ * * Cada opção mostra, na linha ``.combo-meta``, o contexto, o tamanho em disco (quando a
+ *   conexão informa ``size_bytes``, ex.: "4,1 GB") e "sem ferramentas" para o modelo com
+ *   ``supports_tools === false``. Escolher um modelo sem ferramentas acrescenta ao aviso do
+ *   campo que ele não consegue ler o repositório.
  * * ``'default'`` (o modelo padrão da conta no CLI) só fica no campo quando a conexão o
  *   oferece; nas demais ele é limpo assim que a lista chega, e o campo vazio é preenchido com
  *   ``'default'`` quando a conexão o oferece.
@@ -23,8 +27,34 @@ const PLACEHOLDER = 'Escolha ou digite o modelo';
 const FREE_TEXT = 'Não está na lista? Digite o nome do modelo.';
 const TESTED_HINT = 'Testado pela esteira.';
 const UNTESTED_HINT = 'Este modelo ainda não foi testado pela esteira.';
+const NO_TOOLS_HINT = 'Este modelo não usa ferramentas: ele não consegue ler o repositório e roda só com o prompt da etapa.';
+const NO_TOOLS_META = 'sem ferramentas';
 const DEFAULT_MODEL = 'default';
 const TOKENS = new Intl.NumberFormat('pt-BR');
+const ONE_DECIMAL = new Intl.NumberFormat('pt-BR', { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+const BYTES_PER_GB = 1e9;
+const BYTES_PER_MB = 1e6;
+
+/** Tamanho em disco em pt-BR: GB com uma casa ("4,1 GB") ou MB inteiros; vazio se inválido. */
+export function formatSize(bytes) {
+  const value = Number(bytes);
+  if (!Number.isFinite(value) || value <= 0) return '';
+  if (value >= BYTES_PER_GB) return `${ONE_DECIMAL.format(value / BYTES_PER_GB)} GB`;
+  return `${TOKENS.format(Math.max(1, Math.round(value / BYTES_PER_MB)))} MB`;
+}
+
+/** Linha de detalhes de um modelo: contexto, tamanho e "sem ferramentas", por ' · '. */
+function metaText(model) {
+  const parts = [];
+  const context = Number(model.context_window);
+  if (model.context_window && Number.isFinite(context) && context > 0) {
+    parts.push(`contexto de ${TOKENS.format(context)} tokens`);
+  }
+  const size = formatSize(model.size_bytes);
+  if (size) parts.push(size);
+  if (model.supports_tools === false) parts.push(NO_TOOLS_META);
+  return parts.join(' · ');
+}
 
 /**
  * Monta o campo dentro de ``fieldEl`` (um ``.field``). O input recebe o id ``idPrefix``.
@@ -77,7 +107,7 @@ export function createModelCombo(fieldEl, { idPrefix = 'model' } = {}) {
 
   fieldEl.replaceChildren(label, combo, hint);
 
-  let models = [];          // modelos da conexão atual: [{name, context_window, tested}]
+  let models = [];          // modelos da conexão atual: [{name, context_window, tested, ...}]
   let connectionId = null;  // conexão cujos modelos estão (ou estarão) na lista
   let requestSeq = 0;       // descarta respostas de pedidos antigos
   let loading = null;       // promessa da última carga da lista (ready())
@@ -112,11 +142,11 @@ export function createModelCombo(fieldEl, { idPrefix = 'model' } = {}) {
     name.className = 'combo-name';
     name.textContent = String(model.name);
     text.append(name);
-    const context = Number(model.context_window);
-    if (model.context_window && Number.isFinite(context) && context > 0) {
+    const details = metaText(model);
+    if (details) {
       const meta = document.createElement('span');
       meta.className = 'combo-meta';
-      meta.textContent = `contexto de ${TOKENS.format(context)} tokens`;
+      meta.textContent = details;
       text.append(meta);
     }
     item.append(text);
@@ -204,11 +234,13 @@ export function createModelCombo(fieldEl, { idPrefix = 'model' } = {}) {
   function updateHint() {
     const value = input.value.trim();
     let seal = '';
+    let noTools = '';
     if (value) {
       const tested = models.some(m => m.tested && m.name === value);
       seal = tested ? TESTED_HINT : UNTESTED_HINT;
+      if (models.some(m => m.name === value && m.supports_tools === false)) noTools = NO_TOOLS_HINT;
     }
-    hint.textContent = [loadError, seal].filter(Boolean).join(' ');
+    hint.textContent = [loadError, seal, noTools].filter(Boolean).join(' ');
   }
 
   /**

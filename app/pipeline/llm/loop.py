@@ -693,16 +693,22 @@ class LoopProvider(Provider):
     janela, o texto é cortado e o arquivo é omitido com aviso próprio. A resposta final
     válida é entregue mesmo acima da janela e as falhas novas seguidas têm limite próprio
     (``MAX_FAILED_CALLS``).
+
+    ``tools`` (opcional) é a lista de ferramentas repassada ao ``HarnessLoop``: ``None``
+    mantém ``tools.TOOL_SPECS``, e uma sequência vazia faz a conversa inteira sem
+    ferramentas (a lista continua a mesma em todas as chamadas).
     """
 
     handles_format_correction = True
     handles_retries = True
 
     def __init__(self, client: ModelClient, kind: str, *,
-                 context_window: Optional[int] = None) -> None:
+                 context_window: Optional[int] = None,
+                 tools: Optional[Sequence[Any]] = None) -> None:
         self.client = client
         self.kind = kind
         self.context_window = context_window
+        self.tools = tools
 
     async def run(self, request: AgentRequest,
                   on_activity: Optional[ActivityCallback] = None) -> AgentResult:
@@ -713,6 +719,7 @@ class LoopProvider(Provider):
             model=request.model,
             effort=request.effort,
             workspace=request.workspace,
+            tools=self.tools,
             context_window=self.context_window,
             on_activity=on_activity,
             format_check=request.format_check,

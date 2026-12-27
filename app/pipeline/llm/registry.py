@@ -1,14 +1,15 @@
 """Registro dos provedores de LLM por tipo de conexão.
 
 ``CONNECTION_KINDS`` lista os tipos de conexão previstos, com o rótulo, o modo (``cli``,
-``api`` ou ``local``), se usam chave (``uses_key``) e se usam endereço (``uses_base_url``);
-os tipos CLI trazem também os comandos de instalação e de login mostrados na tela. Só os que
-têm provedor em ``_PROVIDERS`` podem ser cadastrados (``available_kinds`` e
-``is_available``); os disponíveis são ``claude_cli`` (o padrão), ``anthropic_api``,
-``openai_api`` e ``gemini_api``. ``available_kinds`` devolve esses metadados para a interface
-montar os modos e o formulário sozinha: um provedor novo aparece sem mudar a tela. Um tipo
-desconhecido em ``get_provider`` gera um erro definitivo (não repetido pelo retry) com a lista
-dos tipos disponíveis.
+``api`` ou ``local``), se usam chave (``uses_key``), se usam endereço (``uses_base_url``) e
+se usam tamanho de contexto (``uses_context``). Os tipos CLI trazem também os comandos de
+instalação e de login mostrados na tela; os que usam contexto trazem o endereço padrão
+(``default_base_url``) e o contexto padrão (``default_num_ctx``). Só os que têm provedor em
+``_PROVIDERS`` podem ser cadastrados (``available_kinds`` e ``is_available``); os disponíveis
+são ``claude_cli`` (o padrão), ``anthropic_api``, ``openai_api``, ``gemini_api`` e ``ollama``.
+``available_kinds`` devolve esses metadados para a interface montar os modos e o formulário
+sozinha: um provedor novo aparece sem mudar a tela. Um tipo desconhecido em ``get_provider``
+gera um erro definitivo (não repetido pelo retry) com a lista dos tipos disponíveis.
 
 ``TESTED_MODELS`` é a lista única dos modelos que a esteira já testou de ponta a ponta. Ela só
 alimenta o selo "testado" da tela: os demais modelos ganham um aviso, nada é bloqueado.
@@ -20,6 +21,7 @@ from app.pipeline.llm.base import Provider
 from app.pipeline.llm.claude_cli import ClaudeCliProvider
 from app.pipeline.llm.errors import PermanentError
 from app.pipeline.llm.gemini_api import GeminiApiProvider
+from app.pipeline.llm.ollama import DEFAULT_BASE_URL, DEFAULT_NUM_CTX, OllamaProvider
 from app.pipeline.llm.openai_api import OpenAIApiProvider
 
 DEFAULT_CONNECTION = "claude_cli"
@@ -41,7 +43,9 @@ CONNECTION_KINDS: dict[str, dict] = {
                    "uses_key": True},
     "gemini_api": {"label": "Gemini (API)", "uses_base_url": False, "mode": "api",
                    "uses_key": True},
-    "ollama": {"label": "Ollama", "uses_base_url": True, "mode": "local", "uses_key": False},
+    "ollama": {"label": "Ollama", "uses_base_url": True, "mode": "local", "uses_key": False,
+               "uses_context": True, "default_base_url": DEFAULT_BASE_URL,
+               "default_num_ctx": DEFAULT_NUM_CTX},
 }
 
 # Modelos que a esteira já testou de ponta a ponta. Lista única, começa vazia; os demais só
@@ -54,6 +58,7 @@ _PROVIDERS: dict[str, Provider] = {
     "anthropic_api": AnthropicApiProvider(),
     "openai_api": OpenAIApiProvider(),
     "gemini_api": GeminiApiProvider(),
+    "ollama": OllamaProvider(),
 }
 
 
@@ -76,8 +81,9 @@ def available_kinds() -> list[dict]:
     """Tipos que podem ser cadastrados, na ordem prevista.
 
     Cada item traz ``{kind, label, mode, uses_base_url, uses_key, install_command,
-    login_command}``; os comandos vêm como texto vazio quando não se aplicam. Os tipos sem
-    provedor não aparecem.
+    login_command, uses_context, default_base_url, default_num_ctx}``; os comandos e o
+    endereço padrão vêm como texto vazio e o contexto padrão como ``None`` quando não se
+    aplicam. Os tipos sem provedor não aparecem.
     """
     return [
         {
@@ -88,6 +94,9 @@ def available_kinds() -> list[dict]:
             "uses_key": bool(meta.get("uses_key")),
             "install_command": meta.get("install_command", ""),
             "login_command": meta.get("login_command", ""),
+            "uses_context": bool(meta.get("uses_context")),
+            "default_base_url": meta.get("default_base_url", ""),
+            "default_num_ctx": meta.get("default_num_ctx"),
         }
         for kind, meta in CONNECTION_KINDS.items()
         if kind in _PROVIDERS

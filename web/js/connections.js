@@ -3,7 +3,12 @@
  * cadastro por modo (API, CLI ou local), edição, teste e remoção.
  *
  * * Os modos e os tipos vêm de ``GET /api/connections/kinds``: um provedor novo aparece
- *   sozinho, e um modo só é mostrado se houver tipo registrado para ele.
+ *   sozinho, e um modo só é mostrado se houver tipo registrado para ele. Os campos do tipo
+ *   (chave, endereço e tamanho do contexto) e os padrões (``default_base_url`` e
+ *   ``default_num_ctx``) também vêm de lá, sem constantes fixas aqui.
+ * * Modo Ollama (``uses_context``): cadastro sem chave, com endereço e "Tamanho do contexto
+ *   (tokens)" preenchidos com os padrões; a nota diz que o código não sai da máquina. A lista
+ *   mostra ``endereço · contexto de N`` e o teste ok mostra a mensagem do servidor.
  * * A chave só entra: o campo é ``password`` com ``autocomplete=new-password``, nunca
  *   recebe o valor salvo, é limpo depois de salvar e ao fechar o painel, e a chave nunca é
  *   guardada em variável de módulo nem colocada em atributo.
@@ -37,10 +42,11 @@ const TITLES = {
 const NOTES = {
   api: '<strong>O código do repositório será enviado a este provedor</strong>, e o uso é cobrado na sua conta dele.',
   cli: 'A esteira só abre o programa oficial, que você instalou e no qual já entrou. <strong>Ela não vê nem guarda o seu login.</strong> Valem os limites do seu plano e os termos do provedor.',
+  local: 'Com o Ollama e o modelo na sua máquina, o código <strong>não é enviado a um provedor</strong>. Modelos pequenos podem não conseguir entregar tarefas grandes.',
 };
 const EDIT_NOTE = 'Dá para salvar mesmo com falha no teste. As tarefas desta conexão só iniciam depois que ela funcionar.';
 const SAVED_BUT_FAILED = 'Conexão salva, mas o teste falhou. Corrija e salve de novo, ou feche para manter assim.';
-const TESTED_SAVED_CONFIG = 'O teste usou a configuração salva. Salve para testar a nova chave ou o novo endereço.';
+const TESTED_SAVED_CONFIG = 'O teste usou a configuração salva. Salve para testar a nova chave, o novo endereço ou o novo contexto.';
 const KEY_HINT_CREATE = 'Fica em um arquivo protegido neste computador, fora do banco e do repositório. Depois de salva, só os 4 últimos caracteres aparecem.';
 const KEY_HINT_EDIT = 'A chave salva nunca volta para a tela. Para trocar, cole a nova.';
 const TEST_LABEL = 'Testar conexão';
@@ -48,9 +54,10 @@ const TEST_TITLE_CREATE = 'Salva a conexão e faz o teste';
 const TEST_TITLE_EDIT = 'Testa a conexão salva, sem salvar as mudanças';
 const OK_NOW = 'Funcionando · testada agora';
 const FAIL_DEFAULT = 'Falha ao testar a conexão.';
+const NUMBER = new Intl.NumberFormat('pt-BR');
 
 // Campo do erro devolvido pela API -> input do formulário.
-const FIELD_INPUTS = { name: 'cName', api_key: 'cKey', base_url: 'cBaseUrl', kind: 'cKind' };
+const FIELD_INPUTS = { name: 'cName', api_key: 'cKey', base_url: 'cBaseUrl', kind: 'cKind', num_ctx: 'cNumCtx' };
 
 let _containerEl = null;
 let _onChanged = null;
@@ -103,6 +110,11 @@ export function initConnections(containerEl, { onChanged } = {}) {
               <label class="field-label" for="cBaseUrl">Endereço</label>
               <input type="url" id="cBaseUrl" autocapitalize="off" spellcheck="false" placeholder="http://localhost:11434">
             </div>
+            <div class="field" id="cNumCtxField" hidden>
+              <label class="field-label" for="cNumCtx">Tamanho do contexto (tokens)</label>
+              <input type="text" inputmode="numeric" id="cNumCtx" autocomplete="off" aria-describedby="cNumCtxHint">
+              <p class="field-hint" id="cNumCtxHint">Quanto o modelo consegue ler de uma vez. Mais contexto usa mais memória; se ficar lento, diminua.</p>
+            </div>
             <ol class="steps-cli" id="cSteps" hidden></ol>
             <div class="test-row">
               <button type="button" class="action-btn" id="cTest">${TEST_LABEL}</button>
@@ -133,7 +145,7 @@ export function initConnections(containerEl, { onChanged } = {}) {
   _el('cSubmit').addEventListener('click', _submit);
   _el('cTest').addEventListener('click', _onTestClick);
   _el('cRemove').addEventListener('click', _remove);
-  for (const id of ['cName', 'cKey', 'cBaseUrl']) {
+  for (const id of ['cName', 'cKey', 'cBaseUrl', 'cNumCtx']) {
     _el(id).addEventListener('keydown', (e) => {
       if (e.key !== 'Enter') return;
       e.preventDefault();
@@ -262,9 +274,9 @@ function _setWarning(text) {
   el.hidden = !text;
 }
 
-/** Resultado de um teste feito no formulário, ao lado do botão. */
+/** Resultado de um teste feito no formulário, ao lado do botão (com a mensagem do servidor). */
 function _showTestResult(result) {
-  if (result.ok) _setState(OK_NOW, 'ok');
+  if (result.ok) _setState(result.message || OK_NOW, 'ok');
   else _setState(result.message || FAIL_DEFAULT, 'err');
 }
 
@@ -299,6 +311,9 @@ function _fallbackMeta(conn) {
     uses_base_url: Boolean(conn.base_url),
     install_command: '',
     login_command: '',
+    uses_context: Boolean(conn.num_ctx),
+    default_base_url: '',
+    default_num_ctx: null,
   };
 }
 
@@ -319,10 +334,19 @@ function _relativeTime(at) {
   return days === 1 ? 'há 1 dia' : `há ${days} dias`;
 }
 
+/** 'Funcionando. 2 modelos instalados.' vira 'Funcionando · 2 modelos instalados'. */
+function _compactMessage(text) {
+  return String(text).split('. ').join(' · ').replace(/\.\s*$/, '');
+}
+
 /** Situação do último teste: ``{cls: 'ok' | 'err' | '', text}``. */
 function _stateOf(conn) {
   const test = conn.last_test || {};
   if (test.ok === true) {
+    const meta = _kindMeta(conn.kind);
+    if (meta && meta.uses_context && test.message) {
+      return { cls: 'ok', text: _compactMessage(test.message) };
+    }
     return { cls: 'ok', text: test.at ? `Funcionando · testada ${_relativeTime(test.at)}` : 'Funcionando' };
   }
   if (test.ok === false) return { cls: 'err', text: test.message || 'O último teste falhou.' };
@@ -331,6 +355,12 @@ function _stateOf(conn) {
 
 function _metaText(conn) {
   const meta = _kindMeta(conn.kind);
+  if (meta && meta.uses_context) {
+    const base = conn.base_url || meta.default_base_url || '';
+    const size = Number(conn.num_ctx);
+    if (Number.isFinite(size) && size > 0) return `${base} · contexto de ${NUMBER.format(size)}`;
+    return base;
+  }
   const parts = [];
   if (meta && MODES[meta.mode]) parts.push(MODES[meta.mode].title);
   parts.push(conn.kind_label || conn.kind);
@@ -433,6 +463,7 @@ function _resetForm() {
   _el('cName').value = '';
   _el('cKey').value = '';
   _el('cBaseUrl').value = '';
+  _el('cNumCtx').value = '';
   _autoName = '';
   const select = _el('cKind');
   select.replaceChildren();
@@ -440,6 +471,7 @@ function _resetForm() {
   _el('cModes').hidden = true;
   _el('cKeyField').hidden = true;
   _el('cBaseUrlField').hidden = true;
+  _el('cNumCtxField').hidden = true;
   _el('cSteps').hidden = true;
   _el('cNote').hidden = true;
   _el('cEditNote').hidden = true;
@@ -542,7 +574,7 @@ async function _copy(text, codeEl) {
   }
 }
 
-/** Mostra os campos do tipo escolhido (chave, endereço, passos do CLI e notas). */
+/** Mostra os campos do tipo escolhido (chave, endereço, contexto, passos do CLI e notas). */
 function _applyKind() {
   const meta = _currentMeta();
   const editing = _view === 'edit';
@@ -557,6 +589,18 @@ function _applyKind() {
   _el('cKeyHint').textContent = editing ? KEY_HINT_EDIT : KEY_HINT_CREATE;
   _el('cKeyField').hidden = !(meta && meta.uses_key);
   _el('cBaseUrlField').hidden = !(meta && meta.uses_base_url);
+  _el('cNumCtxField').hidden = !(meta && meta.uses_context);
+  if (!editing && meta) {
+    // Padrões do tipo vindos de /kinds, só nos campos vazios.
+    const baseUrl = _el('cBaseUrl');
+    if (meta.uses_base_url && meta.default_base_url && !baseUrl.value.trim()) {
+      baseUrl.value = meta.default_base_url;
+    }
+    const numCtx = _el('cNumCtx');
+    if (meta.uses_context && meta.default_num_ctx && !numCtx.value.trim()) {
+      numCtx.value = String(meta.default_num_ctx);
+    }
+  }
   _el('cTest').title = editing ? TEST_TITLE_EDIT : TEST_TITLE_CREATE;
   _renderCliSteps(meta);
   const note = meta ? NOTES[meta.mode] || '' : '';
@@ -607,6 +651,7 @@ function _fillEdit(conn) {
   _el('cName').value = conn.name || '';
   _autoName = '';
   _el('cBaseUrl').value = conn.base_url || '';
+  _el('cNumCtx').value = conn.num_ctx === null || conn.num_ctx === undefined ? '' : String(conn.num_ctx);
   _applyKind();
   const state = _stateOf(conn);
   _setState(state.text, state.cls);
@@ -635,12 +680,14 @@ function _onTestClick() {
   else if (_view === 'create') _save({ stay: true });   // a API só testa conexões gravadas
 }
 
-/** Há chave nova ou endereço diferente ainda não salvos? O teste usa só o que está gravado. */
+/** Há chave nova, endereço ou contexto diferentes ainda não salvos? O teste usa só o gravado. */
 function _hasUnsavedConfig(conn) {
   const meta = _currentMeta();
   if (!meta) return false;
   if (meta.uses_key && _el('cKey').value.trim()) return true;
-  return Boolean(meta.uses_base_url && _el('cBaseUrl').value.trim() !== (conn.base_url || ''));
+  if (meta.uses_base_url && _el('cBaseUrl').value.trim() !== (conn.base_url || '')) return true;
+  const saved = conn.num_ctx === null || conn.num_ctx === undefined ? '' : String(conn.num_ctx);
+  return Boolean(meta.uses_context && _el('cNumCtx').value.trim() !== saved);
 }
 
 /** Edição: testa a conexão gravada, sem salvar, e mostra o resultado ao lado do botão. */
@@ -700,6 +747,12 @@ async function _save({ stay }) {
   const body = { name };
   if (!editing) body.kind = meta.kind;
   if (meta.uses_base_url) body.base_url = _el('cBaseUrl').value.trim();
+  if (meta.uses_context) {
+    // Só dígitos vira número; outro texto vai como foi digitado, para o servidor responder
+    // o erro no campo do contexto.
+    const rawCtx = _el('cNumCtx').value.trim();
+    body.num_ctx = /^\d+$/.test(rawCtx) ? Number(rawCtx) : rawCtx;
+  }
   const keyInput = _el('cKey');
   // Vazio na edição mantém a chave atual. A chave só passa do campo para o corpo.
   if (meta.uses_key && keyInput.value.trim()) body.api_key = keyInput.value.trim();

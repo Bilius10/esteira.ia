@@ -1,9 +1,10 @@
 """Transporte HTTP assíncrono comum dos provedores de API, sobre ``httpx``.
 
-* ``HttpTransport``: ``get_json`` (consulta curta, com ``short_timeout``) e os geradores
-  assíncronos ``stream_sse``/``stream_ndjson`` (POST em stream, com ``stream_timeout``).
-  Cada chamada abre o seu próprio ``httpx.AsyncClient`` e, no fim normal, no erro, no
-  ``aclose()`` ou no cancelamento, fecha a resposta e o client antes de propagar;
+* ``HttpTransport``: ``get_json`` e ``post_json`` (consultas curtas, com ``short_timeout``) e
+  os geradores assíncronos ``stream_sse``/``stream_ndjson`` (POST em stream, com
+  ``stream_timeout``). Cada chamada abre o seu próprio ``httpx.AsyncClient`` e, no fim
+  normal, no erro, no ``aclose()`` ou no cancelamento, fecha a resposta e o client antes de
+  propagar;
 * tempo limite: só para conectar (``CONNECT_TIMEOUT_S``). No stream não há tempo limite de
   leitura nem de escrita, porque o modelo pode pensar por muito tempo antes do primeiro byte.
   Também não há nenhum atraso artificial;
@@ -18,8 +19,11 @@
   mesmo ``AuthError``;
 * erros: status fora de 2xx vira ``HttpStatusError`` (com o corpo já limpo por ``redact``) e
   falha de rede vira ``TransientError``, sem a exceção original, que poderia trazer a chave.
-  ``redact`` troca o segredo e também as formas escapadas dele (``repr``, bytes ``b'...'`` e
-  JSON).
+  A falha ao abrir a conexão (conexão recusada ou tempo de conexão esgotado) vira
+  ``ConnectFailedError``, subclasse de ``TransientError`` com a mesma mensagem: assim quem
+  precisa (ex.: o provedor ``ollama``) separa "servidor desligado" das outras falhas de rede
+  sem depender do texto. ``redact`` troca o segredo e também as formas escapadas dele
+  (``repr``, bytes ``b'...'`` e JSON).
 
 Nada aqui registra em log corpo, cabeçalho ou chave.
 """
@@ -50,6 +54,13 @@ _NEWLINE = re.compile(r"\r\n|\r|\n")
 # Faixa aceita num segredo: ASCII imprimível sem espaço.
 _SECRET_MIN_CHAR = 0x21
 _SECRET_MAX_CHAR = 0x7E
+
+
+class ConnectFailedError(TransientError):
+    """Não foi possível abrir a conexão com o servidor (recusada ou tempo de conexão esgotado).
+
+    Continua sendo ``TransientError`` (repetível) e tem a mesma mensagem da falha de rede.
+    """
 
 
 def is_valid_secret(value: Any) -> bool:
@@ -302,15 +313,24 @@ class HttpTransport:
             raise AuthError(INVALID_KEY_MESSAGE) from None
 
     def _network_error(self, exc: BaseException) -> TransientError:
+        """Falha de rede como ``TransientError``, sem a exceção original e sem os segredos.
+
+        A conexão recusada ou o tempo de conexão esgotado (``httpx.ConnectError`` e
+        ``httpx.ConnectTimeout``) viram ``ConnectFailedError``, com a mesma mensagem.
+        """
         detail = self.redact(str(exc) or type(exc).__name__)
-        return TransientError(f"falha de rede ao falar com o provedor: {detail}")
+        message = f"falha de rede ao falar com o provedor: {detail}"
+        if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
+            return ConnectFailedError(message)
+        return TransientError(message)
 
     def _http_error(self, exc: httpx.HTTPError) -> ProviderError:
         """Erro do ``httpx`` traduzido.
 
         Um ``LocalProtocolError`` de cabeçalho (ex.: chave com quebra de linha) vira
         ``AuthError`` com a mensagem fixa, sem o texto original (que traria a chave escapada).
-        Os demais viram falha de rede (``TransientError``).
+        Os demais viram falha de rede (``TransientError``, ou ``ConnectFailedError`` quando a
+        conexão não abriu).
         """
         if isinstance(exc, httpx.LocalProtocolError) and "header" in str(exc).lower():
             return AuthError(INVALID_KEY_MESSAGE)
@@ -335,6 +355,31 @@ class HttpTransport:
         try:
             try:
                 response = await client.get(path, params=params)
+                await self._check_status(response)
+            except UnicodeEncodeError:
+                raise AuthError(INVALID_KEY_MESSAGE) from None
+            except httpx.HTTPError as exc:
+                raise self._http_error(exc) from None
+            try:
+                return response.json()
+            except ValueError:
+                raise TransientError("a resposta do provedor não é um JSON válido") from None
+        finally:
+            await client.aclose()
+
+    async def post_json(self, path: str, json_body: Any) -> Any:
+        """POST curto (``short_timeout``) que devolve o JSON da resposta.
+
+        Igual a ``get_json``: uma chave inválida vira ``AuthError`` antes de criar o client,
+        status fora de 2xx vira ``HttpStatusError``, falha de rede vira ``TransientError`` (ou
+        ``ConnectFailedError``) e a resposta que não é JSON vira ``TransientError``. O client
+        é fechado sempre.
+        """
+        self._check_secrets()
+        client = self._client(short_timeout())
+        try:
+            try:
+                response = await client.post(path, json=json_body)
                 await self._check_status(response)
             except UnicodeEncodeError:
                 raise AuthError(INVALID_KEY_MESSAGE) from None

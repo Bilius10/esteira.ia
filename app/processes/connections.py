@@ -4,25 +4,35 @@ as tarefas e migração inicial.
 * Só os tipos com provedor nesta versão podem ser cadastrados (``registry.available_kinds``).
 * A chave só entra: vai para o keystore (``app/processes/keystore.py``) e nunca volta nas
   respostas, que trazem só ``has_key`` e os 4 últimos caracteres (``public``). Editar sem
-  chave (ou com chave em branco) mantém a atual.
+  chave (ou com chave em branco) mantém a atual. Os tipos sem chave (ex.: ``ollama``) são
+  cadastrados sem chave nenhuma.
 * A chave com espaço, caractere de controle ou caractere fora do ASCII imprimível é recusada
   com 422 em todos os tipos, no cadastro e na edição, antes de gravar qualquer coisa. A
   mensagem nunca repete a chave.
-* O resultado do último teste é limpo quando uma chave nova é gravada ou o endereço muda
-  (a conexão nova ainda não foi testada); mudar só o nome mantém o resultado.
+* Endereço: nos tipos com endereço padrão (``default_base_url``, ex.: ``ollama``), o vazio
+  vira o padrão; o endereço é gravado sem as barras finais.
+* Tamanho do contexto (``num_ctx``): só nos tipos que usam contexto (``uses_context``). No
+  cadastro, ausente ou vazio vira o padrão do tipo (``default_num_ctx``); o valor tem de ser
+  um inteiro entre ``_NUM_CTX_MIN`` e ``_NUM_CTX_MAX`` (número ou texto só com dígitos). Nos
+  demais tipos, mandar o campo é 422.
+* O resultado do último teste é limpo quando uma chave nova é gravada, o endereço muda ou o
+  tamanho do contexto muda (a conexão nova ainda não foi testada); mudar só o nome mantém o
+  resultado.
 * O teste rápido (``test``) chama ``Provider.test_connection`` com tempo limite e traduz as
   falhas para português (``reason_for``); o resultado fica gravado na conexão. Por defesa, a
   chave é trocada por ``****`` na mensagem antes do corte em ``_MESSAGE_MAX``.
 * A lista de modelos (``models``) marca com ``tested`` os modelos de
-  ``registry.TESTED_MODELS``; os demais só ganham um aviso na tela, nada é bloqueado.
+  ``registry.TESTED_MODELS``; os demais só ganham um aviso na tela, nada é bloqueado. O
+  tamanho (``size_bytes``) e a marca de ferramentas (``supports_tools``) só aparecem quando
+  o provedor os informa.
 * A remoção é recusada (409) enquanto uma tarefa não concluída ou um repositório usa a
   conexão; a mensagem cita as tarefas pelo título e os repositórios pelo nome. Ao remover, o
   arquivo de chave dela é apagado antes da linha do banco: se ele não puder ser apagado, a
   remoção responde erro (500) e a conexão é mantida.
 * ``snapshot`` devolve a cópia do nome e do tipo gravada na tarefa.
 * Os erros de validação (``ConnectionsError`` com 422) dizem o campo que falhou (``field``:
-  ``kind``, ``name``, ``base_url``, ``api_key`` ou ``connection_id``), para a interface mostrar
-  a mensagem junto dele.
+  ``kind``, ``name``, ``base_url``, ``api_key``, ``num_ctx`` ou ``connection_id``), para a
+  interface mostrar a mensagem junto dele.
 
 Nunca registra em log o corpo das requisições nem a chave.
 """
@@ -30,6 +40,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 import uuid
 from typing import Any, Optional
@@ -47,6 +58,7 @@ from app.pipeline.llm.errors import (
     RateLimitError,
     TransientError,
 )
+from app.pipeline.llm.ollama import OllamaNotRunningError
 from app.pipeline.llm.transport import is_valid_secret
 from app.processes import keystore
 
@@ -59,6 +71,13 @@ _INITIAL_KIND = "claude_cli"
 _TEST_TIMEOUT_S = 20
 _MESSAGE_MAX = 300
 _MASK = "****"
+
+# Limites do tamanho do contexto (tokens).
+_NUM_CTX_MIN = 2048
+_NUM_CTX_MAX = 1_048_576
+_NUM_CTX_INVALID = ("Informe o tamanho do contexto como um número inteiro entre 2.048 e "
+                    "1.048.576.")
+_DIGITS = re.compile(r"[0-9]+")
 
 _NOT_FOUND = "Conexão não encontrada."
 _NOT_FOUND_CHOOSE = "Conexão não encontrada: escolha uma conexão da lista."
@@ -73,9 +92,9 @@ _EMPTY_SNAPSHOT = {"connection_name": "", "connection_kind": ""}
 class ConnectionsError(Exception):
     """Falha de uma operação com conexão, com o status HTTP correspondente.
 
-    ``field`` diz qual campo causou a falha (``kind``, ``name``, ``base_url``, ``api_key`` ou
-    ``connection_id``), para a interface mostrar a mensagem junto dele. Fica ``None`` quando a
-    falha não é de um campo (404, 409, 500 e 502).
+    ``field`` diz qual campo causou a falha (``kind``, ``name``, ``base_url``, ``api_key``,
+    ``num_ctx`` ou ``connection_id``), para a interface mostrar a mensagem junto dele. Fica
+    ``None`` quando a falha não é de um campo (404, 409, 500 e 502).
     """
 
     def __init__(self, status_code: int, message: str, field: Optional[str] = None) -> None:
@@ -115,6 +134,7 @@ def public(row: dict) -> dict:
         "kind_label": _kind_label(row["kind"]),
         "name": row["name"],
         "base_url": row.get("base_url") or "",
+        "num_ctx": row.get("num_ctx"),
         "created_at": row.get("created_at"),
         "updated_at": row.get("updated_at"),
         "last_test": {
@@ -171,16 +191,58 @@ def _clean_name(name: Optional[str]) -> str:
 
 
 def _clean_base_url(meta: dict, base_url: Optional[str]) -> str:
+    """Endereço validado: vazio usa o padrão do tipo (quando há) e sai sem barras finais."""
     url = (base_url or "").strip()
     if not meta.get("uses_base_url"):
         if url:
             raise ConnectionsError(422, f"O tipo {meta['label']} não usa endereço.",
                                    field="base_url")
         return ""
+    if not url and meta.get("default_base_url"):
+        url = meta["default_base_url"]
     if not url.lower().startswith(("http://", "https://")):
         raise ConnectionsError(422, "Informe um endereço que comece com http:// ou https://.",
                                field="base_url")
-    return url
+    return url.rstrip("/")
+
+
+def _is_blank(value: Any) -> bool:
+    return value is None or (isinstance(value, str) and not value.strip())
+
+
+def _parse_int(value: Any) -> Optional[int]:
+    """Inteiro de um ``int`` (``bool`` não vale) ou de um texto só com dígitos; senão ``None``."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if _DIGITS.fullmatch(text):
+            return int(text)
+    return None
+
+
+def _clean_num_ctx(meta: dict, value: Any, *, creating: bool) -> Optional[int]:
+    """Tamanho do contexto validado (422 no campo ``num_ctx``).
+
+    * tipos sem contexto: ausente ou vazio devolve ``None``; outro valor é recusado;
+    * tipos com contexto: ausente ou vazio no cadastro vira ``default_num_ctx``; o valor tem
+      de ser inteiro (ou texto só com dígitos) entre ``_NUM_CTX_MIN`` e ``_NUM_CTX_MAX``.
+    """
+    if not meta.get("uses_context"):
+        if _is_blank(value):
+            return None
+        raise ConnectionsError(422, f"O tipo {meta['label']} não usa tamanho de contexto.",
+                               field="num_ctx")
+    if _is_blank(value):
+        if creating:
+            return meta.get("default_num_ctx")
+        raise ConnectionsError(422, _NUM_CTX_INVALID, field="num_ctx")
+    number = _parse_int(value)
+    if number is None or not _NUM_CTX_MIN <= number <= _NUM_CTX_MAX:
+        raise ConnectionsError(422, _NUM_CTX_INVALID, field="num_ctx")
+    return number
 
 
 def _secret(value: Optional[SecretStr]) -> str:
@@ -214,11 +276,12 @@ def create(req: ConnectionCreateRequest) -> dict:
     meta = _kind_meta(kind)
     name = _clean_name(req.name)
     base_url = _clean_base_url(meta, req.base_url)
+    num_ctx = _clean_num_ctx(meta, req.num_ctx, creating=True)
     key = _secret(req.api_key)
     _check_key(key)
     connection_id = str(uuid.uuid4())
     database.create_connection({"id": connection_id, "kind": kind, "name": name,
-                                "base_url": base_url})
+                                "base_url": base_url, "num_ctx": num_ctx})
     if key:
         try:
             keystore.save(connection_id, key)
@@ -229,12 +292,13 @@ def create(req: ConnectionCreateRequest) -> dict:
 
 
 def update(connection_id: str, req: ConnectionUpdateRequest) -> dict:
-    """Edita nome, endereço e chave. Campo ausente mantém o valor; o tipo não muda.
+    """Edita nome, endereço, contexto e chave. Campo ausente mantém o valor; o tipo não muda.
 
-    Uma chave nova (não vazia) ou um endereço diferente do atual ainda não foram testados:
-    nesses casos o resultado do último teste (``last_test_*``) é limpo. Mudar só o nome, ou
-    mandar o mesmo endereço sem chave nova, mantém o resultado. A chave com caractere inválido
-    é recusada (422) antes de gravar: a chave, o nome e o resultado do teste atuais ficam.
+    Uma chave nova (não vazia), um endereço diferente do atual ou um contexto diferente do
+    atual ainda não foram testados: nesses casos o resultado do último teste (``last_test_*``)
+    é limpo. Mudar só o nome, ou mandar os mesmos valores sem chave nova, mantém o resultado.
+    A chave com caractere inválido é recusada (422) antes de gravar: a chave, o nome e o
+    resultado do teste atuais ficam.
     """
     row = _get_row(connection_id)
     meta = registry.CONNECTION_KINDS.get(row["kind"]) or {
@@ -244,9 +308,15 @@ def update(connection_id: str, req: ConnectionUpdateRequest) -> dict:
         data["name"] = _clean_name(req.name)
     if req.base_url is not None:
         data["base_url"] = _clean_base_url(meta, req.base_url)
+    if req.num_ctx is not None:
+        num_ctx = _clean_num_ctx(meta, req.num_ctx, creating=False)
+        if num_ctx is not None:
+            data["num_ctx"] = num_ctx
     key = _secret(req.api_key)
     _check_key(key)
-    reset = bool(key) or ("base_url" in data and data["base_url"] != (row.get("base_url") or ""))
+    reset = (bool(key)
+             or ("base_url" in data and data["base_url"] != (row.get("base_url") or ""))
+             or ("num_ctx" in data and data["num_ctx"] != row.get("num_ctx")))
     if key:
         _save_key(connection_id, key)
     updated = database.update_connection(connection_id, data, reset_test=reset)
@@ -286,9 +356,9 @@ def remove(connection_id: str) -> None:
 
 # ──────────────────────────── teste e modelos ────────────────────────────
 def _config(row: dict) -> ConnectionConfig:
-    """Configuração entregue ao provedor, com a chave lida do keystore."""
+    """Configuração entregue ao provedor, com a chave lida do keystore e o contexto."""
     return ConnectionConfig(kind=row["kind"], base_url=row.get("base_url") or "",
-                            api_key=keystore.load(row["id"]))
+                            api_key=keystore.load(row["id"]), num_ctx=row.get("num_ctx"))
 
 
 def connection_config(connection_id: Optional[str]) -> Optional[ConnectionConfig]:
@@ -311,11 +381,16 @@ def connection_config(connection_id: Optional[str]) -> Optional[ConnectionConfig
 
 
 def reason_for(exc: BaseException) -> str:
-    """Motivo em português de uma falha do provedor."""
+    """Motivo em português de uma falha do provedor.
+
+    O Ollama desligado devolve a própria mensagem (com o endereço e o pedido para iniciá-lo).
+    """
     if isinstance(exc, AuthError):
         return "Chave inválida ou sem login."
     if isinstance(exc, NoCreditError):
         return "Conta sem saldo."
+    if isinstance(exc, OllamaNotRunningError):
+        return str(exc)
     if isinstance(exc, (TransientError, RateLimitError, TimeoutError, asyncio.TimeoutError)):
         return "Servidor fora do ar ou sem resposta."
     return "Falha ao testar a conexão."
@@ -361,11 +436,25 @@ async def test(connection_id: str) -> dict:
     return {"ok": ok, "message": message, "connection": public(_get_row(connection_id))}
 
 
+def _model_item(item: Any, tested: frozenset) -> dict:
+    """Um modelo da lista. ``size_bytes`` e ``supports_tools`` só entram quando informados."""
+    entry = {"name": item.name, "context_window": item.context_window,
+             "max_output_tokens": item.max_output_tokens, "tested": item.name in tested}
+    size = getattr(item, "size_bytes", None)
+    if size is not None:
+        entry["size_bytes"] = size
+    supports_tools = getattr(item, "supports_tools", None)
+    if supports_tools is not None:
+        entry["supports_tools"] = supports_tools
+    return entry
+
+
 async def models(connection_id: str) -> dict:
     """Modelos da conexão: ``{models: [...], free_text}``; ``free_text`` quando a lista é vazia.
 
     Cada modelo traz ``name``, ``context_window``, ``max_output_tokens`` e ``tested``
-    (verdadeiro quando o nome está em ``registry.TESTED_MODELS``).
+    (verdadeiro quando o nome está em ``registry.TESTED_MODELS``) e, só quando o provedor
+    informa, ``size_bytes`` (tamanho em disco) e ``supports_tools``.
     """
     row = _get_row(connection_id)
     key: Optional[str] = None
@@ -380,11 +469,7 @@ async def models(connection_id: str) -> dict:
         _log_unexpected("listar os modelos", connection_id, exc)
         raise ConnectionsError(502, _mask(reason_for(exc), key)) from None
     tested = registry.TESTED_MODELS
-    listed = [
-        {"name": item.name, "context_window": item.context_window,
-         "max_output_tokens": item.max_output_tokens, "tested": item.name in tested}
-        for item in items or []
-    ]
+    listed = [_model_item(item, tested) for item in items or []]
     return {"models": listed, "free_text": not listed}
 
 

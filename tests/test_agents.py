@@ -222,6 +222,35 @@ def test_texto_antes_de_ferramenta_nao_entra_na_resposta():
     assert parser.answer is None
 
 
+def _parser_with(*messages):
+    """StreamParser alimentado com (id da mensagem, bloco), um evento por bloco."""
+    parser = claude_cli.StreamParser()
+    for message_id, block in messages:
+        parser.feed({"type": "assistant", "message": {"id": message_id, "content": [block]}})
+    return parser
+
+
+def test_resposta_cortada_sobrevive_a_ferramentas_antes_da_continuacao():
+    def say(text):
+        return {"type": "text", "text": text}
+
+    read = {"type": "tool_use", "name": "Read", "input": {"file_path": "a.py"}}
+    start, middle, end = '```json\n{"files": [{"path": "a.py", "con', 'tent": "x = ', '1"}]}\n```'
+    parser = _parser_with(("m1", say("Vou conferir")), ("m1", read), ("m2", say(start)),
+                          ("m3", read), ("m4", say("Já tenho o contexto.")), ("m4", read),
+                          ("m5", say(end)))
+    assert parser.answer == start + end
+    # Cortada duas vezes, com ferramenta depois de cada corte.
+    parser = _parser_with(("m1", say(start)), ("m2", read), ("m3", say(middle)), ("m4", read),
+                          ("m5", say(end)))
+    assert parser.answer == start + middle + end
+    # O agente recomeçou do zero: vale só a resposta nova, que o evento final já traz inteira.
+    whole = '{"files": [{"path": "a.py", "content": "x = 1"}]}'
+    assert _parser_with(("m1", say(start)), ("m2", read), ("m3", say(whole))).answer is None
+    # Comentário na mesma mensagem da ferramenta não é resposta.
+    assert _parser_with(("m1", say("Vou ler")), ("m1", read), ("m2", say(whole))).answer is None
+
+
 def test_limite_de_tokens_esgotado_continua_sendo_erro(monkeypatch, tmp_path):
     repo = fake_cli(monkeypatch, tmp_path, [
         message("m1", {"type": "text", "text": '{"files": ['}), RESUME,

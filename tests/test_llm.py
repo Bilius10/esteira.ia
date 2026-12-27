@@ -15,8 +15,10 @@ import app.pipeline.agents.base as base
 from app import database
 from app.models import LogLevel
 from app.pipeline.agents import prompting, stream
-from app.pipeline.llm import anthropic_api, claude_cli, gemini_api, registry
+from app.pipeline.llm import anthropic_api, claude_cli, gemini_api, ollama, registry
 from app.pipeline.llm import base as llm_base
+from app.pipeline.llm import loop as llm_loop
+from app.pipeline.llm import tools as llm_tools
 from app.pipeline.llm.errors import (
     AgentStuckError,
     AuthError,
@@ -193,35 +195,48 @@ def test_registro_devolve_o_provedor_do_claude(monkeypatch):
     assert registry.DEFAULT_CONNECTION == "claude_cli"
 
 
-@pytest.mark.parametrize("kind", ["ollama", "", None])
+@pytest.mark.parametrize("kind", ["codex_cli", "", None])
 def test_registro_com_tipo_desconhecido_para_com_erro_claro(kind):
     with pytest.raises(PermanentError, match="tipo de conexão desconhecido") as err:
         registry.get_provider(kind)
-    assert "Disponíveis: anthropic_api, claude_cli, gemini_api, openai_api" in str(err.value)
+    assert "Disponíveis: anthropic_api, claude_cli, gemini_api, ollama, openai_api" in str(err.value)
     assert not err.value.retryable
 
 
 def test_registro_lista_so_os_tipos_com_provedor():
     assert set(registry.CONNECTION_KINDS) == {"claude_cli", "codex_cli", "anthropic_api",
                                               "openai_api", "gemini_api", "ollama"}
-    assert registry.CONNECTION_KINDS["ollama"] == {"label": "Ollama", "uses_base_url": True,
-                                                   "mode": "local", "uses_key": False}
+    ollama_meta = registry.CONNECTION_KINDS["ollama"]
+    assert {key: ollama_meta[key] for key in ("label", "uses_base_url", "mode", "uses_key",
+                                              "uses_context", "default_base_url",
+                                              "default_num_ctx")} == {
+        "label": "Ollama", "uses_base_url": True, "mode": "local", "uses_key": False,
+        "uses_context": True, "default_base_url": "http://localhost:11434",
+        "default_num_ctx": 32768}
+    no_context = {"uses_context": False, "default_base_url": "", "default_num_ctx": None}
     assert registry.available_kinds() == [
         {"kind": "claude_cli", "label": "Claude (CLI)", "mode": "cli", "uses_base_url": False,
          "uses_key": False, "install_command": "npm install -g @anthropic-ai/claude-code",
-         "login_command": "claude auth login"},
+         "login_command": "claude auth login", **no_context},
         {"kind": "anthropic_api", "label": "Anthropic (API)", "mode": "api",
-         "uses_base_url": False, "uses_key": True, "install_command": "", "login_command": ""},
+         "uses_base_url": False, "uses_key": True, "install_command": "", "login_command": "",
+         **no_context},
         {"kind": "openai_api", "label": "OpenAI (API)", "mode": "api",
-         "uses_base_url": False, "uses_key": True, "install_command": "", "login_command": ""},
+         "uses_base_url": False, "uses_key": True, "install_command": "", "login_command": "",
+         **no_context},
         {"kind": "gemini_api", "label": "Gemini (API)", "mode": "api",
-         "uses_base_url": False, "uses_key": True, "install_command": "", "login_command": ""}]
+         "uses_base_url": False, "uses_key": True, "install_command": "", "login_command": "",
+         **no_context},
+        {"kind": "ollama", "label": "Ollama", "mode": "local", "uses_base_url": True,
+         "uses_key": False, "install_command": "", "login_command": "",
+         "uses_context": True, "default_base_url": "http://localhost:11434",
+         "default_num_ctx": 32768}]
     assert registry.is_available("claude_cli") and registry.is_available(" claude_cli ")
     assert registry.is_available("anthropic_api")
     assert registry.is_available("openai_api")
     assert registry.is_available("gemini_api")
-    assert (not registry.is_available("ollama") and not registry.is_available("codex_cli")
-            and not registry.is_available("xpto"))
+    assert registry.is_available("ollama")
+    assert not registry.is_available("codex_cli") and not registry.is_available("xpto")
     assert not registry.is_available("") and not registry.is_available(None)
 
 
@@ -229,6 +244,13 @@ def test_registro_devolve_o_provedor_do_gemini():
     provider = registry.get_provider("gemini_api")
     assert isinstance(provider, gemini_api.GeminiApiProvider)
     assert provider.kind == "gemini_api"
+    assert provider.handles_retries is True and provider.handles_format_correction is True
+
+
+def test_registro_devolve_o_provedor_do_ollama():
+    provider = registry.get_provider("ollama")
+    assert isinstance(provider, ollama.OllamaProvider)
+    assert provider.kind == "ollama"
     assert provider.handles_retries is True and provider.handles_format_correction is True
 
 
@@ -254,6 +276,39 @@ def test_provedor_do_claude_repassa_o_pedido(monkeypatch, tmp_path):
     assert seen == {"model": "opus", "system": "s", "user": "u", "effort": "high",
                     "workspace": tmp_path, "on_activity": cb}
     assert result.text == "pronto" and result.total_tokens == 9
+
+
+# ── LoopProvider: a lista de ferramentas da conversa ──
+class ToolsSpyClient(llm_base.ModelClient):
+    """Cliente de modelo que grava a lista de ferramentas de cada chamada e responde texto."""
+
+    def __init__(self):
+        self.tools_seen = []
+
+    async def stream(self, *, instructions, history, tools, model, effort, allow_tools):
+        self.tools_seen.append(tuple(tools))
+        yield llm_base.TextDelta("pronto")
+        yield llm_base.StreamEnd(llm_base.StopReason.END, llm_base.Usage(1, 1))
+
+
+def test_loop_provider_sem_ferramentas_manda_a_lista_vazia(tmp_path):
+    client = ToolsSpyClient()
+    provider = llm_loop.LoopProvider(client, "gravador", tools=())
+    request = llm_base.AgentRequest(model="m", system_prompt="s", user_message="u",
+                                    workspace=tmp_path)
+    result = asyncio.run(provider.run(request))
+    assert result.text == "pronto"
+    assert client.tools_seen and all(seen == () for seen in client.tools_seen)
+
+
+def test_loop_provider_usa_as_ferramentas_padrao(tmp_path):
+    client = ToolsSpyClient()
+    provider = llm_loop.LoopProvider(client, "gravador")
+    request = llm_base.AgentRequest(model="m", system_prompt="s", user_message="u",
+                                    workspace=tmp_path)
+    assert asyncio.run(provider.run(request)).text == "pronto"
+    assert client.tools_seen
+    assert all(seen == tuple(llm_tools.TOOL_SPECS) for seen in client.tools_seen)
 
 
 # ── fachada e call_agent sobre o registro ──
@@ -293,7 +348,7 @@ def test_fachada_monta_o_pedido_e_usa_o_registro(monkeypatch, tmp_path):
 
 def test_fachada_com_conexao_desconhecida_para_com_erro(tmp_path):
     with pytest.raises(PermanentError, match="tipo de conexão desconhecido"):
-        asyncio.run(REAL_FACADE("opus", "s", "u", workspace=tmp_path, connection="ollama"))
+        asyncio.run(REAL_FACADE("opus", "s", "u", workspace=tmp_path, connection="codex_cli"))
 
 
 def test_call_agent_usa_o_provedor_do_registro(monkeypatch, tmp_path):

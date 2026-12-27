@@ -27,11 +27,13 @@ esteira a viu; NULL nos registros antigos, que a primeira busca só preenche).
 
 Conexões de LLM: a tabela ``connections`` (``CREATE TABLE IF NOT EXISTS``) guarda tipo,
 nome, endereço, datas e o resultado do último teste. Ela não tem coluna de chave: as chaves
-ficam no keystore (``app/processes/keystore.py``). A conexão padrão de cada repositório fica
-em ``repos.connection_id``, criada pela migração aditiva. A conexão de cada tarefa fica no
-``task_input_json`` (``connection_id`` e a cópia ``connection_name``/``connection_kind``),
-consultada com ``json_extract``. ``migrate_initial_connection`` cria, uma única vez, a conexão
-inicial das instalações antigas e vincula a ela as tarefas e os repositórios existentes.
+ficam no keystore (``app/processes/keystore.py``). A coluna ``connections.num_ctx`` (tamanho
+do contexto, só nos tipos que usam contexto) vem da migração aditiva e fica NULL nas conexões
+existentes. A conexão padrão de cada repositório fica em ``repos.connection_id``, criada pela
+migração aditiva. A conexão de cada tarefa fica no ``task_input_json`` (``connection_id`` e a
+cópia ``connection_name``/``connection_kind``), consultada com ``json_extract``.
+``migrate_initial_connection`` cria, uma única vez, a conexão inicial das instalações antigas
+e vincula a ela as tarefas e os repositórios existentes.
 
 A tabela ``meta`` (``key``/``value``, ``CREATE TABLE IF NOT EXISTS``) guarda marcas internas
 do banco. A marca ``INITIAL_CONNECTION_MARK`` registra que a migração da conexão inicial já foi
@@ -209,8 +211,9 @@ def init_db(db_path: str | None = None) -> sqlite3.Connection:
     Bancos antigos ganham a coluna ``runs.repo_id``, a tabela ``repo_issues``, as
     colunas da busca de issues (``repos.sync_issues``, ``repos.last_sync_at``,
     ``repos.last_sync_error`` e ``repo_issues.seen_hash``), a tabela ``connections``, a
-    coluna ``repos.connection_id`` e a tabela ``meta`` sem perder dados. As marcas já
-    gravadas em ``meta`` são preservadas.
+    coluna ``connections.num_ctx`` (NULL nas conexões existentes), a coluna
+    ``repos.connection_id`` e a tabela ``meta`` sem perder dados. As marcas já gravadas em
+    ``meta`` são preservadas.
     """
     global _conn
     path = db_path or settings.db_path
@@ -236,6 +239,8 @@ def init_db(db_path: str | None = None) -> sqlite3.Connection:
             # Conexão padrão do repositório (NULL nos repositórios já cadastrados).
             _ensure_column(conn, "repos", "connection_id", "TEXT REFERENCES connections(id)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_repos_connection ON repos(connection_id)")
+            # Tamanho do contexto da conexão (NULL nas existentes e nos tipos sem contexto).
+            _ensure_column(conn, "connections", "num_ctx", "INTEGER")
         _conn = conn
     return conn
 
@@ -877,8 +882,8 @@ def link_run_repo(run_id: str, repo_id: int) -> bool:
 
 # ──────────────────────────── conexões de LLM ────────────────────────────
 _CONNECTION_SELECT = (
-    "SELECT id, kind, name, base_url, created_at, updated_at, last_test_at, last_test_ok, "
-    "last_test_message FROM connections"
+    "SELECT id, kind, name, base_url, num_ctx, created_at, updated_at, last_test_at, "
+    "last_test_ok, last_test_message FROM connections"
 )
 # _RUN_CONNECTION (connection_id gravado no task_input da run) fica junto de list_runs.
 
@@ -893,20 +898,22 @@ def _connection_row_to_dict(row: sqlite3.Row) -> dict:
 
 
 def _insert_connection(conn: sqlite3.Connection, connection_id: str, kind: str, name: str,
-                       base_url: str, now: float) -> None:
+                       base_url: str, now: float, num_ctx: Optional[int] = None) -> None:
     """INSERT da conexão na transação de quem chama."""
     conn.execute(
-        "INSERT INTO connections (id, kind, name, base_url, created_at) VALUES (?, ?, ?, ?, ?)",
-        (connection_id, kind, name, base_url or "", now),
+        "INSERT INTO connections (id, kind, name, base_url, num_ctx, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (connection_id, kind, name, base_url or "", num_ctx, now),
     )
 
 
 def create_connection(data: dict) -> dict:
-    """Grava uma conexão (``id``, ``kind``, ``name`` e ``base_url``) e devolve o registro."""
+    """Grava uma conexão (``id``, ``kind``, ``name``, ``base_url`` e, opcional, ``num_ctx``)
+    e devolve o registro."""
     conn = _get_conn()
     with _lock, conn:
         _insert_connection(conn, data["id"], data["kind"], data["name"],
-                           data.get("base_url", ""), time.time())
+                           data.get("base_url", ""), time.time(), num_ctx=data.get("num_ctx"))
     return get_connection(data["id"])
 
 
@@ -923,7 +930,8 @@ def list_connections() -> list[dict]:
 
 
 def update_connection(connection_id: str, data: dict, reset_test: bool = False) -> dict | None:
-    """Atualiza só ``name`` e ``base_url`` (o tipo nunca muda) e grava ``updated_at``.
+    """Atualiza só ``name``, ``base_url`` e ``num_ctx`` (o tipo nunca muda) e grava
+    ``updated_at``.
 
     Com ``reset_test``, limpa também o resultado do último teste (``last_test_at`` e
     ``last_test_ok`` viram NULL e ``last_test_message`` vira ``''``), no mesmo
@@ -931,7 +939,7 @@ def update_connection(connection_id: str, data: dict, reset_test: bool = False) 
 
     Devolve o registro atualizado, ou ``None`` se o id não existir.
     """
-    fields = [key for key in ("name", "base_url") if key in data]
+    fields = [key for key in ("name", "base_url", "num_ctx") if key in data]
     sets = [f"{key} = ?" for key in fields] + ["updated_at = ?"]
     params: list[Any] = [data[key] for key in fields] + [time.time()]
     if reset_test:

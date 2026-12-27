@@ -711,7 +711,7 @@ def _migrate(name="Claude (CLI)", connection_id=None):
 
 def test_init_db_cria_connections_sem_coluna_de_chave():
     columns = {r["name"] for r in database._fetchall("PRAGMA table_info(connections)")}
-    assert columns == {"id", "kind", "name", "base_url", "created_at", "updated_at",
+    assert columns == {"id", "kind", "name", "base_url", "num_ctx", "created_at", "updated_at",
                        "last_test_at", "last_test_ok", "last_test_message"}
     assert not any("key" in c or "secret" in c for c in columns)
     repo_columns = [r["name"] for r in database._fetchall("PRAGMA table_info(repos)")]
@@ -754,6 +754,48 @@ def test_banco_antigo_ganha_connections_e_repos_connection_id(tmp_path):
     repo = database.get_repo(1)
     assert repo["full_name"] == "Acme/Api" and repo["connection_id"] is None
     assert database.get_meta(database.INITIAL_CONNECTION_MARK) is None
+
+
+def test_banco_antigo_ganha_a_coluna_num_ctx(tmp_path):
+    path = tmp_path / "antigo.db"
+    cid = str(uuid.uuid4())
+    raw = sqlite3.connect(path)
+    raw.executescript("""
+        CREATE TABLE connections (
+            id                TEXT PRIMARY KEY,
+            kind              TEXT NOT NULL,
+            name              TEXT NOT NULL,
+            base_url          TEXT NOT NULL DEFAULT '',
+            created_at        REAL NOT NULL,
+            updated_at        REAL,
+            last_test_at      REAL,
+            last_test_ok      INTEGER,
+            last_test_message TEXT NOT NULL DEFAULT ''
+        );
+    """)
+    raw.execute("INSERT INTO connections (id, kind, name, base_url, created_at) "
+                "VALUES (?, ?, ?, ?, ?)", (cid, "claude_cli", "Claude", "", 1.0))
+    raw.commit()
+    raw.close()
+
+    database.init_db(str(path))
+    database.init_db(str(path))       # idempotente
+    columns = [r["name"] for r in database._fetchall("PRAGMA table_info(connections)")]
+    assert columns.count("num_ctx") == 1
+    row = database.get_connection(cid)
+    assert row["name"] == "Claude" and row["num_ctx"] is None
+
+
+def test_conexao_guarda_o_tamanho_do_contexto():
+    cid = str(uuid.uuid4())
+    created = database.create_connection({"id": cid, "kind": "ollama", "name": "Ollama",
+                                          "base_url": "http://localhost:11434", "num_ctx": 8192})
+    assert created["num_ctx"] == 8192
+    assert database.get_connection(cid)["num_ctx"] == 8192
+    updated = database.update_connection(cid, {"num_ctx": 16384})
+    assert updated["num_ctx"] == 16384 and updated["updated_at"]
+    assert database.update_connection(cid, {"name": "Outro"})["num_ctx"] == 16384
+    assert _connection()["num_ctx"] is None
 
 
 def test_init_db_cria_meta_e_preserva_a_marca(tmp_path):

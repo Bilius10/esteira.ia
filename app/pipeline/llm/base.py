@@ -269,16 +269,21 @@ class AgentRequest:
 # ──────────────────────────── conexões ────────────────────────────
 @dataclass(frozen=True)
 class ConnectionConfig:
-    """Dados de uma conexão entregues ao provedor para testar ou listar os modelos.
+    """Dados de uma conexão entregues ao provedor para testar, listar os modelos ou rodar.
 
     ``kind`` é o tipo da conexão, ``base_url`` o endereço (vazio nos tipos que não usam) e
     ``api_key`` a chave lida do keystore, ou ``None``. A chave fica fora do repr e da
     comparação.
+
+    ``num_ctx`` é o tamanho do contexto da conexão, em tokens, só nos tipos que usam contexto
+    (ex.: ``ollama``); ``None`` nos demais. Não é segredo: aparece no repr e entra na
+    comparação. Fica depois de ``api_key`` para não mudar quem cria o objeto por posição.
     """
 
     kind: str
     base_url: str = ""
     api_key: Optional[str] = field(default=None, repr=False, compare=False)
+    num_ctx: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -292,12 +297,19 @@ class ConnectionTestResult:
 
 @dataclass(frozen=True)
 class ModelInfo:
-    """Um modelo oferecido pela conexão. Os limites ficam ``None`` quando o provedor não
-    informa."""
+    """Um modelo oferecido pela conexão. Os campos opcionais ficam ``None`` quando o provedor
+    não informa.
+
+    ``context_window`` e ``max_output_tokens`` são os limites do modelo, ``size_bytes`` o
+    tamanho em disco (modelos locais) e ``supports_tools`` diz se o modelo aceita ferramentas.
+    Os campos novos ficam no fim: quem cria o objeto por posição continua igual.
+    """
 
     name: str
     context_window: Optional[int] = None
     max_output_tokens: Optional[int] = None
+    size_bytes: Optional[int] = None
+    supports_tools: Optional[bool] = None
 
 
 class Provider(ABC):

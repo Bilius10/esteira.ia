@@ -14,7 +14,8 @@ from app import database
 from app.main import app
 from app.pipeline import lifecycle
 from app.pipeline.engine import RUNS
-from app.pipeline.llm.base import ConnectionTestResult
+from app.pipeline.llm import ollama
+from app.pipeline.llm.base import ConnectionTestResult, ModelInfo, Provider
 from app.pipeline.llm.claude_cli import ClaudeCliProvider
 from app.pipeline.llm.errors import AuthError, NoCreditError, RateLimitError, TransientError
 from app.processes import connections, keystore
@@ -25,21 +26,28 @@ SECRET = "SEGREDO"
 NEW_RUN = {"title": "Tarefa que usa", "description": "x", "repo_url": "github.com/a/b"}
 REPO = {"slug": "acme/api", "full_name": "Acme/Api", "url": "https://github.com/Acme/Api"}
 EMPTY_TEST = {"at": None, "ok": None, "message": ""}
+OLLAMA_URL = "http://localhost:11434"
+OLLAMA_OK = "Funcionando. 2 modelos instalados."
 # Chaves coladas errado: quebra de linha, espaço interno, acento, controle e tabulação.
 INVALID_KEYS = ["sk-ant-abc\nSEGREDO-1", "sk-ant abc-SEGREDO", "sk-ant-SEGREDO-ação",
                 "sk-ant-\x01-SEGREDO", "sk-ant-\tSEGREDO"]
 INVALID_IDS = ["quebra", "espaco", "acento", "controle", "tab"]
+# Metadados dos tipos que não usam tamanho de contexto.
+NO_CONTEXT = {"uses_context": False, "default_base_url": "", "default_num_ctx": None}
 # Tipos que podem ser cadastrados, com os metadados que a tela usa para montar os modos.
 KINDS = [
     {"kind": "claude_cli", "label": "Claude (CLI)", "mode": "cli", "uses_base_url": False,
      "uses_key": False, "install_command": "npm install -g @anthropic-ai/claude-code",
-     "login_command": "claude auth login"},
+     "login_command": "claude auth login", **NO_CONTEXT},
     {"kind": "anthropic_api", "label": "Anthropic (API)", "mode": "api", "uses_base_url": False,
-     "uses_key": True, "install_command": "", "login_command": ""},
+     "uses_key": True, "install_command": "", "login_command": "", **NO_CONTEXT},
     {"kind": "openai_api", "label": "OpenAI (API)", "mode": "api", "uses_base_url": False,
-     "uses_key": True, "install_command": "", "login_command": ""},
+     "uses_key": True, "install_command": "", "login_command": "", **NO_CONTEXT},
     {"kind": "gemini_api", "label": "Gemini (API)", "mode": "api", "uses_base_url": False,
-     "uses_key": True, "install_command": "", "login_command": ""},
+     "uses_key": True, "install_command": "", "login_command": "", **NO_CONTEXT},
+    {"kind": "ollama", "label": "Ollama", "mode": "local", "uses_base_url": True,
+     "uses_key": False, "install_command": "", "login_command": "", "uses_context": True,
+     "default_base_url": OLLAMA_URL, "default_num_ctx": 32768},
 ]
 
 
@@ -79,9 +87,9 @@ def test_kinds_lista_so_os_tipos_com_provedor(client):
 def test_kinds_nao_expoem_tipos_sem_provedor(client):
     kinds = client.get("/api/connections/kinds").json()["kinds"]
     listed = {item["kind"] for item in kinds}
-    assert listed == {"claude_cli", "anthropic_api", "openai_api", "gemini_api"}
-    assert "codex_cli" not in listed and "ollama" not in listed
-    assert {item["mode"] for item in kinds} == {"cli", "api"}
+    assert listed == {"claude_cli", "anthropic_api", "openai_api", "gemini_api", "ollama"}
+    assert "codex_cli" not in listed
+    assert {item["mode"] for item in kinds} == {"cli", "api", "local"}
 
 
 def test_criar_com_chave_devolve_so_o_sufixo(client):
@@ -104,8 +112,7 @@ def test_criar_sem_chave(client):
 
 @pytest.mark.parametrize("body, fragment", [
     ({"kind": "codex_cli", "name": "Codex"}, "ainda não está disponível"),
-    ({"kind": "ollama", "name": "Local", "base_url": "http://localhost:11434"},
-     "ainda não está disponível"),
+    ({"kind": "ollama", "name": "Local", "base_url": "ftp://x"}, "comece com http"),
     ({"kind": "xpto", "name": "X"}, "Tipo de conexão desconhecido"),
     ({"kind": "claude_cli", "name": "   "}, "Informe o nome"),
     ({"kind": "claude_cli", "name": "C", "base_url": "http://x"}, "não usa endereço"),
@@ -172,10 +179,11 @@ def test_corpo_invalido_nao_devolve_a_chave(client):
     ("post", {"kind": "claude_cli", "name": "C", "base_url": "http://x", "api_key": KEY},
      "base_url"),
     ("post", {"kind": "claude_cli", "name": "C", "api_key": "sk-ant abc-SEGREDO"}, "api_key"),
+    ("post", {"kind": "ollama", "name": "L", "num_ctx": 0}, "num_ctx"),
     ("put", {"name": "Outro", "api_key": "sk-ant abc-SEGREDO"}, "api_key"),
     ("put", {"name": "   "}, "name"),
 ], ids=["nome", "tipo-desconhecido", "tipo-indisponivel", "endereco", "chave-post",
-        "chave-put", "nome-put"])
+        "contexto", "chave-put", "nome-put"])
 def test_erros_dizem_o_campo(client, method, body, field):
     if method == "post":
         response = client.post("/api/connections", json=body)
@@ -422,6 +430,168 @@ def test_modelos_vazios_liberam_texto_livre_e_falha_responde_502(client, monkeyp
     assert response.status_code == 502
     assert response.json()["detail"] == "Chave inválida ou sem login."
     assert "field" not in response.json()
+
+
+# ── Ollama: endereço, tamanho do contexto, teste e modelos ──
+class OllamaStub(Provider):
+    """Provedor ollama dublado: grava as configurações recebidas e não sai da máquina."""
+
+    kind = "ollama"
+
+    def __init__(self):
+        self.configs = []
+        self.models = []
+        self.error = None
+
+    async def run(self, request, on_activity=None):
+        raise AssertionError("o teste de conexão não roda o agente")
+
+    async def test_connection(self, config):
+        self.configs.append(config)
+        if self.error is not None:
+            raise self.error
+        return ConnectionTestResult(True, OLLAMA_OK)
+
+    async def list_models(self, config):
+        self.configs.append(config)
+        if self.error is not None:
+            raise self.error
+        return list(self.models)
+
+
+@pytest.fixture
+def ollama_stub(monkeypatch):
+    stub = OllamaStub()
+    monkeypatch.setitem(llm_registry._PROVIDERS, "ollama", stub)
+    return stub
+
+
+def _create_ollama(client, **fields):
+    body = {"kind": "ollama", "name": "Ollama local", **fields}
+    response = client.post("/api/connections", json=body)
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def test_ollama_cadastra_sem_chave_com_os_padroes(client):
+    created = _create_ollama(client)
+    assert (created["kind"], created["kind_label"]) == ("ollama", "Ollama")
+    assert created["base_url"] == OLLAMA_URL and created["num_ctx"] == 32768
+    assert created["has_key"] is False and _key_files() == []
+    assert database.get_connection(created["id"])["num_ctx"] == 32768
+
+
+def test_ollama_campos_em_branco_usam_os_padroes(client):
+    created = _create_ollama(client, base_url="   ", num_ctx="")
+    assert created["base_url"] == OLLAMA_URL and created["num_ctx"] == 32768
+
+
+def test_ollama_tira_a_barra_final_e_aceita_o_contexto_como_texto(client):
+    created = _create_ollama(client, base_url="http://192.168.0.10:11434/", num_ctx="16384")
+    assert created["base_url"] == "http://192.168.0.10:11434"
+    assert created["num_ctx"] == 16384
+
+
+@pytest.mark.parametrize("value", [2048, 1048576])
+def test_ollama_aceita_os_limites_do_contexto(client, value):
+    assert _create_ollama(client, num_ctx=value)["num_ctx"] == value
+
+
+@pytest.mark.parametrize("value", [0, -1, 2047, 1048577, 999999999, "abc", "1.5", "8k"])
+def test_ollama_recusa_contexto_invalido_ao_criar(client, value):
+    response = client.post("/api/connections",
+                           json={"kind": "ollama", "name": "Local", "num_ctx": value})
+    assert response.status_code == 422
+    assert response.json() == {"detail": connections._NUM_CTX_INVALID, "field": "num_ctx"}
+    assert database.count_connections() == 0
+
+
+@pytest.mark.parametrize("value", [0, "", "abc", 1048577])
+def test_ollama_recusa_contexto_invalido_ao_editar(client, value):
+    cid = _create_ollama(client, num_ctx=8192)["id"]
+    response = client.put(f"/api/connections/{cid}", json={"num_ctx": value})
+    assert response.status_code == 422
+    assert response.json()["field"] == "num_ctx"
+    assert database.get_connection(cid)["num_ctx"] == 8192
+
+
+def test_tipo_sem_contexto_recusa_o_tamanho_do_contexto(client):
+    response = client.post("/api/connections",
+                           json={"kind": "claude_cli", "name": "C", "num_ctx": 8192})
+    assert response.status_code == 422
+    assert response.json()["field"] == "num_ctx"
+    assert "não usa tamanho de contexto" in response.json()["detail"]
+    assert database.count_connections() == 0
+
+    created = _create(client, num_ctx="")
+    assert created["num_ctx"] is None
+    response = client.put(f"/api/connections/{created['id']}", json={"num_ctx": 8192})
+    assert response.status_code == 422 and response.json()["field"] == "num_ctx"
+
+
+def test_ollama_trocar_o_contexto_limpa_o_ultimo_teste(client, ollama_stub):
+    cid = _create_ollama(client)["id"]
+    last_test = client.post(f"/api/connections/{cid}/test").json()["connection"]["last_test"]
+    assert last_test["ok"] is True
+
+    same = client.put(f"/api/connections/{cid}", json={"num_ctx": 32768})
+    assert same.status_code == 200 and same.json()["last_test"] == last_test
+    renamed = client.put(f"/api/connections/{cid}", json={"name": "Outro nome"})
+    assert renamed.status_code == 200 and renamed.json()["last_test"] == last_test
+    assert renamed.json()["num_ctx"] == 32768
+
+    changed = client.put(f"/api/connections/{cid}", json={"num_ctx": "65536"})
+    assert changed.status_code == 200
+    assert changed.json()["num_ctx"] == 65536
+    assert changed.json()["last_test"] == EMPTY_TEST
+    assert _saved_test(cid) == EMPTY_TEST
+
+
+def test_ollama_teste_mostra_a_mensagem_do_provedor(client, ollama_stub):
+    cid = _create_ollama(client, num_ctx=8192)["id"]
+    result = client.post(f"/api/connections/{cid}/test").json()
+    assert result["ok"] is True and result["message"] == OLLAMA_OK
+    (config,) = ollama_stub.configs
+    assert (config.kind, config.base_url, config.num_ctx) == ("ollama", OLLAMA_URL, 8192)
+    assert config.api_key is None
+
+
+def test_ollama_connection_config_leva_o_contexto(client):
+    cid = _create_ollama(client, num_ctx=16384)["id"]
+    config = connections.connection_config(cid)
+    assert (config.kind, config.base_url, config.num_ctx) == ("ollama", OLLAMA_URL, 16384)
+    assert config.api_key is None
+
+
+def test_ollama_modelos_trazem_tamanho_e_ferramentas_so_quando_informados(client, ollama_stub):
+    cid = _create_ollama(client)["id"]
+    ollama_stub.models = [
+        ModelInfo("llama3.2:latest", context_window=32768, size_bytes=2_019_393_189,
+                  supports_tools=True),
+        ModelInfo("tiny:latest"),
+    ]
+    result = client.get(f"/api/connections/{cid}/models").json()
+    assert result["free_text"] is False
+    first, second = result["models"]
+    assert first == {"name": "llama3.2:latest", "context_window": 32768,
+                     "max_output_tokens": None, "tested": False, "size_bytes": 2019393189,
+                     "supports_tools": True}
+    assert second == {"name": "tiny:latest", "context_window": None,
+                      "max_output_tokens": None, "tested": False}
+
+
+def test_ollama_fora_do_ar_mostra_o_endereco(client, ollama_stub):
+    cid = _create_ollama(client)["id"]
+    expected = ollama.not_running_message(OLLAMA_URL)
+    ollama_stub.error = ollama.OllamaNotRunningError(OLLAMA_URL)
+    assert connections.reason_for(ollama_stub.error) == expected
+
+    response = client.get(f"/api/connections/{cid}/models")
+    assert response.status_code == 502
+    assert response.json()["detail"] == expected
+
+    tested = client.post(f"/api/connections/{cid}/test").json()
+    assert (tested["ok"], tested["message"]) == (False, expected)
 
 
 # ── remoção ──

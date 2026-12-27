@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import uuid
 from enum import Enum
-from typing import Any, Optional
+from typing import Any, Optional, Union
 
 from pydantic import BaseModel, Field, SecretStr, model_validator
 
@@ -180,6 +180,10 @@ class ConnectionCreateRequest(BaseModel):
     name: str = Field(..., min_length=1)
     base_url: str = ""
     api_key: Optional[SecretStr] = None
+    # Tamanho do contexto (tokens). A validação (inteiro positivo dentro dos limites, só nos
+    # tipos que usam contexto) fica em app/processes/connections.py, para o erro voltar em
+    # português com field 'num_ctx'. Aceitar texto evita o 422 genérico do pydantic.
+    num_ctx: Optional[Union[int, str]] = None
 
 
 class ConnectionUpdateRequest(BaseModel):
@@ -192,6 +196,10 @@ class ConnectionUpdateRequest(BaseModel):
     name: Optional[str] = None
     base_url: Optional[str] = None
     api_key: Optional[SecretStr] = None
+    # Tamanho do contexto (tokens); None mantém o atual. A validação (inteiro positivo dentro
+    # dos limites, só nos tipos que usam contexto) fica em app/processes/connections.py, para
+    # o erro voltar em português com field 'num_ctx'.
+    num_ctx: Optional[Union[int, str]] = None
 
 
 # ──────────────────── contratos de handoff (agentes) ────────────────────

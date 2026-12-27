@@ -79,6 +79,10 @@ def _str(value: Any) -> str:
     return value if isinstance(value, str) else ""
 
 
+# Resposta recomeçada do zero: abre o objeto pela chave ``files``.
+_RESTART_RE = re.compile(r'\s*(?:```(?:json)?\s*)?\{\s*"files"\s*:')
+
+
 class StreamParser:
     """Acumula o estado do stream e traduz cada evento em ``Activity``.
 
@@ -98,17 +102,35 @@ class StreamParser:
         self._paths: set[str] = set()
         # Textos desde a última ferramenta, como (id da mensagem, texto).
         self._parts: list[tuple[str, str]] = []
+        # Começo de uma resposta cortada, quando o agente usou ferramentas antes de continuar.
+        self._cut = ""
 
     @property
     def answer(self) -> Optional[str]:
         """Resposta emendada, ou ``None`` se ela veio em uma mensagem só.
 
         Um texto sem ferramenta encerra o turno do agente. Se outra mensagem vem logo
-        depois, é a continuação de uma resposta cortada pelo limite de tokens.
+        depois, é a continuação de uma resposta cortada pelo limite de tokens. O agente pode
+        reler arquivos antes de continuar: o começo da resposta fica guardado em ``_cut``. Se
+        ele recomeça a resposta do zero, o começo guardado não vale mais.
         """
+        text = "".join(text for _, text in self._parts)
+        if self._cut and not _RESTART_RE.match(text):
+            return self._cut + text
         if len({message_id for message_id, _ in self._parts}) < 2:
             return None
-        return "".join(text for _, text in self._parts)
+        return text
+
+    def _keep_cut(self, message_id: str) -> None:
+        """Uma ferramenta encerra os textos acumulados.
+
+        Os da própria mensagem são comentários e saem. Os de mensagens anteriores são o começo
+        de uma resposta cortada (um texto sem ferramenta encerraria o turno) e ficam guardados.
+        """
+        text = "".join(text for part_id, text in self._parts if part_id != message_id)
+        if text:
+            self._cut = text if _RESTART_RE.match(text) else self._cut + text
+        self._parts.clear()
 
     def feed(self, event: dict) -> list[Activity]:
         if not isinstance(event, dict):
@@ -141,7 +163,7 @@ class StreamParser:
                 continue
             block_type = block.get("type")
             if block_type == "tool_use":
-                self._parts.clear()
+                self._keep_cut(message_id)
                 activities += self._tool_use(block)
             elif block_type == "text":
                 text = _str(block.get("text"))

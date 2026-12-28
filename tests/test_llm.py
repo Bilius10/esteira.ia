@@ -1,6 +1,6 @@
-"""Contrato comum de provedor de LLM: erros tipados, retry por tipo, registro, fachada,
-reexportações de compatibilidade, bases cognitivas neutras, teste da conexão e lista de
-modelos. Nada aqui chama o CLI real."""
+"""Contrato comum de provedor de LLM: erros tipados, dicas de ação, retry por tipo, registro,
+fachada, reexportações de compatibilidade, bases cognitivas neutras, teste da conexão e lista
+de modelos. Nada aqui chama o CLI real."""
 import asyncio
 import logging
 import os
@@ -28,6 +28,11 @@ from app.pipeline.llm import base as llm_base
 from app.pipeline.llm import loop as llm_loop
 from app.pipeline.llm import tools as llm_tools
 from app.pipeline.llm.errors import (
+    HINT_API_KEY,
+    HINT_NO_CREDIT,
+    HINT_RATE_LIMIT,
+    HINT_REQUEST,
+    HINT_TRANSIENT,
     AgentStuckError,
     AuthError,
     ContextFullError,
@@ -39,6 +44,8 @@ from app.pipeline.llm.errors import (
     RateLimitError,
     RefusalError,
     TransientError,
+    default_hint,
+    with_hint,
 )
 from app.pipeline.retry import retry_agent_call
 from app.processes import connections, keystore
@@ -46,6 +53,74 @@ from tests.conftest import connection_fields, make_ctx
 
 # Capturada no import, antes de os fixtures dublarem ``base.run_agent_async``.
 REAL_FACADE = base.run_agent_async
+
+# Dica que o claude_cli põe no fim de cada erro, pela classe.
+CLI_HINTS = {
+    RateLimitError: claude_cli._HINT_RATE_LIMIT,
+    TransientError: claude_cli._HINT_TRANSIENT,
+    AuthError: claude_cli._HINT_AUTH,
+    NoCreditError: claude_cli._HINT_NO_CREDIT,
+    PermanentError: claude_cli._HINT_PERMANENT,
+}
+ALL_HINTS = (HINT_API_KEY, HINT_NO_CREDIT, HINT_RATE_LIMIT, HINT_TRANSIENT, HINT_REQUEST)
+
+
+# ── vocabulário comum das dicas (errors.py) ──
+def test_with_hint_junta_sem_ponto_duplo_e_sem_repetir():
+    assert with_hint("falhou", "Faça X.") == "falhou. Faça X."
+    assert with_hint("falhou.", "Faça X.") == "falhou. Faça X."
+    assert with_hint("falhou?", "Faça X.") == "falhou? Faça X."
+    assert with_hint("falhou.  ", "  Faça X.  ") == "falhou. Faça X."
+    assert with_hint("falhou. Faça X.", "Faça X.") == "falhou. Faça X."
+    assert with_hint("falhou", "") == "falhou"
+    assert with_hint("falhou", None) == "falhou"
+    assert with_hint("", "Faça X.") == "Faça X."
+    assert with_hint(None, None) == ""
+    assert ".." not in with_hint("falhou.", HINT_REQUEST)
+
+
+def test_add_hint_devolve_o_proprio_erro_e_mantem_os_campos():
+    err = RateLimitError("limite", retry_after=7).add_usage(3, 4)
+    err.retryable = False
+    assert err.add_hint(HINT_RATE_LIMIT) is err
+    assert str(err) == "limite. " + HINT_RATE_LIMIT
+    assert err.retry_after == 7
+    assert (err.input_tokens, err.output_tokens) == (3, 4)
+    assert err.retryable is False and RateLimitError.retryable is True
+    assert isinstance(err, RuntimeError) and isinstance(err, RateLimitError)
+
+    err.add_hint(HINT_RATE_LIMIT)
+    assert str(err).count(HINT_RATE_LIMIT) == 1
+
+    plain = PermanentError("x")
+    assert plain.add_hint("") is plain and str(plain) == "x"
+    assert plain.add_hint("   ") is plain and str(plain) == "x"
+    assert str(TransientError("rede.").add_hint(HINT_TRANSIENT)) == "rede. " + HINT_TRANSIENT
+
+
+@pytest.mark.parametrize("error, hint", [
+    (AuthError("x"), HINT_API_KEY),
+    (NoCreditError("x"), HINT_NO_CREDIT),
+    (RateLimitError("x"), HINT_RATE_LIMIT),
+    (TransientError("x"), HINT_TRANSIENT),
+    (PermanentError("x"), HINT_REQUEST),
+    (ContextFullError("x"), ""),
+    (RefusalError("x"), ""),
+    (FormatNotDeliveredError("x"), ""),
+    (AgentStuckError("x"), ""),
+    (IncompleteResponseError("x"), ""),
+    (RuntimeError("x"), ""),
+    (ValueError("x"), ""),
+])
+def test_default_hint_pela_classe(error, hint):
+    assert default_hint(error) == hint
+
+
+def test_dicas_dizem_a_acao_sem_citar_variavel_de_ambiente():
+    for hint in ALL_HINTS:
+        assert hint and hint.endswith(".")
+        assert "API_KEY" not in hint and "$" not in hint and "=" not in hint
+    assert len(set(ALL_HINTS)) == len(ALL_HINTS)
 
 
 # ── classificação do texto de erro do CLI ──
@@ -68,38 +143,72 @@ def test_classifica_o_erro_do_cli_pelo_tipo(detail, kind, retryable):
     err = claude_cli.classify_cli_error("msg", detail)
     assert type(err) is kind
     assert err.retryable is retryable
-    assert str(err) == "msg"
+    assert str(err) == "msg. " + CLI_HINTS[kind]
     assert isinstance(err, RuntimeError) and isinstance(err, ProviderError)
     if kind is RateLimitError:
         assert err.retry_after is None
+
+
+@pytest.mark.parametrize("detail, kind", [
+    ("Not logged in", AuthError),
+    ("Credit balance is too low", NoCreditError),
+    ("rate limit reached", RateLimitError),
+    ("Overloaded", TransientError),
+    ("boom", PermanentError),
+])
+def test_erro_do_cli_termina_com_a_dica_da_classe(detail, kind):
+    err = claude_cli.classify_cli_error(f"CLI do Claude falhou (rc=1): {detail}", detail)
+    text = str(err)
+    assert type(err) is kind
+    assert text.startswith(f"CLI do Claude falhou (rc=1): {detail}")
+    assert text.endswith(CLI_HINTS[kind]) and text.count(CLI_HINTS[kind]) == 1
+    assert ".." not in text
+
+
+def test_dicas_do_claude_cli_dizem_o_comando():
+    assert "claude auth login" in claude_cli._HINT_AUTH
+    assert "claude login" not in claude_cli._HINT_AUTH
+    assert "Anthropic" in claude_cli._HINT_NO_CREDIT and "outra conexão" in claude_cli._HINT_NO_CREDIT
+    assert "esteira tenta de novo sozinha" in claude_cli._HINT_RATE_LIMIT
+    assert claude_cli._HINT_TRANSIENT == HINT_TRANSIENT
+    assert "default, opus, sonnet ou haiku" in claude_cli._HINT_PERMANENT
+    assert "claude --version" in claude_cli._NO_ANSWER
+    assert "claude --version" in claude_cli._cli_failed(3).message
+    assert "código 3" in claude_cli._cli_failed(3).message
 
 
 def test_rc_diferente_de_zero_vira_limite_temporario():
     with pytest.raises(RateLimitError) as err:
         claude_cli._result_from_stream(None, "Error: rate limit reached", "", 2)
     assert str(err.value).startswith("CLI do Claude falhou (rc=2)")
+    assert str(err.value).endswith(claude_cli._HINT_RATE_LIMIT)
 
 
 def test_resultado_com_erro_sem_saldo_vira_no_credit():
     with pytest.raises(NoCreditError) as err:
         claude_cli._result_from_stream(
             {"type": "result", "is_error": True, "result": "Credit balance is too low"}, "", "", 0)
-    assert str(err.value) == "CLI do Claude retornou erro: Credit balance is too low"
+    assert str(err.value) == ("CLI do Claude retornou erro: Credit balance is too low. "
+                              + claude_cli._HINT_NO_CREDIT)
 
 
 def test_resultado_ausente_e_erro_definitivo():
     with pytest.raises(PermanentError) as err:
         claude_cli._result_from_stream(None, "", "", 0)
-    assert str(err.value) == "resposta do CLI do Claude não é JSON válido"
+    assert str(err.value) == claude_cli._INVALID_JSON
+    assert str(err.value) == ("a resposta do CLI do Claude não é JSON válido. Atualize o CLI "
+                              "do Claude e clique em Tentar de novo.")
 
 
 def test_cli_ausente_e_erro_definitivo(monkeypatch, tmp_path):
     monkeypatch.setattr(claude_cli, "claude_cli_path", lambda: None)
     with pytest.raises(PermanentError, match="CLI do Claude não encontrado") as exc:
         asyncio.run(claude_cli.run_agent_async("default", "s", "u", workspace=tmp_path))
+    assert str(exc.value) == claude_cli._NOT_INSTALLED
     assert "claude auth login" in str(exc.value) and "claude login" not in str(exc.value)
     with pytest.raises(PermanentError, match="CLI do Claude não encontrado") as exc:
         claude_cli._build_agent_args("default", "s", "medium")
+    assert str(exc.value) == claude_cli._NOT_INSTALLED
     assert "claude auth login" in str(exc.value) and "claude login" not in str(exc.value)
     with pytest.raises(PermanentError, match="não existe mais"):
         asyncio.run(claude_cli.run_agent_async("default", "s", "u", workspace=None))
@@ -117,6 +226,8 @@ def test_comando_de_login_e_claude_auth_login():
         assert "claude auth login" in text
         assert "claude login" not in text
     assert cli_kind["login_command"] == "claude auth login"
+    assert "npm install -g @anthropic-ai/claude-code" in claude_cli._NOT_INSTALLED
+    assert cli_kind["install_command"] in claude_cli._NOT_INSTALLED
 
 
 # ── retry_agent_call decide pelo tipo ──
@@ -599,7 +710,8 @@ def test_erro_do_cli_leva_os_tokens_gastos():
             {"type": "result", "is_error": True, "result": "Credit balance is too low",
              "usage": usage}, "", "", 0)
     assert (err.value.input_tokens, err.value.output_tokens) == (15, 4)
-    assert str(err.value) == "CLI do Claude retornou erro: Credit balance is too low"
+    assert str(err.value) == with_hint("CLI do Claude retornou erro: Credit balance is too low",
+                                       claude_cli._HINT_NO_CREDIT)
     with pytest.raises(RateLimitError) as err:
         claude_cli._result_from_stream({"type": "result", "result": "rate limit", "usage": usage},
                                        "", "", 1)
@@ -775,7 +887,9 @@ def test_claude_cli_nao_instalado(monkeypatch):
     monkeypatch.setattr(claude_cli, "claude_cli_path", lambda: None)
     result = asyncio.run(claude_cli.ClaudeCliProvider().test_connection(
         llm_base.ConnectionConfig("claude_cli")))
-    assert result.ok is False and "CLI do Claude não instalado" in result.message
+    assert result == llm_base.ConnectionTestResult(False, claude_cli._NOT_INSTALLED)
+    assert "npm install -g @anthropic-ai/claude-code" in result.message
+    assert "claude auth login" in result.message
 
 
 @pytest.mark.skipif(os.name == "nt", reason="script de shell")
@@ -882,6 +996,7 @@ def test_claude_cli_com_codigo_de_erro(monkeypatch, tmp_path):
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-x")
     result = _test_cli(monkeypatch, script, [])
     assert result.ok is False and "código 1" in result.message
+    assert "claude --version" in result.message
     _assert_never_prompted(log)
 
 

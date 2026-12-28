@@ -2,9 +2,9 @@
 
 - ``retry_agent_call``: reexecuta uma chamada quando o provedor lança um erro tipado
   repetível (limite temporário ou falha passageira). Tem dois usos: ``call_agent``, em volta
-  de ``provider.run`` para os provedores sem ``handles_retries`` (ex.: Claude por CLI), e o
-  loop do harness (``app/pipeline/llm/loop.py``), que repete só a chamada ao modelo que
-  falhou, com o mesmo histórico.
+  de ``provider.run`` para os provedores sem ``handles_retries`` (ex.: os provedores de CLI,
+  claude_cli e codex_cli), e o loop do harness (``app/pipeline/llm/loop.py``), que repete só
+  a chamada ao modelo que falhou, com o mesmo histórico.
 - ``retry_git``: reexecuta uma operação git/gh (em uma thread) após erro de rede.
 
 Nenhum dos dois bloqueia o event loop.

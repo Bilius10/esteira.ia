@@ -1,4 +1,4 @@
-"""Erros tipados dos provedores de LLM.
+"""Erros tipados dos provedores de LLM e o vocabulário comum das dicas de ação.
 
 Cada provedor traduz as falhas que conhece para uma destas classes, e o retry
 (``app/pipeline/retry.py``) decide pelo tipo do erro, não pelo texto. Todas herdam de
@@ -12,10 +12,31 @@ esses tokens no próprio erro (``input_tokens`` e ``output_tokens``) e devolve o
 quem lança poder escrever ``raise erro.add_usage(entrada, saida)``. Assim ``call_agent``
 conta também o que foi gasto numa chamada que falhou no meio, sem mudar o ``__init__`` de
 nenhuma classe.
+
+Toda mensagem que chega ao usuário diz o que fazer. As dicas comuns (``HINT_*``) são as
+mesmas em todos os provedores: ``with_hint`` junta um texto e uma dica,
+``ProviderError.add_hint`` põe a dica no fim de um erro (no mesmo estilo de ``add_usage``) e
+``default_hint`` escolhe a dica pela classe do erro. Os erros que já trazem a própria ação
+(contexto cheio, recusa, formato não entregue, agente preso e resposta incompleta) não ganham
+dica genérica. Nenhuma dica cita o valor de uma chave nem uma variável de ambiente.
 """
 from __future__ import annotations
 
 from typing import Any, Optional
+
+# ── Dicas de ação comuns (o que o usuário deve fazer), iguais em todos os provedores ──
+HINT_API_KEY = "Edite a conexão, cole a chave de novo e teste a conexão."
+HINT_NO_CREDIT = ("Adicione saldo ou aumente o limite de gasto na conta do provedor, ou crie a "
+                  "tarefa com outra conexão.")
+HINT_RATE_LIMIT = ("A esteira tenta de novo sozinha; se o limite continuar, espere ele voltar ou "
+                   "crie a tarefa com outra conexão.")
+HINT_TRANSIENT = ("A esteira tenta de novo sozinha; se continuar, confira a rede e o status do "
+                  "provedor e clique em Tentar de novo.")
+HINT_REQUEST = ("Confira o modelo escolhido na tarefa (ele precisa existir na conta da conexão) "
+                "ou crie a tarefa com outro modelo.")
+
+# Fim de frase: depois dele, a dica vem só com um espaço (sem ponto duplo).
+_SENTENCE_END = (".", "!", "?")
 
 
 def _count(value: Any) -> int:
@@ -23,6 +44,25 @@ def _count(value: Any) -> int:
         return max(0, int(value or 0))
     except (TypeError, ValueError):
         return 0
+
+
+def with_hint(text: Any, hint: Any) -> str:
+    """``text`` seguido da dica ``hint``, separados por ``. `` (ou só por um espaço quando o
+    texto já termina a frase), sem ponto duplo.
+
+    Sem dica, devolve o texto; sem texto, devolve a dica. Não repete a dica quando o texto já
+    termina com ela. Os espaços nas pontas são ignorados.
+    """
+    base = "" if text is None else str(text).rstrip()
+    extra = "" if hint is None else str(hint).strip()
+    if not extra:
+        return base
+    if not base:
+        return extra
+    if base.endswith(extra):
+        return base
+    separator = " " if base.endswith(_SENTENCE_END) else ". "
+    return f"{base}{separator}{extra}"
 
 
 class ProviderError(RuntimeError):
@@ -41,6 +81,18 @@ class ProviderError(RuntimeError):
         próprio erro."""
         self.input_tokens = self.input_tokens + _count(input_tokens)
         self.output_tokens = self.output_tokens + _count(output_tokens)
+        return self
+
+    def add_hint(self, hint: str) -> "ProviderError":
+        """Põe a dica ``hint`` no fim da mensagem (``with_hint``) e devolve o próprio erro.
+
+        Só troca o texto (``args``): ``retryable``, ``retry_after`` e os tokens ficam como
+        estão. Sem dica (vazia ou só espaços), nada muda.
+        """
+        if hint is None or not str(hint).strip():
+            return self
+        text = self.args[0] if self.args else ""
+        self.args = (with_hint(text, hint),)
         return self
 
 
@@ -110,3 +162,32 @@ class IncompleteResponseError(PermanentError):
     """Resposta cortada além do máximo de continuações, ou vazia duas vezes."""
 
     retryable = False
+
+
+# Erros que já trazem a própria ação na mensagem: não ganham dica genérica.
+_SELF_EXPLAINED = (ContextFullError, FormatNotDeliveredError, AgentStuckError, RefusalError,
+                   IncompleteResponseError)
+
+
+def default_hint(error: BaseException) -> str:
+    """Dica de ação pela classe do erro.
+
+    ``AuthError`` -> ``HINT_API_KEY``; ``NoCreditError`` -> ``HINT_NO_CREDIT``;
+    ``RateLimitError`` -> ``HINT_RATE_LIMIT``; ``TransientError`` -> ``HINT_TRANSIENT``;
+    ``PermanentError`` comum -> ``HINT_REQUEST``. ``ContextFullError``, ``RefusalError``,
+    ``FormatNotDeliveredError``, ``AgentStuckError`` e ``IncompleteResponseError`` (que já
+    trazem a própria ação) e qualquer erro que não seja de provedor devolvem ``''``.
+    """
+    if isinstance(error, _SELF_EXPLAINED):
+        return ""
+    if isinstance(error, AuthError):
+        return HINT_API_KEY
+    if isinstance(error, NoCreditError):
+        return HINT_NO_CREDIT
+    if isinstance(error, RateLimitError):
+        return HINT_RATE_LIMIT
+    if isinstance(error, TransientError):
+        return HINT_TRANSIENT
+    if isinstance(error, PermanentError):
+        return HINT_REQUEST
+    return ""

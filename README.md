@@ -6,18 +6,36 @@ agentes de IA**: recebe uma tarefa, passa por 4 agentes isolados
 (clonar repo, criar branch, rodar testes, lint, abrir Pull Request, monitorar CI)
 e acompanha tudo em um **Kanban board em tempo real**.
 
+Os agentes funcionam com **o provedor de LLM que você cadastrar na tela de Conexões**: um
+programa CLI com a assinatura que você já tem (Claude ou Codex), uma API paga por uso
+(Anthropic, OpenAI ou Gemini) ou um modelo local (Ollama). Nenhum deles é obrigatório.
+
 Suporta **várias runs ao mesmo tempo**, com fila, histórico em SQLite e retomada
 depois de reiniciar o servidor. A UI funciona no computador e no celular.
 
+---
+
+## Visão geral do harness
+
 - Cada agente roda em **sessão isolada**, com sua própria base cognitiva
-  (`agents/<agente>/CLAUDE.md`) e recebe apenas o contexto da etapa anterior.
-- Os agentes **leem** o repositório clonado, mas não gravam nem executam nada: quem
-  grava os arquivos, roda os testes e fala com o GitHub é a esteira.
+  (`agents/<agente>/CLAUDE.md`; o nome do arquivo é o mesmo para todos os provedores) e
+  recebe apenas o contexto da etapa anterior.
+- Os agentes **leem** o repositório clonado, mas não gravam nem executam nada: quem grava
+  os arquivos, roda os testes e fala com o GitHub é a esteira. Como a leitura acontece
+  depende do modo da conexão:
+  - **CLI**: o próprio programa lê, com as ferramentas dele (o Claude com Read, Grep e Glob;
+    o Codex com comandos de leitura num sandbox somente leitura e sem rede).
+  - **API e local**: o **loop do harness** (`app/pipeline/llm/loop.py`) conversa com o
+    modelo e executa por ele as ferramentas Read, Grep e Glob
+    (`app/pipeline/llm/tools.py`), só de leitura e presas ao repositório clonado.
 - O **handoff** entre agentes usa arquivos `.md` de contexto (artefato canônico,
   legível e exibido na UI): o orquestrador lê o `.md` e injeta seu conteúdo no
   prompt do próximo agente, citando o arquivo de origem para rastreabilidade.
 - A esteira é **agnóstica de linguagem**: a toolchain (build/test/lint/format) é
   **detectada no repositório** e decidida pelo Coder, não fixada em código.
+- Toda mensagem de erro de provedor diz o que fazer: logar, colar a chave de novo,
+  adicionar saldo, esperar o limite, `ollama serve`, `ollama pull`, trocar de modelo ou
+  aumentar o contexto. A chave nunca aparece na mensagem.
 
 ---
 
@@ -28,14 +46,75 @@ Tudo roda de verdade, sem modo simulado. São necessários:
 | Recurso | Para quê |
 |---|---|
 | **Python 3.10+** com `pip` e `venv` | rodar o servidor |
-| **CLI do Claude** autenticado (`claude auth login`) | os quatro agentes |
 | **git** com nome e e-mail configurados | clonar, comitar e enviar a branch |
 | **gh** (GitHub CLI) autenticado (`gh auth login`) | cadastro de repositórios, push, PR, CI e reviews |
 | **Docker** | build, testes e lint do projeto |
+| **Um provedor de LLM**, de qualquer modo | os quatro agentes (veja [Modos e provedores](#modos-e-provedores)) |
 
 O repositório da tarefa precisa ter um **`Dockerfile`**. Se ele tiver um stage chamado
 `build` (`FROM ... AS build`), é nele que os testes rodam: a imagem final costuma
 descartar o compilador e as ferramentas de teste.
+
+---
+
+## Modos e provedores
+
+- **cli**: o programa oficial do provedor, instalado e logado no servidor, com a assinatura
+  que você já tem. A esteira não guarda credencial nenhuma.
+- **api**: chave de API paga por uso, cadastrada na conexão e guardada no keystore.
+- **local**: modelo rodando na sua máquina pelo Ollama, sem chave e sem custo de API.
+
+Capacidades de cada tipo, tiradas de `registry.CONNECTION_KINDS` e de cada módulo em
+`app/pipeline/llm/`:
+
+| Tipo (`kind`) | Rótulo | Modo | Chave | Endereço | Contexto | Quem repete falhas | Correção de formato | Imagens/PDF | Esforço | Lista de modelos |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `claude_cli` | Claude (CLI) | `cli` | não | não | não | esteira | esteira | o próprio CLI lê os arquivos | `--effort` (low a max) | fixa: default, opus, sonnet, haiku |
+| `codex_cli` | Codex (CLI) | `cli` | não | não | não | esteira | esteira | imagens anexadas à tarefa por `--image`; sem PDF | `model_reasoning_effort` | só `default` |
+| `anthropic_api` | Anthropic (API) | `api` | sim | não | não | loop | loop | imagem e PDF lidos pelo Read, se o modelo aceitar (`image_input`/`pdf_input`) | os níveis que o modelo informa (cai para o mais próximo abaixo) | `GET /v1/models`, com contexto e saída máxima |
+| `openai_api` | OpenAI (API) | `api` | sim | não | não | loop | loop | `input_image` e `input_file` (PDF) | `reasoning.effort`, com ajuste automático quando o modelo recusa | `GET /v1/models`: só a primeira página, só modelos de texto, sem limites |
+| `gemini_api` | Gemini (API) | `api` | sim | não | não | loop | loop | `inlineData` de imagem e PDF (PDF ainda não confirmado) | `thinkingLevel` (max vira xhigh) | todas as páginas, sem modelos de voz, imagem e embedding, com limites |
+| `ollama` | Ollama | `local` | não | sim (padrão `http://localhost:11434`) | sim (padrão `32768`) | loop | loop | só imagem, só em modelo com `vision`; sem PDF | `think` até high, se o modelo aceitar | `/api/tags` + `/api/show` (tamanho, contexto e ferramentas) |
+
+- **Quem repete falhas** (`handles_retries`): *esteira* = `False`, a esteira repete a
+  chamada inteira do agente; *loop* = `True`, o loop repete só a chamada ao modelo que
+  falhou, com o mesmo histórico.
+- **Correção de formato** (`handles_format_correction`): *esteira* = `False`, a resposta
+  fora do formato vira uma chamada nova; *loop* = `True`, a correção é pedida na mesma
+  conversa.
+- O endereço e o contexto do Ollama são campos da conexão, não variáveis de ambiente.
+- A tela monta o formulário de cada tipo sozinha, por `GET /api/connections/kinds`.
+
+---
+
+## Primeiros passos
+
+Na primeira abertura sem nenhuma conexão (`GET /api/health` devolve
+`has_connection: false`), a tela pede para cadastrar uma. Depois, escolha a conexão e o
+modelo em cada repositório ou tarefa.
+
+### Modo CLI
+
+1. No terminal do servidor, instale e faça o login do programa:
+   - Claude: `npm install -g @anthropic-ai/claude-code` e `claude auth login`;
+   - Codex: `npm install -g @openai/codex` e `codex login`.
+2. Na tela **Conexões**, cadastre uma conexão do tipo *Claude (CLI)* ou *Codex (CLI)*.
+3. Clique em **Testar**: o teste confere o programa e o login, sem gastar tokens.
+
+### Modo API
+
+1. Crie uma chave de API no painel do provedor (Anthropic, OpenAI ou Gemini).
+2. Na tela **Conexões**, cadastre a conexão do tipo correspondente e cole a chave.
+3. Clique em **Testar** (consulta a lista de modelos, sem gastar tokens) e escolha o
+   modelo na lista. O campo de modelo também aceita um nome digitado.
+
+### Modo local (Ollama)
+
+1. Instale o Ollama, inicie com `ollama serve` (ou pelo aplicativo) e baixe um modelo que
+   aceite ferramentas: `ollama pull <modelo>`.
+2. Na tela **Conexões**, cadastre uma conexão *Ollama* com o endereço (padrão
+   `http://localhost:11434`) e o tamanho do contexto (padrão 32768).
+3. Clique em **Testar**: a resposta diz quantos modelos estão instalados.
 
 ---
 
@@ -87,16 +166,18 @@ recursos do Linux e do macOS.
 uvicorn app.main:app --port 8000
 ```
 
-Abra **<http://localhost:8000>** e siga dois passos:
+Abra **<http://localhost:8000>** e siga três passos:
 
-1. **+ Cadastrar repositório**: informe a URL do repositório no GitHub, clique em
-   **Verificar no GitHub** e ajuste os **padrões das tarefas** (branch base, modelo,
-   effort, tentativas, checkpoint, lint e base cognitiva). A esteira usa o `gh`
+1. **Conexões**: cadastre e teste pelo menos uma conexão de LLM (veja
+   [Primeiros passos](#primeiros-passos)).
+2. **+ Cadastrar repositório**: informe a URL do repositório no GitHub, clique em
+   **Verificar no GitHub** e ajuste os **padrões das tarefas** (branch base, conexão,
+   modelo, effort, tentativas, checkpoint, lint e base cognitiva). A esteira usa o `gh`
    autenticado para conferir se o repositório existe e se a sua conta tem permissão de
    escrita nele (ela precisa enviar branches e abrir PRs). O botão **Repositórios**
    lista os cadastrados para editar os padrões ou remover.
-2. **+ Nova Tarefa**: escolha o repositório no primeiro campo. Branch, modelo, effort,
-   tentativas, checkpoint, lint e base cognitiva já vêm preenchidos com os padrões
+3. **+ Nova Tarefa**: escolha o repositório no primeiro campo. Branch, conexão, modelo,
+   effort, tentativas, checkpoint, lint e base cognitiva já vêm preenchidos com os padrões
    dele e continuam editáveis. Preencha título e descrição.
 
 A tarefa entra no **Backlog** e só começa quando você clica em **Iniciar**.
@@ -107,7 +188,7 @@ A esteira não tem login: não a exponha fora da sua máquina.
 
 Uma tarefa também pode nascer de uma issue do GitHub e terminar com a issue fechada:
 
-1. **Cadastre o repositório** (passo 1 acima).
+1. **Cadastre o repositório** (passo 2 acima).
 2. **Traga as issues**: marque as issues abertas no próprio cadastro ou, depois, use
    **Buscar issues agora**. Cada issue vira uma tarefa no backlog, sem iniciar.
 3. **Completar dados**: revise o título e a descrição da tarefa trazida da issue.
@@ -126,7 +207,7 @@ Uma tarefa também pode nascer de uma issue do GitHub e terminar com a issue fec
 | Situação | O que a esteira faz |
 |---|---|
 | Há mais tarefas do que vagas | A tarefa fica **na fila**. Quem espera você (aprovação do plano ou review do PR) não ocupa vaga. |
-| Uma etapa falha | A tarefa para nela. **Tentar de novo** continua dali. |
+| Uma etapa falha | A tarefa para nela, com uma mensagem que diz o que fazer. **Tentar de novo** continua dali. |
 | O Reviewer esgota as tentativas | **Tentar de novo** devolve os problemas ao Coder, com uma nova série de tentativas. |
 | O Reviewer não responde | A etapa para com erro. Nada é enviado sem revisão. |
 | O servidor é reiniciado | O que estava em andamento para com erro, e **Tentar de novo** continua. Nada recomeça sozinho. |
@@ -143,16 +224,118 @@ Uma tarefa também pode nascer de uma issue do GitHub e terminar com a issue fec
 | A issue já estava fechada | Nada é comentado. A tarefa conclui e o card mostra *Concluída, issue fechada*. |
 | O gh falha ao fechar a issue | A tarefa conclui mesmo assim, com aviso no log da etapa e no detalhe da tarefa. |
 | Tarefa criada à mão | Nada muda: o PR não cita issue e nada é fechado. |
+| O provedor informa limite de uso ou falha passageira | A esteira tenta de novo sozinha (veja `ESTEIRA_MAX_RETRIES`). Sem saldo, sem login ou chave recusada param na hora, com o que fazer. |
+| Você inicia uma tarefa com Claude (CLI) sem o programa instalado | O início é recusado com a instrução de instalar (`npm install -g @anthropic-ai/claude-code`) e logar (`claude auth login`). A tarefa continua no backlog. |
+
+---
+
+## Chaves
+
+- As chaves das conexões de API ficam **só no keystore**: a pasta `ESTEIRA_KEYS_DIR`
+  (padrão `~/.config/esteira/chaves`), com permissão 0700, e um arquivo por conexão, com
+  permissão 0600 e o nome igual ao id da conexão. A pasta só é criada quando a primeira
+  chave é gravada.
+- A chave nunca vai para o banco, log, resposta da API, artefato, prompt ou commit. A tela
+  mostra só os 4 últimos caracteres.
+- Editar a conexão sem informar chave mantém a atual. Uma chave com espaço, quebra de
+  linha, acento ou caractere de controle é recusada antes de gravar.
+- **Remover a conexão apaga o arquivo da chave** antes da linha do banco. Se o arquivo não
+  puder ser apagado, a remoção falha e a conexão fica.
+- Nunca aponte `ESTEIRA_KEYS_DIR` para dentro do repositório.
+- Os programas CLI não usam o keystore: cada um usa o próprio login (`claude auth login`,
+  `codex login`).
+
+## O que vai para cada provedor
+
+- **Instruções**: a base cognitiva do agente (`agents/<agente>/CLAUDE.md` ou o prompt
+  enviado com a tarefa) mais o trecho que explica como ler o repositório.
+- **Conteúdo da etapa**: o contexto da tarefa e das etapas anteriores, os anexos de texto
+  (até `ESTEIRA_ATTACHMENTS_PROMPT_CHARS` caracteres), a árvore do repositório e os
+  arquivos-chave.
+- **Nos modos API e local**: também o conteúdo dos arquivos que o agente pede para ler
+  (Read, Grep e Glob), inclusive imagens e PDFs quando o modelo aceita.
+- A chave vai só no cabeçalho da API do próprio provedor (`x-api-key`, `Authorization` ou
+  `x-goog-api-key`), nunca na URL.
+- Os programas CLI recebem o ambiente do servidor, inclusive `ANTHROPIC_API_KEY` se ela
+  estiver no `.env`.
+- O Ollama roda na sua máquina (ou no endereço que você cadastrar): nada sai dela.
+
+## Limites conhecidos
+
+- **Modelos pequenos** (comuns no Ollama) podem não seguir o formato JSON pedido nem usar
+  bem as ferramentas. A esteira pede a correção até 2 vezes e depois para, pedindo outro
+  modelo. Eles também podem não dar conta de **entregar arquivos inteiros**: o Coder precisa
+  devolver o conteúdo completo de cada arquivo, e uma resposta cortada pelo limite de saída
+  do modelo é emendada em até 3 continuações (`MAX_CONTINUATIONS`, em
+  `app/pipeline/llm/loop.py`). Passado esse número, a etapa para pedindo outro modelo ou a
+  tarefa dividida em partes menores.
+- **Ollama**: gera uma resposta por vez por endereço (as outras esperam na fila). Um
+  contexto maior usa mais memória (RAM ou VRAM): o modelo pode ficar lento ou nem carregar.
+  O contexto efetivo é o menor entre o da conexão e o do modelo; um prompt que não cabe
+  para antes da chamada, pedindo para aumentar o contexto da conexão. Um modelo sem a
+  capacidade `tools` roda sem ler o repositório, com aviso.
+- **Teto de tokens em CLI**: o programa CLI faz a sessão inteira do agente numa chamada só,
+  então o teto de tokens da tarefa é conferido antes de cada agente, não no meio dele. Um
+  agente pode passar do teto antes de a tarefa pausar. Nos modos API e local, o teto é
+  conferido antes de cada chamada ao modelo.
+- **OpenAI**: a API não informa a janela de contexto (não há corte por contexto) e a lista
+  mostra só a primeira página (o campo de modelo continua livre).
+- **Codex**: o sandbox impede gravar e acessar a rede, mas lê tudo o que o usuário do
+  sistema lê.
+- **Gemini**: o PDF por `inlineData` não foi confirmado.
+- A estimativa de contexto do loop é conservadora (3 caracteres por token).
+- Windows só pelo WSL. A esteira não tem login.
+
+## Assinaturas e termos
+
+- O modo **CLI** usa a assinatura que você já tem, pelo programa oficial do provedor. A
+  esteira não guarda credencial: o login é do próprio programa.
+- O modo **API** é cobrado por uso, na sua conta do provedor.
+- O modo **local** não tem custo de API.
+- Cabe a você seguir os termos de uso de cada provedor.
+
+## Conexão padrão das tarefas antigas
+
+`registry.DEFAULT_CONNECTION = "claude_cli"` vale só para tarefas antigas, criadas antes
+de existir conexão (sem `connection_kind`). A conexão *Claude (CLI)* só é criada
+automaticamente numa **instalação antiga** (com tarefas ou repositórios e sem nenhuma
+conexão), uma única vez. Numa instalação nova nada é criado, e a esteira sobe e conclui
+tarefas sem o programa `claude` instalado.
+
+## Como acrescentar um provedor
+
+1. Crie `app/pipeline/llm/<nome>.py` com uma subclasse de `Provider` (`base.py`): `kind`,
+   `run`, `test_connection` (sem gastar tokens), `list_models` e os atributos
+   `handles_retries` e `handles_format_correction`.
+2. Nos provedores de API, implemente um `ModelClient` e rode-o com `LoopProvider`
+   (`loop.py`), sobre `HttpTransport` (`transport.py`) com a chave em `secrets`, para que
+   ela seja limpa de toda mensagem de erro.
+3. Traduza as falhas para as classes de `errors.py` (`AuthError`, `NoCreditError`,
+   `RateLimitError`, `TransientError`, `PermanentError`...) e termine cada mensagem com a
+   dica de ação (`add_hint(default_hint(erro))` ou uma dica própria).
+4. Acrescente o tipo em `CONNECTION_KINDS` e o provedor em `_PROVIDERS`
+   (`registry.py`). A tela monta o formulário sozinha por `GET /api/connections/kinds`.
+5. Escreva os testes com dublê: um servidor HTTP local (como `FakeOllama` em
+   `tests/test_ollama.py`) ou um processo simulado.
+
+## O que foi testado
+
+- **Com o provedor real, de ponta a ponta**: Claude por CLI e Ollama.
+- **Só com servidor ou processo simulado**: Anthropic, OpenAI e Gemini por API, e Codex por
+  CLI. Se encontrar um problema com eles, abra uma issue com a mensagem de erro (sem a
+  chave).
+- `registry.TESTED_MODELS` está vazio: todo modelo aparece com o aviso de não testado, e
+  nada é bloqueado.
 
 ---
 
 ## Configuração
 
-Todas as variáveis são **opcionais** (veja [`.env.example`](.env.example)):
+Todas as variáveis são **opcionais** (veja [`.env.example`](.env.example)). O provedor de
+LLM é escolhido na tela de Conexões, não aqui.
 
 | Variável | Padrão | Descrição |
 |---|---|---|
-| `ANTHROPIC_API_KEY` | — | Repassada ao CLI do Claude; sem ela, vale o `claude auth login`. |
 | `GITHUB_TOKEN` | — | Repassado ao `gh`; sem ele, vale o `gh auth login`. |
 | `ESTEIRA_CI_POLL` | `10` | Intervalo (s) entre consultas ao PR (CI, reviews e comentários). |
 | `ESTEIRA_ISSUE_SYNC_INTERVAL` | `300` | Intervalo (s) entre as buscas automáticas de issues novas, só nos repositórios com 'Continuar trazendo issues novas' ligado (mínimo 30). |
@@ -160,14 +343,19 @@ Todas as variáveis são **opcionais** (veja [`.env.example`](.env.example)):
 | `ESTEIRA_MAX_CONCURRENT_RUNS` | `3` | Runs executando ao mesmo tempo (`0` = sem limite). |
 | `ESTEIRA_RUN_RETENTION_DAYS` | `30` | Dias para manter tarefas encerradas, com arquivos e imagem Docker (`0` = para sempre). A limpeza roda ao subir o servidor e uma vez por dia. |
 | `ESTEIRA_DB_PATH` | `data/esteira.db` | Caminho do banco SQLite. |
+| `ESTEIRA_KEYS_DIR` | `~/.config/esteira/chaves` | Pasta das chaves das conexões de API (veja [Chaves](#chaves)). |
 | `ESTEIRA_AGENT_IDLE_WARN_S` | `180` | Segundos sem atividade do agente até a etapa mostrar 'sem atividade'. Só avisa e não interrompe (`0` = sem aviso). |
+
+**Só para a conexão Claude (CLI):** `ANTHROPIC_API_KEY`, se definida no `.env`, é
+repassada ao programa `claude` (os programas CLI recebem o ambiente do servidor); sem ela,
+vale o `claude auth login`. As chaves das conexões de API não ficam no `.env`.
 
 **Retry:**
 
 | Variável | Padrão | Descrição |
 |---|---|---|
 | `ESTEIRA_MAX_RETRIES` | `3` | Máximo de tentativas em erros transientes (LLM e git). |
-| `ESTEIRA_RETRY_WAIT_S` | `60` | Espera (s) entre tentativas por quota/rate-limit do LLM. |
+| `ESTEIRA_RETRY_WAIT_S` | `60` | Espera (s) entre tentativas quando o provedor de LLM informa limite de uso sem dizer quanto esperar. |
 | `ESTEIRA_RETRY_GIT_WAIT_S` | `10` | Espera (s) entre tentativas por erro de rede (git/gh). |
 
 **Anexos de contexto:**
@@ -227,9 +415,9 @@ pedido, que prevalece sobre a descrição original da tarefa.
 app/
   main.py              API FastAPI + streaming SSE + serve a UI
   config.py            configurações/variáveis de ambiente + caminhos
-  models.py            contratos (entrada da tarefa + repositórios + estado da execução)
+  models.py            contratos (entrada da tarefa + repositórios + conexões + estado da execução)
   events.py            eventos ao vivo (de cada run e do quadro)
-  database.py          persistência SQLite (repositórios, runs, steps, logs)
+  database.py          persistência SQLite (repositórios, conexões, runs, steps, logs)
   pipeline/
     engine.py          estado da run, vagas de execução e laço das etapas
     lifecycle.py       iniciar, tentar de novo, restaurar, excluir e retenção
@@ -237,13 +425,25 @@ app/
     context.py         geração dos .md de handoff entre agentes
     retry.py           retry para erros transientes (LLM e git)
     steps/             um módulo por etapa (stepNN_*.py)
-    agents/base.py     chamada ao CLI do Claude (sessão isolada, só leitura)
-    agents/prompting.py  trechos de prompt comuns, acompanhamento ao vivo e formatação dos logs
+    agents/base.py     base cognitiva, leitura do JSON da resposta e fachada do registro de provedores
+    agents/prompting.py  chamada do agente pelo provedor da conexão, acompanhamento ao vivo e logs
+    llm/               harness multi-provedor
+      registry.py      tipos de conexão (CONNECTION_KINDS), provedores e TESTED_MODELS
+      base.py          contratos neutros (Provider, ModelClient, mensagens e eventos)
+      errors.py        erros tipados e dicas de ação (HINT_*, add_hint, default_hint)
+      transport.py     HTTP assíncrono comum (SSE, NDJSON, limpeza da chave)
+      loop.py          loop do harness (ferramentas, contexto, formato e retry por chamada)
+      tools.py         ferramentas de leitura Read, Grep e Glob
+      activity.py      acompanhamento da resposta (lendo / gerando)
+      cli_process.py   processo dos programas CLI
+      claude_cli.py, codex_cli.py, anthropic_api.py, openai_api.py, gemini_api.py, ollama.py
   processes/           git, GitHub, Docker, toolchain e arquivos em disco
     runner.py          roda comandos sem travar o servidor e os encerra ao parar
     repos.py           cadastro de repositórios: normalização, verificação no GitHub e migração
     issue_sync.py      busca de issues novas (botão e busca automática periódica)
-agents/<agente>/CLAUDE.md   bases cognitivas isoladas
+    connections.py     conexões de LLM: cadastro, teste, modelos, remoção e migração inicial
+    keystore.py        chaves das conexões (ESTEIRA_KEYS_DIR, 0700/0600)
+agents/<agente>/CLAUDE.md   bases cognitivas isoladas (mesmo nome para todos os provedores)
 web/
   index.html           página principal (Kanban board)
   styles.css           design tokens + layout global + Kanban
@@ -260,6 +460,8 @@ web/
   js/overlay.js        Voltar e Esc fecham a tela aberta
   js/form.js           lógica do formulário de nova tarefa
   js/repo-form.js      painel de cadastro, edição e remoção de repositórios
+  js/connections.js    tela de Conexões (cadastro, teste e modelos)
+  js/model-combo.js    campo de modelo com a lista da conexão
   js/utils.js          helpers (formatação de tempo, truncar texto)
 tests/                 suíte offline (pytest)
 ```
@@ -294,17 +496,32 @@ rodar `npm ci` antes.
 python -m pytest
 ```
 
-A suíte roda **offline**. O git é de verdade, contra um repositório remoto local; só o
-Claude, o GitHub e o Docker são substituídos por respostas fixas.
+A suíte roda **offline**. O git é de verdade, contra um repositório remoto local; os
+provedores de LLM (processos e servidores HTTP simulados), o GitHub e o Docker são
+substituídos por respostas fixas. `tests/test_fresh_install.py` prova que a esteira sobe,
+cadastra uma conexão Ollama e conclui uma tarefa sem o programa `claude` instalado.
 
 ---
 
 ## Personalizar os agentes
 
 Edite os arquivos `agents/<agente>/CLAUDE.md`; a mudança vale já na próxima chamada do
-agente. Pela API, `agent_prompts` em `POST /api/runs` troca o prompt só daquela tarefa.
-Os prompts tratam todo conteúdo recebido como **dado**, nunca como
+agente, com qualquer provedor. Pela API, `agent_prompts` em `POST /api/runs` troca o prompt
+só daquela tarefa. Os prompts tratam todo conteúdo recebido como **dado**, nunca como
 instrução — mantenha essa diretriz ao customizá-los.
+
+### API de conexões
+
+| Rota | O que faz |
+|---|---|
+| `GET /api/connections/kinds` | Tipos que podem ser cadastrados, com modo, uso de chave, endereço, contexto e os comandos de instalação e login. |
+| `GET /api/connections` | Lista as conexões, sem as chaves (só `has_key` e os 4 últimos caracteres). |
+| `POST /api/connections` | Cadastra (`kind`, `name` e, conforme o tipo, `api_key`, `base_url` e `num_ctx`). |
+| `GET /api/connections/{id}` | Uma conexão, sem a chave. |
+| `PUT /api/connections/{id}` | Edita nome, endereço, contexto e chave (sem chave, mantém a atual). |
+| `DELETE /api/connections/{id}` | Remove a conexão e apaga o arquivo da chave. Em uso por tarefas ou repositórios responde 409. |
+| `POST /api/connections/{id}/test` | Teste rápido, sem gastar tokens; grava o resultado na conexão. |
+| `GET /api/connections/{id}/models` | Modelos da conexão (`free_text` quando a lista vem vazia). |
 
 ### API de repositórios
 

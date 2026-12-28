@@ -28,6 +28,12 @@ os lidos e os gravados no cache); as falhas saem como subclasses de ``ProviderEr
 é uma chamada nova, feita por ``call_agent`` (``handles_format_correction = False``), e quem
 repete as falhas repetíveis também é ``call_agent`` (``handles_retries = False``).
 
+Mensagens: toda falha diz o que fazer. O programa ausente (``_NOT_INSTALLED``) pede para
+instalar com ``npm install -g @anthropic-ai/claude-code`` e rodar ``claude auth login``; a falta
+de login (``_NO_LOGIN``), o CLI que não responde (``_NO_ANSWER``) e o que falha
+(``_cli_failed``) citam o comando a rodar no terminal do servidor; e ``classify_cli_error``
+acrescenta no fim de cada erro a dica da classe (``_HINT_*``).
+
 Teste da conexão (``test_connection``): nunca chama ``claude -p`` e não gasta tokens. Confere
 o binário com ``claude --version`` e o login com ``claude auth status``, os dois com tempo
 limite (``_TEST_TIMEOUT_S``). Do ``auth status`` só o campo booleano ``loggedIn`` é lido: o
@@ -82,6 +88,7 @@ from app.pipeline.llm.cli_process import (
     write_stdin,
 )
 from app.pipeline.llm.errors import (
+    HINT_TRANSIENT,
     AuthError,
     NoCreditError,
     PermanentError,
@@ -283,9 +290,40 @@ _AUTH_PATTERNS = ("not logged in", "invalid api key", "authentication_error", "/
 _RATE_LIMIT_PATTERNS = ("rate_limit_error", "too many requests", "quota", "rate limit", "usage limit")
 _TRANSIENT_PATTERNS = ("overloaded_error", "overloaded", "529")
 
+# ── Mensagens ao usuário: cada uma diz o que fazer ──
+# Programa ausente: o mesmo texto no teste da conexão e na execução do agente. O login é
+# 'claude auth login' (o CLI atual não tem 'claude login').
+_NOT_INSTALLED = ("CLI do Claude não encontrado. Instale com npm install -g "
+                  "@anthropic-ai/claude-code, rode claude auth login no terminal do servidor e "
+                  "teste a conexão de novo (ou escolha outra conexão).")
+# Saída do CLI sem o evento final em JSON (em geral, um CLI desatualizado).
+_INVALID_JSON = ("a resposta do CLI do Claude não é JSON válido. Atualize o CLI do Claude e "
+                 "clique em Tentar de novo.")
+# Dicas que ``classify_cli_error`` acrescenta no fim de cada erro, pela classe.
+_HINT_AUTH = "Rode claude auth login no terminal do servidor e clique em Tentar de novo."
+_HINT_NO_CREDIT = "Adicione créditos na conta Anthropic ou crie a tarefa com outra conexão."
+_HINT_RATE_LIMIT = ("Limite da assinatura atingido: a esteira tenta de novo sozinha; se "
+                    "continuar, espere o limite voltar ou crie a tarefa com outra conexão.")
+_HINT_TRANSIENT = HINT_TRANSIENT
+_HINT_PERMANENT = ("Confira o modelo escolhido (default, opus, sonnet ou haiku) e clique em "
+                   "Tentar de novo.")
+
 
 def _matches(text: str, patterns: tuple[str, ...]) -> bool:
     return any(pattern in text for pattern in patterns)
+
+
+def _cli_error_kind(low: str) -> tuple[type[ProviderError], str]:
+    """Classe do erro e a dica de ação para o texto de erro do CLI (já em minúsculas)."""
+    if _matches(low, _CREDIT_PATTERNS):
+        return NoCreditError, _HINT_NO_CREDIT
+    if _matches(low, _AUTH_PATTERNS):
+        return AuthError, _HINT_AUTH
+    if _matches(low, _RATE_LIMIT_PATTERNS):
+        return RateLimitError, _HINT_RATE_LIMIT
+    if _matches(low, _TRANSIENT_PATTERNS):
+        return TransientError, _HINT_TRANSIENT
+    return PermanentError, _HINT_PERMANENT
 
 
 def classify_cli_error(message: str, detail: str) -> ProviderError:
@@ -293,18 +331,11 @@ def classify_cli_error(message: str, detail: str) -> ProviderError:
 
     Ordem: sem saldo, autenticação, limite temporário, sobrecarga e, no resto, erro
     definitivo. O CLI não tem campo estruturado com a espera sugerida, por isso o limite
-    temporário sai sem ``retry_after``.
+    temporário sai sem ``retry_after``. A mensagem termina com a dica de ação da classe
+    (``_HINT_*``, por ``add_hint``).
     """
-    low = (detail or "").lower()
-    if _matches(low, _CREDIT_PATTERNS):
-        return NoCreditError(message)
-    if _matches(low, _AUTH_PATTERNS):
-        return AuthError(message)
-    if _matches(low, _RATE_LIMIT_PATTERNS):
-        return RateLimitError(message)
-    if _matches(low, _TRANSIENT_PATTERNS):
-        return TransientError(message)
-    return PermanentError(message)
+    kind, hint = _cli_error_kind((detail or "").lower())
+    return kind(message).add_hint(hint)
 
 
 def claude_cli_path() -> Optional[str]:
@@ -327,7 +358,7 @@ def _build_agent_args(model: str, system_prompt: str, effort: str,
                       partial: bool = False) -> tuple[list[str], dict[str, str]]:
     claude = claude_cli_path()
     if not claude:
-        raise PermanentError("CLI do Claude não encontrado. Instale-o e rode `claude auth login`.")
+        raise PermanentError(_NOT_INSTALLED)
     args = [claude, "-p", *_ISOLATION, "--output-format", "stream-json", "--verbose"]
     if partial:
         args.append("--include-partial-messages")
@@ -371,11 +402,11 @@ async def _partial_messages_supported(claude: str) -> bool:
 
 def _result_from_stream(result: Optional[dict], stderr_head: str, stdout_head: str,
                         returncode: int, answer: Optional[str] = None) -> AgentResult:
-    """Converte o evento final do stream em ``AgentResult`` (mesmas mensagens de erro de antes).
+    """Converte o evento final do stream em ``AgentResult``.
 
     ``answer`` é a resposta emendada, quando ela passou do limite de tokens e veio em partes:
-    nesse caso o evento final só tem a última. As falhas saem tipadas (``classify_cli_error``)
-    e levam os tokens gastos (``add_usage``).
+    nesse caso o evento final só tem a última. As falhas saem tipadas (``classify_cli_error``,
+    com a dica de ação da classe no fim) e levam os tokens gastos (``add_usage``).
 
     A entrada soma os tokens normais (``input_tokens``), os lidos do cache
     (``cache_read_input_tokens``) e os gravados no cache (``cache_creation_input_tokens``),
@@ -395,7 +426,7 @@ def _result_from_stream(result: Optional[dict], stderr_head: str, stdout_head: s
         raise classify_cli_error(f"CLI do Claude falhou (rc={returncode}): {err}", err).add_usage(
             input_tokens, output_tokens)
     if not isinstance(result, dict):
-        raise PermanentError("resposta do CLI do Claude não é JSON válido")
+        raise PermanentError(_INVALID_JSON)
     if result.get("is_error") or result.get("subtype") not in (None, "success"):
         detail = str(result.get("result", ""))
         raise classify_cli_error(f"CLI do Claude retornou erro: {detail[:200]}", detail).add_usage(
@@ -426,7 +457,7 @@ async def run_agent_async(
         raise PermanentError("o repositório clonado desta tarefa não existe mais")
     claude = claude_cli_path()
     if not claude:
-        raise PermanentError("CLI do Claude não encontrado. Instale-o e rode `claude auth login`.")
+        raise PermanentError(_NOT_INSTALLED)
     partial = await _partial_messages_supported(claude)
     args, env = _build_agent_args(model, system_prompt, effort, partial=partial)
     parser = StreamParser()
@@ -472,13 +503,17 @@ _LOGIN_MARKERS: tuple[Path, ...] = (
 # Aliases aceitos pelo CLI: "default" usa o modelo padrão da conta.
 _CLI_MODELS = ("default", "opus", "sonnet", "haiku")
 
-_NOT_INSTALLED = "CLI do Claude não instalado. Instale-o e rode claude auth login."
-_NO_ANSWER = "O CLI do Claude não respondeu a tempo."
-_NO_LOGIN = "CLI do Claude sem login. Rode claude auth login (ou defina ANTHROPIC_API_KEY)."
+_NO_ANSWER = ("O CLI do Claude não respondeu a tempo. Rode claude --version no terminal do "
+              "servidor para conferir a instalação e teste de novo.")
+_NO_LOGIN = ("CLI do Claude sem login. Rode claude auth login no terminal do servidor (ou "
+             "defina ANTHROPIC_API_KEY no .env) e teste a conexão de novo.")
 
 
 def _cli_failed(code: Any) -> ConnectionTestResult:
-    return ConnectionTestResult(False, f"O CLI do Claude não funcionou (código {code}).")
+    return ConnectionTestResult(
+        False,
+        f"O CLI do Claude não funcionou (código {code}). Rode claude --version no terminal do "
+        "servidor para ver o erro, reinstale se preciso e teste de novo.")
 
 
 def _has_login() -> bool:

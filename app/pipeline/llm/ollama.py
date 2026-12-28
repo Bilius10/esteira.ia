@@ -24,9 +24,14 @@ o transporte comum e o loop do harness.
   antes de chamar o modelo o prompt inicial que não cabe (``ContextFullError``) e roda sem
   ferramentas, com aviso, o modelo sem a capability ``tools``;
 * Ollama desligado: a conexão recusada (``ConnectFailedError`` do transporte) vira
-  ``OllamaNotRunningError``, com o endereço e o pedido para iniciar o Ollama;
+  ``OllamaNotRunningError``, com o endereço e o que fazer (``ollama serve`` ou corrigir o
+  endereço da conexão);
 * ``classify_http_error``/``classify_stream_error``: traduzem as falhas da API (corpo
-  ``{"error": "..."}``) para os tipos de ``errors.py``, tolerando corpo que não é JSON;
+  ``{"error": "..."}``) para os tipos de ``errors.py``, tolerando corpo que não é JSON. Toda
+  mensagem termina com o que fazer: o modelo que não existe cita ``ollama pull <modelo>``, o
+  limite temporário e a falha passageira usam as dicas comuns (``HINT_RATE_LIMIT`` e
+  ``HINT_TRANSIENT``) e os demais erros definitivos pedem para conferir o modelo
+  (``_HINT_MODEL``);
 * avisos (carga do modelo, espera na fila, nível de ``think`` não aceito, modelo sem
   ferramentas, detalhes do modelo não lidos e arquivo não enviado) vão ao log do servidor e,
   por ``request.on_warning``, ao log da etapa, uma vez por execução.
@@ -73,6 +78,8 @@ from app.pipeline.llm.errors import (
     ProviderError,
     RateLimitError,
     TransientError,
+    default_hint,
+    with_hint,
 )
 from app.pipeline.llm.loop import LoopProvider
 from app.pipeline.llm.transport import ConnectFailedError, HttpStatusError, HttpTransport
@@ -110,8 +117,11 @@ _FILE_WARNINGS = {
               "enviada uma nota de texto"),
     "pdf": "PDF não enviado ao modelo: o Ollama não aceita PDF; enviada uma nota de texto",
 }
-_STREAM_CUT = "o stream do Ollama terminou antes do fim da resposta"
+_STREAM_CUT = "o stream do Ollama terminou antes do fim da resposta; a esteira tenta de novo sozinha"
 _STREAM_FAILED = "o Ollama falhou no meio da resposta"
+# O que fazer num erro definitivo do Ollama que não é "modelo não encontrado".
+_HINT_MODEL = ("Confira o modelo escolhido (ele precisa estar instalado e aceitar ferramentas) "
+               "ou escolha outro.")
 
 WarningCallback = Callable[[str], None]
 
@@ -199,15 +209,22 @@ def _transport(base_url: Any) -> HttpTransport:
 
 
 def not_running_message(url: str) -> str:
-    """Mensagem do Ollama desligado (conexão recusada) no endereço ``url``."""
-    return f"O Ollama não está rodando em {url}. Inicie o Ollama e tente de novo."
+    """Mensagem do Ollama desligado (conexão recusada) no endereço ``url``, com o que fazer."""
+    return (f"O Ollama não está rodando em {url}. Inicie o Ollama (ollama serve ou o aplicativo) "
+            "e teste de novo; se ele roda em outro endereço, corrija o endereço da conexão.")
+
+
+def _pull_hint(model: str, *, from_list: bool) -> str:
+    """O que fazer quando o modelo não está no Ollama: baixar com ``ollama pull`` ou trocar."""
+    other = "outro modelo da lista" if from_list else "outro modelo"
+    return f"Baixe com ollama pull {model} ou escolha {other}."
 
 
 class OllamaNotRunningError(TransientError):
     """O Ollama não respondeu no endereço: a conexão foi recusada (servidor desligado).
 
     Continua repetível (``TransientError``); a mensagem traz o endereço e pede para iniciar o
-    Ollama.
+    Ollama ou corrigir o endereço da conexão.
     """
 
     def __init__(self, url: str) -> None:
@@ -232,6 +249,17 @@ def _error_message(value: Any) -> str:
 
 
 # ──────────────────────────── classificação de erros ────────────────────────────
+def _with_action(error: ProviderError) -> ProviderError:
+    """O erro com a dica de ação no fim.
+
+    Erro definitivo comum: ``_HINT_MODEL`` (conferir o modelo); limite temporário e falha
+    passageira: a dica comum da classe (``default_hint``).
+    """
+    if type(error) is PermanentError:
+        return error.add_hint(_HINT_MODEL)
+    return error.add_hint(default_hint(error))
+
+
 def _http_error_text(err: HttpStatusError) -> str:
     """``error`` do corpo ``{"error": ...}``; um corpo que não é JSON vira o próprio texto."""
     body = err.body or ""
@@ -249,37 +277,45 @@ def _http_error_text(err: HttpStatusError) -> str:
 def classify_http_error(err: HttpStatusError, model: str = "", url: str = "") -> ProviderError:
     """Traduz uma resposta HTTP de erro do Ollama para o tipo de ``errors.py``.
 
-    * 404 com modelo: ``PermanentError`` (o modelo não foi encontrado no endereço);
-    * 429: ``RateLimitError`` com a espera do ``retry-after`` (ou ``None``);
-    * 5xx: ``TransientError``;
-    * os demais (400, "does not support tools" etc.): ``PermanentError``.
+    * 404 com modelo: ``PermanentError`` (o modelo não foi encontrado no endereço), que pede
+      para baixá-lo com ``ollama pull <modelo>`` ou escolher outro da lista;
+    * 429: ``RateLimitError`` com a espera do ``retry-after`` (ou ``None``) e
+      ``HINT_RATE_LIMIT``;
+    * 5xx: ``TransientError`` com ``HINT_TRANSIENT``;
+    * os demais (400, "does not support tools" etc.): ``PermanentError`` com ``_HINT_MODEL``.
 
     A mensagem do corpo é lida com tolerância e cortada (``_short``).
     """
     status = err.status
     detail = _detail(_http_error_text(err))
     if status == 404 and model:
-        return PermanentError(f"o modelo {model} não foi encontrado no Ollama em {url}{detail}")
+        return PermanentError(with_hint(
+            f"o modelo {model} não foi encontrado no Ollama em {url}{detail}",
+            _pull_hint(model, from_list=True)))
     text = f"o Ollama em {url} respondeu HTTP {status}{detail}"
+    error: ProviderError
     if status == 429:
-        return RateLimitError(text, retry_after=_retry_after(err.headers))
-    if 500 <= status <= 599:
-        return TransientError(text)
-    return PermanentError(text)
+        error = RateLimitError(text, retry_after=_retry_after(err.headers))
+    elif 500 <= status <= 599:
+        error = TransientError(text)
+    else:
+        error = PermanentError(text)
+    return _with_action(error)
 
 
 def classify_stream_error(error: Any) -> ProviderError:
     """Traduz um ``{"error": ...}`` recebido no meio do stream.
 
     Os marcadores de erro definitivo (``not found``, ``does not support``, ``invalid``) viram
-    ``PermanentError``; o resto vira ``TransientError`` (repetido pelo loop).
+    ``PermanentError`` com ``_HINT_MODEL``; o resto vira ``TransientError`` com
+    ``HINT_TRANSIENT`` (repetido pelo loop).
     """
     message = _error_message(error)
     text = _STREAM_FAILED + _detail(message)
     low = message.lower()
     if any(marker in low for marker in _PERMANENT_STREAM_MARKERS):
-        return PermanentError(text)
-    return TransientError(text)
+        return _with_action(PermanentError(text))
+    return _with_action(TransientError(text))
 
 
 # ──────────────────────────── stream ────────────────────────────
@@ -741,7 +777,8 @@ class OllamaProvider(Provider):
         """``parse_show`` do modelo da tarefa.
 
         Ollama desligado vira ``OllamaNotRunningError``; modelo não instalado (404) vira
-        ``PermanentError``; outra falha vira aviso e ``(None, None, ())`` (sem detalhes).
+        ``PermanentError`` que pede ``ollama pull <modelo>``; outra falha vira aviso e
+        ``(None, None, ())`` (sem detalhes).
         """
         try:
             payload = await fetch_show(transport, model)
@@ -749,9 +786,9 @@ class OllamaProvider(Provider):
             raise OllamaNotRunningError(url) from None
         except HttpStatusError as exc:
             if exc.status == 404:
-                raise PermanentError(
-                    f"o modelo {model} não está instalado no Ollama em {url}. Baixe o modelo "
-                    "no Ollama ou escolha outro.") from None
+                raise PermanentError(with_hint(
+                    f"o modelo {model} não está instalado no Ollama em {url}",
+                    _pull_hint(model, from_list=False))) from None
             self._details_warning(model, exc, on_warning)
             return None, None, ()
         except ProviderError as exc:

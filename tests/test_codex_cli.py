@@ -19,7 +19,13 @@ from app.pipeline.llm.base import (
     ConnectionTestResult,
     ModelInfo,
 )
-from app.pipeline.llm.errors import AuthError, PermanentError, RateLimitError
+from app.pipeline.llm.errors import (
+    HINT_RATE_LIMIT,
+    AuthError,
+    PermanentError,
+    RateLimitError,
+    with_hint,
+)
 
 # CLI falso: grava argv, cwd, stdin (só no exec) e uma cópia das instruções (com o caminho e a
 # permissão do arquivo), e segue o plan.json (saídas, stderr, pid, espera e código de saída).
@@ -338,6 +344,8 @@ def test_falha_com_stderr_e_classificada(monkeypatch, tmp_path, stderr, kind):
         assert err.value.retryable is True
         assert str(err.value).startswith("Codex: limite do plano atingido.")
         assert "usage limit" in str(err.value)
+        assert HINT_RATE_LIMIT in str(err.value)
+        assert str(err.value).endswith(HINT_RATE_LIMIT)
     else:
         assert err.value.retryable is False
         assert str(err.value) == codex_cli._NO_LOGIN
@@ -351,7 +359,8 @@ def test_falha_desconhecida_traz_o_comeco_do_detalhe(monkeypatch, tmp_path, temp
     message = str(err.value)
     assert type(err.value) is PermanentError and err.value.retryable is False
     assert message.startswith("CLI do Codex falhou: falha estranha do processo")
-    assert len(message) <= len("CLI do Codex falhou: ") + 300
+    assert len(message) <= len("CLI do Codex falhou: ") + 300 + len(codex_cli._HINT_FAILED) + 2
+    assert message.endswith(codex_cli._HINT_FAILED)
     assert leftovers(temp_dir) == []
 
 
@@ -398,6 +407,8 @@ def test_codigo_zero_sem_resposta(monkeypatch, tmp_path):
     with pytest.raises(PermanentError, match="terminou sem resposta") as err:
         run(make_request(repo))
     assert (err.value.input_tokens, err.value.output_tokens) == (1, 2)
+    assert str(err.value) == codex_cli._NO_RESPONSE
+    assert "Tentar de novo" in str(err.value)
 
 
 @pytest.mark.parametrize("detail, kind", [
@@ -417,7 +428,28 @@ def test_classifica_os_erros_do_codex(detail, kind):
     if kind is PermanentError and "model" in detail:
         assert "não reconhece o modelo 'gpt-9'" in str(err)
     if detail == "algo deu errado":
-        assert str(err) == "CLI do Codex falhou: algo deu errado"
+        assert str(err) == "CLI do Codex falhou: algo deu errado. " + codex_cli._HINT_FAILED
+        assert str(err) == with_hint("CLI do Codex falhou: algo deu errado",
+                                     codex_cli._HINT_FAILED)
+    if kind is RateLimitError:
+        assert str(err).endswith(HINT_RATE_LIMIT)
+
+
+def test_limite_sem_detalhe_nao_tem_ponto_duplo():
+    err = codex_cli.classify_codex_error("", "default", context="usage limit")
+    assert isinstance(err, RateLimitError)
+    assert str(err) == "Codex: limite do plano atingido. " + HINT_RATE_LIMIT
+    assert ".." not in str(err)
+
+
+def test_mensagens_do_codex_dizem_o_comando():
+    assert "codex login" in codex_cli._NO_LOGIN
+    assert "codex login" in codex_cli._NO_ANSWER
+    assert "codex login status" in codex_cli._NO_ANSWER
+    assert "terminal do servidor" in codex_cli._NO_LOGIN
+    assert "terminal do servidor" in codex_cli._NO_ANSWER
+    assert "codex login status" in codex_cli._HINT_FAILED
+    assert "npm install -g @openai/codex" in codex_cli._NOT_INSTALLED
 
 
 # ── CLI ausente e workspace ──

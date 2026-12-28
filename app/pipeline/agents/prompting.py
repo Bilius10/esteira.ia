@@ -546,18 +546,19 @@ async def call_agent(ctx: RunContext, step_id: str, agent: str, prompt: str, *,
     Correção de formato: a resposta recusada volta ao modelo até
     ``loop.MAX_FORMAT_CORRECTIONS`` vezes, com o erro exato. Quando o provedor declara
     ``handles_format_correction``, a correção acontece na mesma conversa (dentro de uma
-    chamada); senão (Claude por CLI), é uma chamada nova com o prompt original, a resposta
-    anterior e o erro. Cada correção vai para o log da etapa como aviso, com escape.
+    chamada); senão (os provedores de CLI), é uma chamada nova com o prompt original, a
+    resposta anterior e o erro. Cada correção vai para o log da etapa como aviso, com
+    escape.
 
     Retry: quando o provedor declara ``handles_retries``, a repetição acontece por chamada ao
     modelo, dentro do provedor, com a mesma política (``max_retries``, ``retry_wait_s`` e
     ``retry_after``) e o mesmo aviso no log (por ``request.on_retry``); aqui não há outra
-    repetição, para as tentativas não se multiplicarem. Sem ``handles_retries`` (Claude por
-    CLI), ``provider.run`` inteiro é repetido por ``retry_agent_call``.
+    repetição, para as tentativas não se multiplicarem. Sem ``handles_retries`` (os provedores
+    de CLI), ``provider.run`` inteiro é repetido por ``retry_agent_call``.
 
     Avisos: os avisos do provedor (``request.on_warning``: esforço reduzido ou não enviado,
     capacidades do modelo não lidas, arquivo não aceito) vão para o log da etapa como WARN,
-    com escape. Os provedores sem aviso (claude_cli) ignoram o callback.
+    com escape. Os provedores sem aviso (claude_cli e codex_cli) ignoram o callback.
 
     Tokens: soma os de todas as chamadas, inclusive correções, tentativas repetidas pelo
     retry e chamadas que falharam no meio (``ProviderError.input_tokens``/``output_tokens``).
@@ -689,7 +690,7 @@ async def call_agent(ctx: RunContext, step_id: str, agent: str, prompt: str, *,
     if retry_fields:
         request = dataclasses.replace(request, **retry_fields)
 
-    # Correção com chamada nova (Claude por CLI).
+    # Correção com chamada nova (provedores de CLI).
     current = request
     corrections = 0
     while True:

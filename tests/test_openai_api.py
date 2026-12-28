@@ -35,6 +35,11 @@ from app.pipeline.llm.base import (
     UserMessage,
 )
 from app.pipeline.llm.errors import (
+    HINT_API_KEY,
+    HINT_NO_CREDIT,
+    HINT_RATE_LIMIT,
+    HINT_REQUEST,
+    HINT_TRANSIENT,
     AuthError,
     ContextFullError,
     NoCreditError,
@@ -637,6 +642,7 @@ def test_bloqueio_de_politica_nao_repete(api, ws, caplog, code):
     request = make_request(ws, on_retry=lambda a, m, w: retries.append((a, m, w)))
     err = run_error(request, RefusalError, caplog)
     assert err.retryable is False
+    assert str(err).endswith(openai_api._POLICY_HINT)
     assert retries == [] and len(api.posts()) == 1
 
 
@@ -848,6 +854,9 @@ def test_reasoning_orfao_nao_e_recusa_de_arquivo():
         assert openai_api._rejects_file(err) is False
 
 
+from app.pipeline.llm import errors as errors_mod  # noqa: E402  (dicas de ação por classe)
+
+
 # ── (10) a (13) erros HTTP ──
 @pytest.mark.parametrize("status", [401, 403])
 def test_chave_recusada_e_auth_error(api, ws, caplog, status):
@@ -858,6 +867,7 @@ def test_chave_recusada_e_auth_error(api, ws, caplog, status):
     avisos = []
     err = run_error(make_request(ws, on_warning=avisos.append), AuthError, caplog, avisos)
     assert str(status) in str(err) and "invalid_request_error" in str(err)
+    assert str(err).endswith(errors_mod.HINT_API_KEY)
     assert err.retryable is False
     assert len(api.posts()) == 1
 
@@ -884,6 +894,7 @@ def test_429_de_saldo_ou_gasto_nao_repete(api, ws, caplog, error_type, code):
     request = make_request(ws, on_retry=lambda a, m, w: retries.append((a, m, w)))
     err = run_error(request, NoCreditError, caplog)
     assert err.retryable is False
+    assert str(err).endswith(errors_mod.HINT_NO_CREDIT)
     assert retries == [] and len(api.posts()) == 1
 
 
@@ -919,6 +930,7 @@ def test_429_request_too_large_e_definitivo(api, ws, caplog):
     err = run_error(request, PermanentError, caplog)
     assert not isinstance(err, RateLimitError) and err.retryable is False
     assert "limite de tokens por minuto" in str(err) and "outro modelo" in str(err)
+    assert errors_mod.HINT_REQUEST not in str(err)
     assert retries == [] and len(api.posts()) == 1
 
     api.responses.append(stream_response(sse_created(),
@@ -927,6 +939,7 @@ def test_429_request_too_large_e_definitivo(api, ws, caplog):
     err = run_error(request, PermanentError, caplog)
     assert not isinstance(err, RateLimitError) and err.retryable is False
     assert "limite de tokens por minuto" in str(err) and "outro modelo" in str(err)
+    assert errors_mod.HINT_REQUEST not in str(err)
     assert retries == [] and len(api.posts()) == 2
 
 
@@ -1020,7 +1033,78 @@ def test_corpo_que_nao_e_json_e_mensagem_longa():
     assert isinstance(err, TransientError) and "fora do ar" in str(err)
     long_message = openai_api.classify_http_error(
         _status_error(400, error_body("invalid_request_error", "x" * 5000)))
-    assert len(str(long_message)) < 400
+    assert len(str(long_message)) < 400 + len(errors_mod.HINT_REQUEST) + 2
+    assert str(long_message).endswith(errors_mod.HINT_REQUEST)
+
+
+# ── dica de ação por classe de erro ──
+@pytest.mark.parametrize("status, body, headers, hint", [
+    (401, error_body("invalid_request_error", f"Incorrect API key provided: {KEY}.",
+                     "invalid_api_key"), {}, errors_mod.HINT_API_KEY),
+    (429, error_body("insufficient_quota", "You exceeded your current quota",
+                     "insufficient_quota"), {}, errors_mod.HINT_NO_CREDIT),
+    (429, error_body("requests", "Rate limit reached", "rate_limit_exceeded"),
+     {"retry-after": "7"}, errors_mod.HINT_RATE_LIMIT),
+    (500, error_body("server_error", "interno"), {}, errors_mod.HINT_TRANSIENT),
+    (404, error_body("invalid_request_error", "The model 'x' does not exist",
+                     "model_not_found"), {}, errors_mod.HINT_REQUEST),
+], ids=["chave", "saldo", "limite", "servidor", "pedido"])
+def test_erro_http_termina_com_a_dica_da_classe(status, body, headers, hint):
+    text = transport_mod.redact(json.dumps(body), [KEY])
+    err = openai_api.classify_http_error(HttpStatusError(status, headers, text))
+    message = str(err)
+    assert str(status) in message
+    assert message.endswith(hint) and message.count(hint) == 1
+    assert KEY not in message and SECRET not in message
+    if isinstance(err, RateLimitError):
+        assert err.retry_after == 7.0
+
+
+@pytest.mark.parametrize("payload, kind, hint", [
+    ({"type": "error", "code": "invalid_api_key", "message": "chave recusada"}, AuthError,
+     errors_mod.HINT_API_KEY),
+    ({"type": "error", "code": "insufficient_quota", "message": "sem saldo"}, NoCreditError,
+     errors_mod.HINT_NO_CREDIT),
+    ({"type": "error", "code": "rate_limit_exceeded", "message": "devagar"}, RateLimitError,
+     errors_mod.HINT_RATE_LIMIT),
+    ({"type": "error", "code": "server_error", "message": "falhou"}, TransientError,
+     errors_mod.HINT_TRANSIENT),
+    ({"type": "error", "error": {"type": "invalid_request_error", "message": "campo"}},
+     PermanentError, errors_mod.HINT_REQUEST),
+], ids=["chave", "saldo", "limite", "servidor", "pedido"])
+def test_erro_no_stream_termina_com_a_dica_da_classe(payload, kind, hint):
+    err = openai_api.classify_stream_error(payload)
+    assert type(err) is kind
+    assert str(err).endswith(hint) and str(err).count(hint) == 1
+
+
+def test_recusa_contexto_e_pedido_grande_nao_ganham_dica_generica():
+    assert openai_api._POLICY_HINT == (
+        "Revise a descrição da tarefa ou crie a tarefa com outro modelo.")
+    for code in POLICY_CODES:
+        err = openai_api.classify_stream_error({"error": {"code": code, "message": "bloqueado"}})
+        assert type(err) is RefusalError and str(err).endswith(openai_api._POLICY_HINT)
+    assert loop_mod._BIGGER_MODEL == "Crie a tarefa com um modelo de contexto maior."
+    assert openai_api._CONTEXT_FULL_MESSAGE.endswith(loop_mod._BIGGER_MODEL)
+    contexts = [
+        openai_api.classify_stream_error({"type": "error", "code": "context_length_exceeded"}),
+        openai_api.classify_http_error(_status_error(400, error_body(
+            "invalid_request_error", "Your input exceeds the context window.",
+            "context_length_exceeded", "input"))),
+    ]
+    for err in contexts:
+        assert type(err) is ContextFullError
+        assert str(err) == openai_api._CONTEXT_FULL_MESSAGE
+    too_large = [
+        openai_api.classify_http_error(
+            _status_error(429, error_body("tokens", TOO_LARGE, "rate_limit_exceeded"))),
+        openai_api.classify_stream_error(
+            {"type": "error", "code": "rate_limit_exceeded", "message": TOO_LARGE}),
+    ]
+    for err in too_large:
+        assert type(err) is PermanentError and "outro modelo" in str(err)
+        assert errors_mod.HINT_REQUEST not in str(err)
+        assert errors_mod.HINT_RATE_LIMIT not in str(err)
 
 
 # ── (14) erros no stream ──
@@ -1298,7 +1382,8 @@ def test_test_connection_com_chave_recusada(api, caplog):
     with pytest.raises(AuthError) as err:
         asyncio.run(openai_api.OpenAIApiProvider().test_connection(
             ConnectionConfig("openai_api", api_key=KEY)))
-    assert connections.reason_for(err.value) == "Chave inválida ou sem login."
+    assert connections.reason_for(err.value) == connections._REASON_AUTH
+    assert connections.reason_for(err.value, "openai_api") == connections._REASON_AUTH_API
     assert_no_key(err.value, caplog)
     assert len(api.gets()) == 1 and api.posts() == []
 
@@ -1383,3 +1468,4 @@ def test_stream_que_termina_sem_evento_final_e_falha_passageira(api):
     with pytest.raises(TransientError) as err:
         collect_client(new_client())
     assert "terminou antes do fim" in str(err.value)
+    assert "a esteira tenta de novo sozinha" in str(err.value)

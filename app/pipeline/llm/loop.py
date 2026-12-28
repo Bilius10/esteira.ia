@@ -47,6 +47,11 @@ instruções, o histórico e as ferramentas, consome os eventos neutros (``TextD
   mexer no histórico, ou lançar uma exceção (ex.: a tarefa foi parada), que sobe sem
   nenhuma nova chamada.
 
+As mensagens das falhas do loop dizem o que o usuário deve fazer: clicar em Tentar de novo,
+criar a tarefa com outro modelo, revisar a descrição da tarefa ou dividi-la em partes
+menores. Na falha passageira (stream sem o evento final), a mensagem avisa que a esteira tenta
+de novo sozinha.
+
 Toda mensagem nova vai para o fim do histórico, que só cresce e guarda o ``raw`` de cada
 resposta sem alteração. Os tokens de todas as chamadas (continuações, correções e tentativas
 que falharam inclusive) são somados e, numa falha, vão junto no erro
@@ -159,11 +164,25 @@ OMITTED_FILE_NOTICE = (
     "Responda com o que já tem.]"
 )
 
-_REFUSAL_MESSAGE = "o modelo recusou a resposta ou o provedor a bloqueou"
-_STUCK_MESSAGE = "o agente repetiu as mesmas leituras e não entregou a resposta final"
-_FAILED_MESSAGE = "o agente insistiu em leituras que falharam e não entregou a resposta final"
-_BIGGER_MODEL = "Vale criar a tarefa com um modelo de contexto maior."
-_NO_END_MESSAGE = "o stream do modelo terminou sem o evento final"
+# ── Mensagens das falhas do loop (mostradas ao usuário, sempre com o que fazer) ──
+_REFUSAL_MESSAGE = ("o modelo recusou a resposta ou o provedor a bloqueou. Revise a descrição "
+                    "da tarefa ou crie a tarefa com outro modelo.")
+# Ação das falhas em que o agente não entregou a resposta final.
+_RETRY_OR_OTHER_MODEL = "Clique em Tentar de novo; se repetir, crie a tarefa com outro modelo."
+_STUCK_MESSAGE = ("o agente repetiu as mesmas leituras e não entregou a resposta final. "
+                  + _RETRY_OR_OTHER_MODEL)
+_FAILED_MESSAGE = ("o agente insistiu em leituras que falharam e não entregou a resposta final. "
+                   + _RETRY_OR_OTHER_MODEL)
+# Ação do contexto cheio. Os provedores de API (openai_api, gemini_api) montam o próprio
+# texto de contexto cheio a partir desta constante, para os textos não se desencontrarem.
+_BIGGER_MODEL = "Crie a tarefa com um modelo de contexto maior."
+_NO_END_MESSAGE = "o stream do modelo terminou sem o evento final; a esteira tenta de novo sozinha"
+_EMPTY_MESSAGE = ("o modelo devolveu uma resposta vazia. Clique em Tentar de novo ou crie a "
+                  "tarefa com outro modelo.")
+# Ação da resposta cortada além do máximo de continuações.
+_CUT_HINT = "Crie a tarefa com outro modelo ou divida a tarefa em partes menores."
+# Ação da falha final de formato.
+_FORMAT_HINT = "Crie a tarefa com outro modelo."
 # Caracteres no máximo do último erro citado na mensagem de formato não entregue.
 _ERROR_IN_MESSAGE_MAX = 500
 
@@ -194,14 +213,14 @@ def format_correction_prompt(error: Any) -> str:
 
 
 def format_not_delivered_message(last_error: str) -> str:
-    """Mensagem da falha final de formato, que sugere criar a tarefa com outro modelo."""
+    """Mensagem da falha final de formato, que pede para criar a tarefa com outro modelo."""
     error = str(last_error)
     if len(error) > _ERROR_IN_MESSAGE_MAX:
         error = error[:_ERROR_IN_MESSAGE_MAX] + "…"
     return (
         "o modelo não conseguiu entregar a resposta no formato esperado depois de "
         f"{MAX_FORMAT_CORRECTIONS} correções (último erro: {error}). "
-        "Vale criar a tarefa com outro modelo."
+        f"{_FORMAT_HINT}"
     )
 
 
@@ -674,7 +693,7 @@ class HarnessLoop:
         if self._continuations >= MAX_CONTINUATIONS:
             raise IncompleteResponseError(
                 "a resposta foi cortada pelo limite de tamanho além do máximo de "
-                f"continuações ({MAX_CONTINUATIONS})")
+                f"continuações ({MAX_CONTINUATIONS}). {_CUT_HINT}")
         self._ensure_room()
         self._parts.append(text)
         self._continuations += 1
@@ -688,7 +707,7 @@ class HarnessLoop:
         final = "".join(self._parts) + text
         if not final.strip():
             if self._empty_retries >= MAX_EMPTY_RETRIES:
-                raise IncompleteResponseError("o modelo devolveu uma resposta vazia")
+                raise IncompleteResponseError(_EMPTY_MESSAGE)
             self._ensure_room()
             self._empty_retries += 1
             self.history.append(UserMessage(EMPTY_PROMPT))

@@ -34,6 +34,11 @@ nunca lança: os comandos de leitura (``cat``, ``sed -n``) e de busca (``rg``, `
 tokens já gastos (``add_usage``). A correção de formato e as novas tentativas ficam com
 ``call_agent`` (``handles_format_correction = False`` e ``handles_retries = False``).
 
+Mensagens: toda falha diz o que fazer. A falta de login (``_NO_LOGIN``) e o CLI que não
+responde (``_NO_ANSWER``) citam o comando a rodar no terminal do servidor; o limite do plano
+termina com ``errors.HINT_RATE_LIMIT``; a falha genérica termina com ``_HINT_FAILED``; o fim
+sem resposta (``_NO_RESPONSE``) pede para tentar de novo ou trocar de conexão.
+
 Teste da conexão (``test_connection``): roda só ``codex login status``, com tempo limite
 (``_TEST_TIMEOUT_S``) e a saída descartada, sem gastar tokens e sem ler as credenciais. A
 lista de modelos (``list_models``) é só ``default``, o modelo padrão da conta.
@@ -69,15 +74,26 @@ from app.pipeline.llm.cli_process import (
     stop_process,
     to_int,
 )
-from app.pipeline.llm.errors import AuthError, PermanentError, ProviderError, RateLimitError
+from app.pipeline.llm.errors import (
+    HINT_RATE_LIMIT,
+    AuthError,
+    PermanentError,
+    ProviderError,
+    RateLimitError,
+)
 
 # ──────────────────────────── binário e mensagens ────────────────────────────
 _INSTALL_HINT = "Instale com npm install -g @openai/codex e rode codex login."
 _NOT_INSTALLED = "CLI do Codex não encontrado. " + _INSTALL_HINT
-_NO_LOGIN = "CLI do Codex sem login. Rode codex login."
-_NO_ANSWER = "O CLI do Codex não respondeu a tempo."
-_NO_RESPONSE = "O CLI do Codex terminou sem resposta."
+_NO_LOGIN = "CLI do Codex sem login. Rode codex login no terminal do servidor e teste a conexão de novo."
+_NO_ANSWER = ("O CLI do Codex não respondeu a tempo. Rode codex login status no terminal do "
+              "servidor para conferir e teste de novo.")
+_NO_RESPONSE = ("O CLI do Codex terminou sem resposta. Clique em Tentar de novo; se repetir, "
+                "crie a tarefa com outra conexão.")
 _WORKSPACE_GONE = "o repositório clonado desta tarefa não existe mais"
+# Dica no fim da falha genérica do CLI (a que não é limite, login nem modelo desconhecido).
+_HINT_FAILED = ("Confira o login (codex login status) e clique em Tentar de novo; se repetir, "
+                "crie a tarefa com outra conexão.")
 
 
 def codex_cli_path() -> Optional[str]:
@@ -423,22 +439,24 @@ def classify_codex_error(detail: str, model: str, context: str = "") -> Provider
     """Traduz o texto de erro do Codex no erro tipado.
 
     A classificação olha ``detail`` e ``context`` (ex.: a falha do turno mais o stderr), em
-    minúsculas. Ordem: limite do plano (``RateLimitError``, repetível), login (``AuthError``),
-    modelo desconhecido (``PermanentError`` citando ``model``) e, no resto, ``PermanentError``
-    com o começo do detalhe.
+    minúsculas. Ordem: limite do plano (``RateLimitError``, repetível, com
+    ``HINT_RATE_LIMIT`` no fim), login (``AuthError`` com ``_NO_LOGIN``), modelo desconhecido
+    (``PermanentError`` citando ``model``) e, no resto, ``PermanentError`` com o começo do
+    detalhe e ``_HINT_FAILED`` no fim.
     """
     text = (detail or "").strip()
     low = f"{text}\n{context or ''}".lower()
     excerpt = text[:_DETAIL_MAX]
     if any(pattern in low for pattern in _RATE_LIMIT_PATTERNS):
-        return RateLimitError(("Codex: limite do plano atingido. " + excerpt).strip())
+        return RateLimitError(("Codex: limite do plano atingido. " + excerpt).strip()).add_hint(
+            HINT_RATE_LIMIT)
     if any(pattern in low for pattern in _AUTH_PATTERNS):
         return AuthError(_NO_LOGIN)
     if (any(pattern in low for pattern in _MODEL_PATTERNS)
             or ("model" in low and any(pattern in low for pattern in _MODEL_MISSING))):
         return PermanentError(f"O Codex não reconhece o modelo {model!r}. Use default ou um "
                               "modelo disponível na sua conta.")
-    return PermanentError("CLI do Codex falhou: " + excerpt)
+    return PermanentError("CLI do Codex falhou: " + excerpt).add_hint(_HINT_FAILED)
 
 
 def _result(parser: CodexEventParser, out: ProcessOutput, model: str) -> AgentResult:

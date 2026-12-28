@@ -19,12 +19,14 @@ as tarefas e migração inicial.
   tamanho do contexto muda (a conexão nova ainda não foi testada); mudar só o nome mantém o
   resultado.
 * O teste rápido (``test``) chama ``Provider.test_connection`` com tempo limite e traduz as
-  falhas para português (``reason_for``); o resultado fica gravado na conexão. Por defesa, a
+  falhas para português (``reason_for``), sempre com o que fazer: o login certo do programa
+  CLI (``claude auth login`` / ``codex login``), colar a chave de novo, adicionar saldo,
+  esperar o limite ou conferir a rede. O resultado fica gravado na conexão. Por defesa, a
   chave é trocada por ``****`` na mensagem antes do corte em ``_MESSAGE_MAX``.
 * A lista de modelos (``models``) marca com ``tested`` os modelos de
   ``registry.TESTED_MODELS``; os demais só ganham um aviso na tela, nada é bloqueado. O
   tamanho (``size_bytes``) e a marca de ferramentas (``supports_tools``) só aparecem quando
-  o provedor os informa.
+  o provedor os informa. Uma falha responde 502 com o mesmo texto de ``reason_for``.
 * A remoção é recusada (409) enquanto uma tarefa não concluída ou um repositório usa a
   conexão; a mensagem cita as tarefas pelo título e os repositórios pelo nome. Ao remover, o
   arquivo de chave dela é apagado antes da linha do banco: se ele não puder ser apagado, a
@@ -87,6 +89,25 @@ _KEY_NOT_READ = "não foi possível ler a chave da conexão"
 _KEY_INVALID = ("A chave tem caracteres inválidos (espaço, quebra de linha, acento ou caractere "
                 "de controle). Cole a chave de novo, sem espaços.")
 _EMPTY_SNAPSHOT = {"connection_name": "", "connection_kind": ""}
+
+# ── Motivos das falhas do teste e da lista de modelos (sempre com o que fazer) ──
+# Falha de autenticação sem tipo conhecido: cobre a chave e o login do programa CLI.
+_REASON_AUTH = ("Chave inválida ou sem login. Confira a chave da conexão (ou faça o login do "
+                "programa CLI) e teste de novo.")
+# Falha de autenticação numa conexão de API: a chave foi recusada.
+_REASON_AUTH_API = ("Chave recusada pelo provedor. Edite a conexão, cole a chave de novo e "
+                    "teste.")
+# Falha de autenticação numa conexão de CLI: ``{login_command}`` vem de CONNECTION_KINDS.
+_REASON_AUTH_CLI = ("Programa sem login. Rode {login_command} no terminal do servidor e teste "
+                    "de novo.")
+_REASON_NO_CREDIT = ("Conta sem saldo ou com o limite de gasto atingido. Adicione saldo na "
+                     "conta do provedor ou use outra conexão.")
+_REASON_RATE_LIMIT = ("Limite de uso do provedor atingido. Espere alguns minutos e teste de "
+                      "novo.")
+_REASON_TRANSIENT = ("Servidor fora do ar ou sem resposta. Confira a rede (e, no Ollama, o "
+                     "endereço) e teste de novo em instantes.")
+# Qualquer outra falha, e o resultado de teste sem mensagem.
+_TEST_FAILED = "Falha ao testar a conexão. Confira os dados da conexão e teste de novo."
 
 
 class ConnectionsError(Exception):
@@ -380,20 +401,45 @@ def connection_config(connection_id: Optional[str]) -> Optional[ConnectionConfig
         raise AuthError(_KEY_NOT_READ) from None
 
 
-def reason_for(exc: BaseException) -> str:
-    """Motivo em português de uma falha do provedor.
+def _auth_reason(kind: Any) -> str:
+    """Motivo da falha de autenticação pelo modo do tipo da conexão.
 
-    O Ollama desligado devolve a própria mensagem (com o endereço e o pedido para iniciá-lo).
+    * modo ``cli`` com ``login_command``: o comando de login do próprio programa
+      (``claude auth login`` / ``codex login``);
+    * modo ``api``: a chave foi recusada, colar a chave de novo;
+    * sem tipo, tipo desconhecido ou outro modo: o texto genérico (chave ou login).
+    """
+    meta = registry.CONNECTION_KINDS.get(kind) if isinstance(kind, str) and kind else None
+    meta = meta or {}
+    mode = meta.get("mode")
+    login_command = meta.get("login_command") or ""
+    if mode == "cli" and login_command:
+        return _REASON_AUTH_CLI.format(login_command=login_command)
+    if mode == "api":
+        return _REASON_AUTH_API
+    return _REASON_AUTH
+
+
+def reason_for(exc: BaseException, kind: str = "") -> str:
+    """Motivo em português de uma falha do provedor, sempre com o que o usuário deve fazer.
+
+    ``kind`` é o tipo da conexão (chave de ``registry.CONNECTION_KINDS``) e só muda o texto do
+    ``AuthError`` (``_auth_reason``). Ordem: ``AuthError``; ``NoCreditError``; o Ollama
+    desligado (a própria mensagem, com o endereço e o pedido para iniciá-lo);
+    ``RateLimitError``; ``TransientError`` e tempo esgotado; o resto (``_TEST_FAILED``). Nada
+    da mensagem original do provedor entra no texto.
     """
     if isinstance(exc, AuthError):
-        return "Chave inválida ou sem login."
+        return _auth_reason(kind)
     if isinstance(exc, NoCreditError):
-        return "Conta sem saldo."
+        return _REASON_NO_CREDIT
     if isinstance(exc, OllamaNotRunningError):
         return str(exc)
-    if isinstance(exc, (TransientError, RateLimitError, TimeoutError, asyncio.TimeoutError)):
-        return "Servidor fora do ar ou sem resposta."
-    return "Falha ao testar a conexão."
+    if isinstance(exc, RateLimitError):
+        return _REASON_RATE_LIMIT
+    if isinstance(exc, (TransientError, TimeoutError, asyncio.TimeoutError)):
+        return _REASON_TRANSIENT
+    return _TEST_FAILED
 
 
 def _mask(text: str, key: Optional[str]) -> str:
@@ -416,7 +462,11 @@ def _log_unexpected(action: str, connection_id: str, exc: BaseException) -> None
 
 
 async def test(connection_id: str) -> dict:
-    """Teste rápido da conexão. Grava o resultado e devolve ``{ok, message, connection}``."""
+    """Teste rápido da conexão. Grava o resultado e devolve ``{ok, message, connection}``.
+
+    Uma falha vira o motivo de ``reason_for`` com o tipo da conexão; um resultado sem sucesso
+    e sem mensagem vira ``_TEST_FAILED``.
+    """
     row = _get_row(connection_id)
     key: Optional[str] = None
     try:
@@ -425,11 +475,11 @@ async def test(connection_id: str) -> dict:
         provider = registry.get_provider(row["kind"])
         result = await asyncio.wait_for(provider.test_connection(config), timeout=_TEST_TIMEOUT_S)
         ok = bool(result.ok)
-        message = (result.message or "") if ok else (result.message or "Falha ao testar a conexão.")
+        message = (result.message or "") if ok else (result.message or _TEST_FAILED)
     except asyncio.CancelledError:
         raise
     except Exception as exc:
-        ok, message = False, reason_for(exc)
+        ok, message = False, reason_for(exc, row["kind"])
         _log_unexpected("testar", connection_id, exc)
     message = _mask(message, key)
     database.set_connection_test(connection_id, time.time(), ok, message)
@@ -454,7 +504,8 @@ async def models(connection_id: str) -> dict:
 
     Cada modelo traz ``name``, ``context_window``, ``max_output_tokens`` e ``tested``
     (verdadeiro quando o nome está em ``registry.TESTED_MODELS``) e, só quando o provedor
-    informa, ``size_bytes`` (tamanho em disco) e ``supports_tools``.
+    informa, ``size_bytes`` (tamanho em disco) e ``supports_tools``. Uma falha responde 502
+    com o motivo de ``reason_for`` para o tipo da conexão.
     """
     row = _get_row(connection_id)
     key: Optional[str] = None
@@ -467,7 +518,7 @@ async def models(connection_id: str) -> dict:
         raise
     except Exception as exc:
         _log_unexpected("listar os modelos", connection_id, exc)
-        raise ConnectionsError(502, _mask(reason_for(exc), key)) from None
+        raise ConnectionsError(502, _mask(reason_for(exc, row["kind"]), key)) from None
     tested = registry.TESTED_MODELS
     listed = [_model_item(item, tested) for item in items or []]
     return {"models": listed, "free_text": not listed}

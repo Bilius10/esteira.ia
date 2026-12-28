@@ -35,6 +35,11 @@ from app.pipeline.llm.base import (
     UserMessage,
 )
 from app.pipeline.llm.errors import (
+    HINT_API_KEY,
+    HINT_NO_CREDIT,
+    HINT_RATE_LIMIT,
+    HINT_REQUEST,
+    HINT_TRANSIENT,
     AuthError,
     ContextFullError,
     NoCreditError,
@@ -582,6 +587,7 @@ def test_429_de_teto_de_gasto_vira_sem_credito(message):
     err = gemini_api.classify_http_error(_status_error(
         429, error_body(429, "RESOURCE_EXHAUSTED", message)))
     assert type(err) is NoCreditError and err.retryable is False
+    assert str(err).endswith(HINT_NO_CREDIT)
 
 
 def test_429_de_cota_diaria_continua_limite_temporario():
@@ -622,8 +628,72 @@ def test_corpo_que_nao_e_json_e_mensagem_longa():
     assert isinstance(err, TransientError) and "fora do ar" in str(err)
     long_message = gemini_api.classify_http_error(
         _status_error(400, error_body(400, "INVALID_ARGUMENT", "x" * 5000)))
-    assert len(str(long_message)) < 400
+    assert len(str(long_message)) < 400 + len(HINT_REQUEST) + 2
     assert "(INVALID_ARGUMENT)" in str(long_message)
+    assert str(long_message).endswith(HINT_REQUEST)
+
+
+# ── dica de ação por classe de erro ──
+@pytest.mark.parametrize("status, body, hint", [
+    (400, error_body(400, "INVALID_ARGUMENT", f"API key not valid. {KEY}", ("API_KEY_INVALID",)),
+     HINT_API_KEY),
+    (402, error_body(402, "RESOURCE_EXHAUSTED", "Your prepayment credits are depleted."),
+     HINT_NO_CREDIT),
+    (429, error_body(429, "RESOURCE_EXHAUSTED", "Quota exceeded", details=[retry_info("34s")]),
+     HINT_RATE_LIMIT),
+    (503, error_body(503, "UNAVAILABLE", "The model is overloaded."), HINT_TRANSIENT),
+    (404, error_body(404, "NOT_FOUND", "models/xyz is not found for API version v1beta"),
+     HINT_REQUEST),
+], ids=["chave", "saldo", "limite", "servidor", "pedido"])
+def test_erro_http_termina_com_a_dica_da_classe(status, body, hint):
+    text = transport_mod.redact(json.dumps(body), [KEY])
+    err = gemini_api.classify_http_error(HttpStatusError(status, {}, text))
+    message = str(err)
+    assert f"a API do Gemini respondeu HTTP {status}" in message
+    assert message.endswith(hint) and message.count(hint) == 1
+    assert KEY not in message and SECRET not in message
+    if isinstance(err, RateLimitError):
+        assert err.retry_after == 34.0
+
+
+@pytest.mark.parametrize("payload, kind, hint", [
+    ({"error": {"code": 403, "status": "PERMISSION_DENIED", "message": "x"}}, AuthError,
+     HINT_API_KEY),
+    ({"error": {"code": 402, "status": "RESOURCE_EXHAUSTED", "message": "x"}}, NoCreditError,
+     HINT_NO_CREDIT),
+    ({"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "x",
+                "details": [retry_info("5s")]}}, RateLimitError, HINT_RATE_LIMIT),
+    ({"error": {"code": 503, "status": "UNAVAILABLE", "message": "x"}}, TransientError,
+     HINT_TRANSIENT),
+    ({"error": {"code": 400, "status": "INVALID_ARGUMENT", "message": "campo"}}, PermanentError,
+     HINT_REQUEST),
+], ids=["chave", "saldo", "limite", "servidor", "pedido"])
+def test_erro_no_stream_termina_com_a_dica_da_classe(payload, kind, hint):
+    err = gemini_api.classify_stream_error(payload)
+    assert type(err) is kind
+    assert "a API do Gemini falhou no meio da resposta" in str(err)
+    assert str(err).endswith(hint) and str(err).count(hint) == 1
+    if kind is RateLimitError:
+        assert err.retry_after == 5.0
+
+
+def test_cota_zero_e_contexto_nao_ganham_a_dica_generica():
+    zero_quota = [
+        gemini_api.classify_http_error(_status_error(
+            429, error_body(429, "RESOURCE_EXHAUSTED", ZERO_QUOTA_TEXT,
+                            details=[quota_failure("0")]))),
+        gemini_api.classify_stream_error(
+            {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "x",
+                       "details": [quota_failure("0")]}}),
+    ]
+    for err in zero_quota:
+        assert type(err) is PermanentError
+        assert gemini_api._ZERO_QUOTA_MESSAGE in str(err)
+        assert HINT_REQUEST not in str(err) and HINT_RATE_LIMIT not in str(err)
+    assert gemini_api._CONTEXT_FULL_MESSAGE.endswith(loop_mod._BIGGER_MODEL)
+    context = gemini_api.classify_stream_error(
+        {"error": {"code": 400, "status": "INVALID_ARGUMENT", "message": CONTEXT_EXCEEDED}})
+    assert str(context) == gemini_api._CONTEXT_FULL_MESSAGE
 
 
 @pytest.mark.parametrize("payload, kind", [
@@ -1116,6 +1186,7 @@ def test_stream_sem_finish_reason_e_falha_passageira(api):
     with pytest.raises(TransientError) as err:
         collect_client(new_client())
     assert "terminou antes do fim" in str(err.value)
+    assert "a esteira tenta de novo sozinha" in str(err.value)
 
 
 @pytest.mark.parametrize("reason", ["MOTIVO_NOVO", "OTHER", "FINISH_REASON_UNSPECIFIED"])
@@ -1238,10 +1309,11 @@ def test_429_de_cota_zero_e_definitivo(api, ws, caplog):
     err = run_error(request, PermanentError, caplog)
     assert type(err) is PermanentError and err.retryable is False
     assert "não tem cota no plano" in str(err) and "Google AI Studio" in str(err)
+    assert HINT_REQUEST not in str(err)
     assert retries == [] and len(api.posts()) == 1
 
 
-def test_429_de_teto_de_gasto_vira_sem_credito(api, ws, caplog):
+def test_429_de_teto_de_gasto_vira_sem_credito_ponta_a_ponta(api, ws, caplog):
     api.responses.append(api_error(429, "RESOURCE_EXHAUSTED",
                                    "Your project has exceeded its monthly spending cap."))
     retries = []
@@ -1260,6 +1332,7 @@ def test_402_no_meio_do_stream_vira_sem_credito(api, ws, caplog):
     request = make_request(ws, on_retry=lambda a, m, w: retries.append((a, m, w)))
     err = run_error(request, NoCreditError, caplog)
     assert "a API do Gemini falhou no meio da resposta" in str(err)
+    assert str(err).endswith(HINT_NO_CREDIT)
     assert retries == [] and len(api.posts()) == 1
 
 
@@ -1291,6 +1364,7 @@ def test_erro_no_meio_do_stream_nao_vaza_a_chave(api, ws, caplog):
                    "message": f"chave {KEY} sem permissão"}}))
     err = run_error(make_request(ws), AuthError, caplog)
     assert "****" in str(err)
+    assert str(err).endswith(HINT_API_KEY)
     assert len(api.posts()) == 1
 
 
@@ -1475,7 +1549,8 @@ def test_test_connection_com_chave_recusada(api, caplog):
     with pytest.raises(AuthError) as err:
         asyncio.run(registry.get_provider("gemini_api").test_connection(
             ConnectionConfig("gemini_api", api_key=KEY)))
-    assert connections.reason_for(err.value) == "Chave inválida ou sem login."
+    assert connections.reason_for(err.value) == connections._REASON_AUTH
+    assert connections.reason_for(err.value, "gemini_api") == connections._REASON_AUTH_API
     assert_no_key(err.value, caplog)
     assert len(api.gets()) == 1 and api.posts() == []
 

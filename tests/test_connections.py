@@ -54,6 +54,9 @@ KINDS = [
      "uses_key": False, "install_command": "", "login_command": "", "cli_note": "",
      "uses_context": True, "default_base_url": OLLAMA_URL, "default_num_ctx": 32768},
 ]
+# Motivo da chave recusada numa conexão do Claude (CLI): cita o comando de login dele.
+CLAUDE_AUTH = connections._REASON_AUTH_CLI.format(login_command="claude auth login")
+CODEX_AUTH = connections._REASON_AUTH_CLI.format(login_command="codex login")
 
 
 @pytest.fixture
@@ -276,6 +279,23 @@ def test_codex_cli_cadastra_e_testa_sem_chamar_o_cli(client, monkeypatch):
     assert config.kind == "codex_cli" and config.api_key is None
 
 
+def test_codex_cli_sem_login_cita_o_comando_de_login(client, monkeypatch):
+    response = client.post("/api/connections", json={"kind": "codex_cli", "name": "Codex"})
+    assert response.status_code == 201, response.text
+    cid = response.json()["id"]
+    stub = CodexStub()
+
+    async def failing(config):
+        raise AuthError("sem login")
+    monkeypatch.setattr(stub, "test_connection", failing)
+    monkeypatch.setitem(llm_registry._PROVIDERS, "codex_cli", stub)
+    result = client.post(f"/api/connections/{cid}/test").json()
+    assert result["ok"] is False
+    assert "codex login" in result["message"]
+    assert result["message"] == CODEX_AUTH
+    assert database.get_connection(cid)["last_test_message"] == CODEX_AUTH
+
+
 # ── edição, leitura e 404 ──
 def test_editar_mantem_ou_troca_a_chave(client):
     created = _create(client, api_key=KEY)
@@ -379,12 +399,20 @@ def test_testar_grava_o_resultado(client, monkeypatch):
     assert saved["last_test_ok"] is False and saved["last_test_message"] == reason
 
 
+def test_teste_reprovado_sem_mensagem_usa_o_texto_padrao(client, monkeypatch):
+    cid = _create(client)["id"]
+    monkeypatch.setattr(ViaRunAgent, "test_result", ConnectionTestResult(False, ""))
+    result = client.post(f"/api/connections/{cid}/test").json()
+    assert (result["ok"], result["message"]) == (False, connections._TEST_FAILED)
+    assert database.get_connection(cid)["last_test_message"] == connections._TEST_FAILED
+
+
 @pytest.mark.parametrize("error, reason", [
-    (AuthError("401"), "Chave inválida ou sem login."),
-    (NoCreditError("x"), "Conta sem saldo."),
-    (TransientError("x"), "Servidor fora do ar ou sem resposta."),
-    (RateLimitError("x"), "Servidor fora do ar ou sem resposta."),
-    (ValueError("x"), "Falha ao testar a conexão."),
+    (AuthError("401"), CLAUDE_AUTH),
+    (NoCreditError("x"), connections._REASON_NO_CREDIT),
+    (TransientError("x"), connections._REASON_TRANSIENT),
+    (RateLimitError("x"), connections._REASON_RATE_LIMIT),
+    (ValueError("x"), connections._TEST_FAILED),
 ])
 def test_testar_traduz_as_falhas_do_provedor(client, monkeypatch, error, reason):
     cid = _create(client)["id"]
@@ -405,7 +433,55 @@ def test_testar_com_tempo_esgotado(client, monkeypatch):
     monkeypatch.setattr(_provider(), "test_connection", slow)
     monkeypatch.setattr(connections, "_TEST_TIMEOUT_S", 0.05)
     result = client.post(f"/api/connections/{cid}/test").json()
-    assert (result["ok"], result["message"]) == (False, "Servidor fora do ar ou sem resposta.")
+    assert (result["ok"], result["message"]) == (False, connections._REASON_TRANSIENT)
+
+
+# ── motivo da falha: o que fazer, por tipo de conexão ──
+def test_textos_dos_motivos_dizem_o_que_fazer():
+    assert CLAUDE_AUTH == (
+        "Programa sem login. Rode claude auth login no terminal do servidor e teste de novo.")
+    assert connections._REASON_AUTH_API == (
+        "Chave recusada pelo provedor. Edite a conexão, cole a chave de novo e teste.")
+    assert connections._REASON_AUTH == (
+        "Chave inválida ou sem login. Confira a chave da conexão (ou faça o login do programa "
+        "CLI) e teste de novo.")
+    assert connections._REASON_NO_CREDIT == (
+        "Conta sem saldo ou com o limite de gasto atingido. Adicione saldo na conta do provedor "
+        "ou use outra conexão.")
+    assert connections._REASON_RATE_LIMIT == (
+        "Limite de uso do provedor atingido. Espere alguns minutos e teste de novo.")
+    assert connections._REASON_TRANSIENT == (
+        "Servidor fora do ar ou sem resposta. Confira a rede (e, no Ollama, o endereço) e teste "
+        "de novo em instantes.")
+    assert connections._TEST_FAILED == (
+        "Falha ao testar a conexão. Confira os dados da conexão e teste de novo.")
+    assert connections._REASON_RATE_LIMIT != connections._REASON_TRANSIENT
+
+
+def test_chave_recusada_depende_do_tipo_da_conexao():
+    error = AuthError("401")
+    assert connections.reason_for(error, "claude_cli") == CLAUDE_AUTH
+    assert "codex login" in connections.reason_for(error, "codex_cli")
+    assert connections.reason_for(error, "codex_cli") == CODEX_AUTH
+    for kind in ("anthropic_api", "openai_api", "gemini_api"):
+        assert connections.reason_for(error, kind) == connections._REASON_AUTH_API
+        assert "cole a chave de novo" in connections.reason_for(error, kind)
+    for kind in ("", "xpto", "ollama"):
+        assert connections.reason_for(error, kind) == connections._REASON_AUTH
+    assert connections.reason_for(error) == connections._REASON_AUTH
+
+
+@pytest.mark.parametrize("kind", ["", "claude_cli", "codex_cli", "openai_api", "ollama"])
+@pytest.mark.parametrize("error, reason", [
+    (NoCreditError("x"), connections._REASON_NO_CREDIT),
+    (RateLimitError("x"), connections._REASON_RATE_LIMIT),
+    (TransientError("x"), connections._REASON_TRANSIENT),
+    (TimeoutError(), connections._REASON_TRANSIENT),
+    (asyncio.TimeoutError(), connections._REASON_TRANSIENT),
+    (ValueError("x"), connections._TEST_FAILED),
+], ids=["saldo", "limite", "fora-do-ar", "timeout", "asyncio-timeout", "outro"])
+def test_outros_motivos_nao_dependem_do_tipo(kind, error, reason):
+    assert connections.reason_for(error, kind) == reason
 
 
 def test_testar_esconde_a_chave_que_aparecer_na_mensagem(client, monkeypatch):
@@ -479,7 +555,7 @@ def test_modelos_vazios_liberam_texto_livre_e_falha_responde_502(client, monkeyp
     monkeypatch.setattr(_provider(), "list_models", failing)
     response = client.get(f"/api/connections/{cid}/models")
     assert response.status_code == 502
-    assert response.json()["detail"] == "Chave inválida ou sem login."
+    assert response.json()["detail"] == CLAUDE_AUTH
     assert "field" not in response.json()
 
 
@@ -636,6 +712,7 @@ def test_ollama_fora_do_ar_mostra_o_endereco(client, ollama_stub):
     expected = ollama.not_running_message(OLLAMA_URL)
     ollama_stub.error = ollama.OllamaNotRunningError(OLLAMA_URL)
     assert connections.reason_for(ollama_stub.error) == expected
+    assert connections.reason_for(ollama_stub.error, "ollama") == expected
 
     response = client.get(f"/api/connections/{cid}/models")
     assert response.status_code == 502

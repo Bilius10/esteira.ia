@@ -9,10 +9,10 @@ A consulta ao GitHub passa por ``github.repo_api`` e ``github.list_open_issues``
 eventos (emite os eventos do quadro). A migração nunca fala com o GitHub.
 
 ``issue_task_input`` monta a tarefa do backlog a partir de uma issue com os padrões
-gravados no repositório, inclusive a conexão padrão de LLM; ela também é usada pela busca
-de issues novas (``app/processes/issue_sync.py``), para o cadastro e a busca criarem a
-tarefa do mesmo jeito. O repositório só aceita uma conexão que existe, e ``bind_task``
-passa a conexão padrão dele para as tarefas que não escolheram uma.
+gravados no repositório, inclusive a conexão padrão de LLM e o teto de tokens; ela também é
+usada pela busca de issues novas (``app/processes/issue_sync.py``), para o cadastro e a
+busca criarem a tarefa do mesmo jeito. O repositório só aceita uma conexão que existe, e
+``bind_task`` passa a conexão padrão dele para as tarefas que não escolheram uma.
 """
 from __future__ import annotations
 
@@ -231,8 +231,9 @@ def issue_task_input(issue: dict, repo: dict, repo_id: int,
 
     ``repo`` tem o formato da linha de ``database.get_repo``: ``url``, ``base_branch``,
     ``model``, ``effort``, ``checkpoint_enabled``, ``lint_enabled``, ``retry_max``,
-    ``cognitive_base_url`` e ``connection_id``. A tarefa nasce incompleta
-    (``needs_completion``), com a ``IssueInfo`` completa, e nunca inicia sozinha.
+    ``cognitive_base_url``, ``connection_id`` e ``token_budget`` (ausente ou ``None`` = sem
+    limite). A tarefa nasce incompleta (``needs_completion``), com a ``IssueInfo`` completa,
+    e nunca inicia sozinha.
 
     A conexão padrão do repositório vai para a tarefa, com a cópia do nome e do tipo.
     ``connection`` é essa cópia já lida (``connections.snapshot``); sem ela, a cópia é lida
@@ -255,6 +256,7 @@ def issue_task_input(issue: dict, repo: dict, repo_id: int,
             checkpoint_enabled=bool(repo["checkpoint_enabled"]),
             lint_enabled=bool(repo["lint_enabled"]),
             retry_max=int(repo["retry_max"]),
+            token_budget=repo.get("token_budget"),
         ),
         issue=IssueInfo(
             number=issue["number"],
@@ -302,7 +304,8 @@ def register_records(req: RepoCreateRequest) -> tuple[dict, list[RunContext]]:
     chama os publica com ``publish_imported`` (no laço de eventos, por causa do SSE).
 
     A conexão padrão (``req.connection_id``; vazio = sem padrão) precisa existir: senão
-    responde 422 antes de consultar o GitHub. As tarefas importadas herdam essa conexão.
+    responde 422 antes de consultar o GitHub. As tarefas importadas herdam essa conexão e o
+    teto de tokens padrão (``req.token_budget``; ``None`` = sem limite).
     """
     connection_id = _normalize_connection_id(req.connection_id)
     if connection_id is not None:
@@ -323,6 +326,7 @@ def register_records(req: RepoCreateRequest) -> tuple[dict, list[RunContext]]:
         "cognitive_base_url": req.cognitive_base_url.strip(),
         "sync_issues": req.sync_issues,
         "connection_id": connection_id,
+        "token_budget": req.token_budget,
     }
     # Lida antes da transação: build_runs roda com o lock do banco e não pode consultá-lo.
     connection = connections.snapshot(connection_id, strict=False)
@@ -374,6 +378,8 @@ def update_defaults(repo_id: int, req: RepoUpdateRequest) -> dict:
     Sem ``sync_issues`` no corpo (None), a opção "Continuar trazendo issues novas"
     mantém o valor atual. Sem ``connection_id`` (None), a conexão padrão também se mantém;
     ``''`` remove o padrão e qualquer outro valor precisa ser uma conexão existente (422).
+    Sem ``token_budget`` no corpo (campo ausente), o teto padrão se mantém; ``null`` grava
+    sem limite e um inteiro maior que zero troca o teto (0 ou negativo já voltam 422).
     """
     if database.get_repo(repo_id) is None:
         raise RepoError(404, "Repositório não encontrado.")
@@ -390,6 +396,8 @@ def update_defaults(repo_id: int, req: RepoUpdateRequest) -> dict:
         if connection_id is not None:
             connections.validate_id(connection_id)
         data["connection_id"] = connection_id
+    if "token_budget" not in req.model_fields_set:
+        data.pop("token_budget", None)
     data["base_branch"] = base_branch
     data["cognitive_base_url"] = req.cognitive_base_url.strip()
     updated = database.update_repo_defaults(repo_id, data)

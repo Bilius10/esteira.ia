@@ -39,13 +39,19 @@ instruções, o histórico e as ferramentas, consome os eventos neutros (``TextD
   que falhou, com o mesmo histórico e a mesma política de ``call_agent`` (``max_retries``,
   ``retry_wait_s`` e ``retry_after``, por ``retry_agent_call``). A resposta parcial é
   descartada, os tokens dela são contados uma vez e o contador de tentativas recomeça
-  depois de cada chamada bem-sucedida.
+  depois de cada chamada bem-sucedida;
+* teto de tokens: ``on_usage`` recebe (entrada, saída) de cada chamada assim que ela termina
+  (inclusive das tentativas que falharam, quando o erro traz tokens) e ``before_call`` é
+  aguardado antes de cada chamada ao modelo (continuações, correções, novas tentativas e a
+  rodada depois das ferramentas inclusive). Ele pode esperar a decisão do usuário, sem
+  mexer no histórico, ou lançar uma exceção (ex.: a tarefa foi parada), que sobe sem
+  nenhuma nova chamada.
 
 Toda mensagem nova vai para o fim do histórico, que só cresce e guarda o ``raw`` de cada
 resposta sem alteração. Os tokens de todas as chamadas (continuações, correções e tentativas
 que falharam inclusive) são somados e, numa falha, vão junto no erro
 (``ProviderError.add_usage``). O cancelamento fecha o stream, a ferramenta em andamento e a
-espera do retry antes de subir. A única espera permitida é a do retry entre tentativas
+espera do retry antes de subir. A única espera própria do loop é a do retry entre tentativas
 (``asyncio.sleep``); não há timeout aqui.
 
 ``LoopProvider`` é o adaptador neutro que transforma um ``ModelClient`` em ``Provider``.
@@ -59,7 +65,7 @@ import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Optional, Sequence
+from typing import Any, Awaitable, Callable, Optional, Sequence
 
 from app.config import settings
 from app.pipeline.llm import tools as _tools
@@ -331,6 +337,11 @@ class HarnessLoop:
     ``max_attempts`` e ``retry_wait_s`` (``None`` = ``settings.max_retries`` e
     ``settings.retry_wait_s``, lidos na construção) controlam o retry de cada chamada ao
     modelo, e ``on_retry`` é avisado de cada nova tentativa com (tentativa, máximo, espera).
+
+    ``on_usage`` (opcional) recebe (entrada, saída) de cada chamada ao modelo assim que ela
+    termina, inclusive das tentativas que falharam com tokens no erro; um erro nele nunca
+    derruba o loop. ``before_call`` (opcional) é aguardado antes de cada chamada ao modelo:
+    pode esperar (o histórico fica como está) ou lançar, e a exceção sobe sem nova chamada.
     """
 
     def __init__(self, client: ModelClient, *, instructions: str, prompt: str, model: str,
@@ -341,7 +352,9 @@ class HarnessLoop:
                  on_format_correction: Optional[Callable[[int, str], None]] = None,
                  max_attempts: Optional[int] = None,
                  retry_wait_s: Optional[float] = None,
-                 on_retry: Optional[Callable[[int, int, float], None]] = None) -> None:
+                 on_retry: Optional[Callable[[int, int, float], None]] = None,
+                 on_usage: Optional[Callable[[int, int], None]] = None,
+                 before_call: Optional[Callable[[], Awaitable[None]]] = None) -> None:
         self.client = client
         self.instructions = instructions
         self.model = model
@@ -356,6 +369,8 @@ class HarnessLoop:
         self.max_attempts = max(1, int(attempts))
         self.retry_wait_s = settings.retry_wait_s if retry_wait_s is None else retry_wait_s
         self.on_retry = on_retry
+        self.on_usage = on_usage
+        self.before_call = before_call
         self.history = History()
         self.history.append(UserMessage(prompt))
         self.usage = LoopUsage()
@@ -377,7 +392,8 @@ class HarnessLoop:
 
         Qualquer ``ProviderError`` (do cliente ou do próprio loop) sai com ``add_usage`` dos
         tokens já somados. ``asyncio.CancelledError`` não é capturado: o stream, a
-        ferramenta em andamento e a espera do retry são fechados e o cancelamento sobe.
+        ferramenta em andamento e a espera do retry são fechados e o cancelamento sobe. O
+        mesmo vale para a exceção lançada por ``before_call``.
         """
         try:
             return await self._run()
@@ -390,6 +406,7 @@ class HarnessLoop:
         while True:
             text, calls, end = await self._respond()
             self.usage.add(end.usage)
+            self._report_usage(end.usage.input_total, end.usage.output_tokens)
             self.history.append(AssistantMessage(text, tuple(calls), raw=end.raw))
             used = end.usage.input_total + end.usage.output_tokens
             self._last_used = used
@@ -422,20 +439,30 @@ class HarnessLoop:
         """Uma tentativa. Numa falha, os tokens dela vão para ``usage`` e saem do erro.
 
         Assim ``run`` (que soma ``usage`` no erro) propaga um total igual a ``usage``, sem
-        contar duas vezes. O texto parcial e as chamadas de ferramenta da tentativa que
-        falhou são descartados: nada entra no histórico.
+        contar duas vezes. Os tokens da tentativa que falhou (quando há) também vão para
+        ``on_usage``. O texto parcial e as chamadas de ferramenta da tentativa que falhou
+        são descartados: nada entra no histórico.
         """
         try:
             return await self._respond_once()
         except ProviderError as exc:
-            self.usage.input += max(0, int(exc.input_tokens or 0))
-            self.usage.output += max(0, int(exc.output_tokens or 0))
+            spent_input = max(0, int(exc.input_tokens or 0))
+            spent_output = max(0, int(exc.output_tokens or 0))
+            self.usage.input += spent_input
+            self.usage.output += spent_output
+            if spent_input or spent_output:
+                self._report_usage(spent_input, spent_output)
             exc.input_tokens = 0
             exc.output_tokens = 0
             raise
 
     async def _respond_once(self) -> tuple[str, list[ToolCall], StreamEnd]:
-        """Uma chamada ao modelo: texto, chamadas de ferramenta (na ordem) e o evento final."""
+        """Uma chamada ao modelo: texto, chamadas de ferramenta (na ordem) e o evento final.
+
+        Antes de abrir o stream, aguarda ``before_call`` (a porta do teto de tokens).
+        """
+        if self.before_call is not None:
+            await self.before_call()
         self._tracker.start_block()
         if self._continuations:
             # Continuação de uma resposta cortada: já é a resposta final.
@@ -464,6 +491,15 @@ class HarnessLoop:
         if text.strip() and not self._tracker.generating:
             _emit(self.on_activity, self._tracker.whole(text))
         return text, calls, end
+
+    def _report_usage(self, input_tokens: int, output_tokens: int) -> None:
+        """Informa os tokens de uma chamada; um erro no callback nunca derruba o loop."""
+        if self.on_usage is None:
+            return
+        try:
+            self.on_usage(max(0, int(input_tokens)), max(0, int(output_tokens)))
+        except Exception:
+            pass
 
     def _notify_retry(self, attempt: int, max_attempts: int, wait: float) -> None:
         """Repassa o aviso de nova tentativa; um erro no callback nunca derruba o loop."""
@@ -692,7 +728,8 @@ class LoopProvider(Provider):
     estimados em tokens (texto, imagem e PDF cada um com a sua regra) e, quando não cabem na
     janela, o texto é cortado e o arquivo é omitido com aviso próprio. A resposta final
     válida é entregue mesmo acima da janela e as falhas novas seguidas têm limite próprio
-    (``MAX_FAILED_CALLS``).
+    (``MAX_FAILED_CALLS``). Os tokens de cada chamada vão para ``request.on_usage`` e
+    ``request.before_call`` é aguardado antes de cada chamada (a porta do teto de tokens).
 
     ``tools`` (opcional) é a lista de ferramentas repassada ao ``HarnessLoop``: ``None``
     mantém ``tools.TOOL_SPECS``, e uma sequência vazia faz a conversa inteira sem
@@ -725,5 +762,7 @@ class LoopProvider(Provider):
             format_check=request.format_check,
             on_format_correction=request.on_format_correction,
             on_retry=request.on_retry,
+            on_usage=request.on_usage,
+            before_call=request.before_call,
         )
         return await loop.run()

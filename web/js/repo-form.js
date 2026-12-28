@@ -1,9 +1,9 @@
 /**
  * Painel lateral de repositórios: lista, cadastro (com verificação no GitHub e escolha
  * das issues abertas que viram tarefas), edição dos padrões das tarefas (inclusive a
- * opção "Continuar trazendo issues novas", a conexão e o modelo padrão) e remoção. Todo
- * texto vindo do usuário ou do GitHub entra só por ``textContent`` ou ``.value``, nunca
- * como HTML.
+ * opção "Continuar trazendo issues novas", a conexão, o modelo e o teto de tokens padrão) e
+ * remoção. Todo texto vindo do usuário ou do GitHub entra só por ``textContent`` ou
+ * ``.value``, nunca como HTML.
  *
  * Com conexão padrão, o modelo padrão é obrigatório; vazio só vale (como ``'default'``)
  * quando a conexão oferece esse modelo. Sem conexão padrão, o vazio continua ``'default'``.
@@ -13,7 +13,7 @@ import { overlayOpened, dismissOverlay } from './overlay.js';
 import { confirmAction } from './confirm-modal.js';
 import { openConnectionCreate } from './connections.js';
 import { createModelCombo } from './model-combo.js';
-import { showToast } from './utils.js';
+import { formatTokenInput, parseTokenCount, showToast } from './utils.js';
 
 const TITLES = {
   list: 'Repositórios cadastrados',
@@ -23,6 +23,7 @@ const TITLES = {
 const VERIFY_LABEL = 'Verificar no GitHub';
 const CONN_GONE = 'A conexão padrão deste repositório não existe mais. Escolha outra.';
 const MODEL_REQUIRED = 'Escolha ou digite o modelo';
+const BUDGET_INVALID = 'Informe um número inteiro de tokens maior que zero.';
 // Modelo padrão da conta no CLI: com conexão padrão, só vale quando ela o oferece.
 const DEFAULT_MODEL = 'default';
 
@@ -38,6 +39,7 @@ let _connections = [];  // conexões cadastradas (GET /api/connections), sem as 
 let _connectionsLoaded = false;
 let _modelCombo = null; // campo Modelo (model-combo.js)
 let _openSeq = 0;       // muda a cada tela aberta: cargas de telas antigas são ignoradas
+let _cliKinds = new Set();  // tipos de conexão em modo CLI (GET /api/connections/kinds)
 
 function _el(id) {
   return _containerEl.querySelector(`#${id}`);
@@ -104,6 +106,21 @@ export function initRepoForm(containerEl, { onChanged } = {}) {
             </div>
             <div class="field-row">
               <div class="field">
+                <label class="field-label" for="rBudgetMode">Teto de tokens</label>
+                <select id="rBudgetMode" aria-describedby="rBudgetHint">
+                  <option value="none" selected>Sem limite</option>
+                  <option value="set">Definir teto</option>
+                </select>
+              </div>
+              <div class="field budget-field" id="rBudgetField" hidden>
+                <label class="field-label" for="rBudget">Tokens</label>
+                <input type="text" id="rBudget" inputmode="numeric" autocomplete="off" placeholder="500.000" aria-describedby="rBudgetHint">
+              </div>
+            </div>
+            <p class="field-hint budget-hint" id="rBudgetHint">Ao atingir o teto, a tarefa pausa e pergunta se deve continuar.</p>
+            <p class="note budget-cli-note" id="rBudgetCliNote" hidden>Nesta conexão (CLI), o gasto só é conferido entre uma execução e outra do agente: uma execução em andamento vai até o fim e pode passar bastante do teto.</p>
+            <div class="field-row">
+              <div class="field">
                 <label class="field-label" for="rCheckpoint">Checkpoint</label>
                 <select id="rCheckpoint">
                   <option value="true" selected>Habilitado</option>
@@ -154,6 +171,18 @@ export function initRepoForm(containerEl, { onChanged } = {}) {
     _clearFieldError('rConn');
     _clearFieldError('rModel');
     _setComboConnection(_el('rConn').value || null, false);
+    _syncBudget();
+  });
+
+  // Teto de tokens: o campo Tokens só aparece em "Definir teto" e aceita separador de milhar.
+  _el('rBudgetMode').addEventListener('change', () => {
+    _syncBudget();
+    if (_el('rBudgetMode').value === 'set') _el('rBudget').focus();
+  });
+  _el('rBudget').addEventListener('input', () => _clearFieldError('rBudget'));
+  _el('rBudget').addEventListener('blur', () => {
+    const value = parseTokenCount(_el('rBudget').value);
+    if (value !== null) _el('rBudget').value = formatTokenInput(value);
   });
 
   const urlInput = _el('rUrl');
@@ -169,6 +198,14 @@ export function initRepoForm(containerEl, { onChanged } = {}) {
     e.preventDefault();
     _verify();
   });
+
+  // Tipos em modo CLI: neles a nota do teto explica que a conferência é entre execuções.
+  api.fetchConnectionKinds()
+    .then(({ kinds }) => {
+      _cliKinds = new Set((Array.isArray(kinds) ? kinds : []).filter(k => k.mode === 'cli').map(k => k.kind));
+      _syncBudget();
+    })
+    .catch(() => { _cliKinds = new Set(); });
 }
 
 // ── abrir, alternar e fechar ──
@@ -317,6 +354,7 @@ function _connById(id) {
 
 function _setComboConnection(id, keepValue) {
   _modelCombo.setConnection(id || null, { keepValue });
+  _syncBudget();
 }
 
 /**
@@ -348,6 +386,7 @@ async function _loadConnections() {
   select.replaceChildren(placeholder, ...options);
   select.value = _connById(current) ? current : '';
   if (current && !select.value) _setComboConnection(null, true);   // a conexão escolhida sumiu: limpa a lista e o aviso
+  _syncBudget();
   return true;
 }
 
@@ -403,6 +442,30 @@ function _resolvedModel(connectionId) {
   return null;
 }
 
+// ── teto de tokens ──
+/**
+ * Mostra o campo Tokens só em "Definir teto" e a nota do CLI quando a conexão padrão é de um
+ * tipo em modo CLI (lá o gasto só é conferido entre uma execução e outra).
+ */
+function _syncBudget() {
+  if (!_containerEl) return;
+  const mode = _el('rBudgetMode');
+  if (mode.value !== 'set' && mode.value !== 'none') mode.value = 'none';
+  const set = mode.value === 'set';
+  _el('rBudgetField').hidden = !set;
+  const conn = _connById(_el('rConn').value);
+  _el('rBudgetCliNote').hidden = !(set && conn && _cliKinds.has(conn.kind));
+  if (!set) _clearFieldError('rBudget');
+}
+
+/** Preenche o teto padrão (``null`` ou ausente = Sem limite). */
+function _writeBudget(limit) {
+  const has = Number(limit) > 0;
+  _el('rBudgetMode').value = has ? 'set' : 'none';
+  _el('rBudget').value = has ? formatTokenInput(limit) : '';
+  _syncBudget();
+}
+
 // ── campos ──
 function _removeExtraOptions() {
   _containerEl.querySelectorAll('option[data-extra]').forEach(o => o.remove());
@@ -429,6 +492,7 @@ function _writeDefaults(values) {
   _writeConnection(values.connection_id);
   _setSelect('rEffort', values.effort || 'medium');
   _el('rRetries').value = String(values.retry_max ?? 3);
+  _writeBudget(values.token_budget);
   _el('rCheckpoint').value = String(values.checkpoint_enabled ?? true);
   _el('rLint').value = String(values.lint_enabled ?? true);
   _el('rCogBase').value = values.cognitive_base_url || '';
@@ -442,6 +506,8 @@ function _readDefaults() {
   // padrão atual.
   const connectionId = _connectionsLoaded ? _el('rConn').value : null;
   const model = _resolvedModel(connectionId);
+  const budgetSet = _el('rBudgetMode').value === 'set';
+  const budget = budgetSet ? parseTokenCount(_el('rBudget').value) : null;
   let valid = true;
   if (!branch) {
     _fieldError('rBranch', 'Informe a branch base.');
@@ -453,6 +519,10 @@ function _readDefaults() {
   }
   if (!Number.isInteger(retries) || retries < 1 || retries > 10) {
     _fieldError('rRetries', 'Use um número de 1 a 10.');
+    valid = false;
+  }
+  if (budgetSet && budget === null) {
+    _fieldError('rBudget', BUDGET_INVALID);
     valid = false;
   }
   if (!valid) {
@@ -468,6 +538,8 @@ function _readDefaults() {
     retry_max: retries,
     cognitive_base_url: _el('rCogBase').value.trim(),
     sync_issues: _el('rSync').checked,
+    // Sempre enviado: null = sem limite (na edição, limpa o teto atual).
+    token_budget: budget,
   };
   // '' remove o padrão na edição e significa "sem padrão" no cadastro.
   if (connectionId !== null) defaults.connection_id = connectionId;
@@ -528,7 +600,7 @@ export async function openRepoCreate() {
   const defaults = {
     base_branch: '', model: '', effort: 'medium', retry_max: 3,
     checkpoint_enabled: true, lint_enabled: true, cognitive_base_url: '',
-    sync_issues: true, connection_id: '',
+    sync_issues: true, connection_id: '', token_budget: null,
   };
   _writeDefaults(defaults);
   _setResult('', null);
@@ -623,6 +695,7 @@ async function _submit() {
   } catch (e) {
     if (e.field === 'connection_id') _fieldError('rConn', e.message);
     else if (e.field === 'model') _fieldError('rModel', e.message);
+    else if (e.field === 'token_budget' && _el('rBudgetMode').value === 'set') _fieldError('rBudget', e.message);
     else _showFooterError(e.message);
   } finally {
     btn.disabled = _mode === 'create' && !_verified;

@@ -119,6 +119,18 @@ export async function resolveCheckpoint(taskId, decision, feedback = '') {
   });
 }
 
+/**
+ * Decisão na pausa do teto de tokens: 'continue' (com ``tokenBudget``, o novo teto maior que
+ * o gasto), 'unlimited' ou 'stop'.
+ */
+export async function resolveBudget(taskId, decision, tokenBudget = null) {
+  return _fetch(`/runs/${taskId}/budget`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ decision, token_budget: tokenBudget }),
+  });
+}
+
 export async function retryRun(taskId) {
   return _fetch(`/runs/${taskId}/retry`, { method: 'POST' });
 }

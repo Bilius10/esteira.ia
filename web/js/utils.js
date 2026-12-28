@@ -30,6 +30,39 @@ export function escapeHtml(str) {
   return el.innerHTML.replace(/"/g, '&quot;');
 }
 
+/* ── Tokens ── */
+const _tokenNumber = new Intl.NumberFormat('pt-BR', { maximumFractionDigits: 1 });
+
+/**
+ * Quantidade de tokens resumida, em pt-BR: abaixo de mil, o número; depois, com no máximo uma
+ * casa decimal e o sufixo 'k' ou 'M' (ex.: 950, 500k, 503,1k, 1,2M).
+ */
+export function formatTokens(n) {
+  const value = Math.max(0, Number(n) || 0);
+  if (value < 1000) return String(Math.round(value));
+  const thousands = Math.round(value / 100) / 10;
+  if (thousands < 1000) return `${_tokenNumber.format(thousands)}k`;
+  return `${_tokenNumber.format(Math.round(value / 100000) / 10)}M`;
+}
+
+/**
+ * Lê um número de tokens digitado, aceitando separador de milhar ('1.000.000', '500 000',
+ * '500_000'). Devolve o inteiro positivo ou ``null`` quando o texto não serve.
+ */
+export function parseTokenCount(text) {
+  const clean = String(text ?? '').replace(/[\s\u00a0\u202f._]/g, '');
+  if (!/^\d+$/.test(clean)) return null;
+  const value = Number(clean);
+  return Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+
+/** Número de tokens com separador de milhar, para preencher os campos (ex.: 1.000.000). */
+export function formatTokenInput(n) {
+  const value = Number(n);
+  if (n === null || n === undefined || !Number.isFinite(value) || value <= 0) return '';
+  return Math.round(value).toLocaleString('pt-BR');
+}
+
 /** Botão para o Pull Request; vazio enquanto ele não existe. */
 export function prLink(url, className) {
   if (!/^https:\/\//.test(url || '')) return '';

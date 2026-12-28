@@ -5,7 +5,7 @@ import asyncio
 import json
 import logging
 from contextlib import asynccontextmanager
-from typing import Any, Literal
+from typing import Any, Literal, Optional
 
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.encoders import jsonable_encoder
@@ -35,6 +35,7 @@ from app.processes import attachments, connections, issue_sync, repos
 from app.processes.runner import offload
 
 _CONNECTIONS_PATH = "/api/connections"
+_NOT_BUDGET_PAUSED = "esta tarefa não está pausada pelo teto de tokens"
 
 
 @asynccontextmanager
@@ -85,6 +86,14 @@ app.add_middleware(NoCacheStatic)
 class CheckpointDecision(BaseModel):
     decision: Literal["approve", "reject"]
     feedback: str = ""
+
+
+class BudgetDecision(BaseModel):
+    """Decisão do usuário na pausa do teto de tokens."""
+
+    decision: Literal["continue", "unlimited", "stop"]
+    # Novo teto, só na decisão "continue": inteiro maior que o gasto atual da tarefa.
+    token_budget: Optional[int] = None
 
 
 @app.exception_handler(lifecycle.RunConflict)
@@ -399,6 +408,33 @@ async def retry_run_endpoint(task_id: str) -> JSONResponse:
 async def checkpoint_endpoint(task_id: str, body: CheckpointDecision) -> JSONResponse:
     if not _live_run(task_id).resolve_checkpoint(body.model_dump()):
         raise lifecycle.RunConflict("este plano não está mais aguardando aprovação")
+    return JSONResponse({"ok": True})
+
+
+def _budget_error(message: str) -> JSONResponse:
+    """Recusa (422) do novo teto, com ``field`` para a UI marcar o campo."""
+    return JSONResponse({"detail": message, "field": "token_budget"}, status_code=422)
+
+
+@app.post("/api/runs/{task_id}/budget")
+async def budget_endpoint(task_id: str, body: BudgetDecision) -> JSONResponse:
+    """Decisão na pausa do teto de tokens: continuar com um novo teto (maior que o gasto
+    atual), continuar sem limite ou parar a tarefa. 409 quando ela não está pausada pelo teto
+    (inclusive parada no checkpoint)."""
+    ctx = _live_run(task_id)
+    if not ctx.budget_waiting:
+        raise lifecycle.RunConflict(_NOT_BUDGET_PAUSED)
+    decision: dict[str, Any] = {"decision": body.decision}
+    if body.decision == "continue":
+        limit = body.token_budget
+        if limit is None or limit <= 0:
+            return _budget_error("Informe o novo teto de tokens (um número inteiro maior que zero).")
+        if limit <= ctx.run.tokens:
+            return _budget_error(
+                f"O novo teto precisa ser maior que o gasto atual ({ctx.run.tokens} tokens).")
+        decision["token_budget"] = limit
+    if not ctx.resolve_budget(decision):
+        raise lifecycle.RunConflict(_NOT_BUDGET_PAUSED)
     return JSONResponse({"ok": True})
 
 

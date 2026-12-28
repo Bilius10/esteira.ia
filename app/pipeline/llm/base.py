@@ -22,7 +22,16 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Optional, Sequence, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Optional,
+    Sequence,
+    Union,
+)
 
 if TYPE_CHECKING:  # tools.py importa este módulo: aqui o import vale só para as anotações
     from app.pipeline.llm.tools import ToolResult, ToolSpec
@@ -249,6 +258,16 @@ class AgentRequest:
     endereço e chave lida do keystore) até ``Provider.run``. Os provedores que não usam chave
     (ex.: ``claude_cli``) o ignoram. Ele fica fora do repr e da comparação para a chave nunca
     aparecer em logs nem em comparações.
+
+    ``on_usage`` (opcional, fora da comparação e do repr) recebe (entrada, saída) de cada
+    chamada ao modelo assim que ela termina, inclusive das tentativas que falharam: é o que
+    deixa a contagem da tarefa em dia no meio de uma conversa longa. Um erro no callback
+    nunca derruba o agente. Quem não informa por chamada (ex.: ``claude_cli``) o ignora, e o
+    total vai no resultado.
+
+    ``before_call`` (opcional, fora da comparação e do repr) é aguardado antes de cada
+    chamada ao modelo. É a porta do teto de tokens: pode esperar a decisão do usuário ou
+    lançar uma exceção (ex.: a tarefa foi parada), que sobe sem nenhuma nova chamada.
     """
 
     model: str
@@ -264,6 +283,10 @@ class AgentRequest:
     on_warning: Optional[Callable[[str], None]] = field(
         default=None, compare=False, repr=False)
     connection: Optional[ConnectionConfig] = field(default=None, compare=False, repr=False)
+    on_usage: Optional[Callable[[int, int], None]] = field(
+        default=None, compare=False, repr=False)
+    before_call: Optional[Callable[[], Awaitable[None]]] = field(
+        default=None, compare=False, repr=False)
 
 
 # ──────────────────────────── conexões ────────────────────────────
@@ -350,7 +373,10 @@ class Provider(ABC):
           ``request.format_check`` acontecem dentro desta chamada;
         * com ``handles_retries``, as novas tentativas da chamada ao modelo que falhou com erro
           repetível acontecem dentro desta chamada, com aviso em ``request.on_retry``, e os
-          tokens das tentativas que falharam vão no resultado ou no erro final.
+          tokens das tentativas que falharam vão no resultado ou no erro final;
+        * os provedores que fazem várias chamadas ao modelo informam cada uma em
+          ``request.on_usage`` e aguardam ``request.before_call`` antes de cada uma; o total
+          do resultado (ou do erro) continua trazendo todos os tokens.
         """
 
     async def test_connection(self, config: ConnectionConfig) -> ConnectionTestResult:

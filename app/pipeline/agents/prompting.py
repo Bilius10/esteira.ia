@@ -194,6 +194,7 @@ class ActivityReporter:
       inatividade em ``step.extra.agent_live`` no máximo a cada ``live_throttle_s``
       (mudanças de fase na hora);
     * avisa, sem interromper nada, quando passam ``idle_warn_s`` segundos sem nenhum evento;
+      durante a pausa do teto de tokens (``pause``/``resume``) não há aviso de inatividade;
     * fecha com um resumo (``finish``), também quando a execução falha ou é interrompida.
       O resultado principal do resumo é o ``result`` informado pela etapa; sem ele, os
       arquivos entregues (com ``show_files``) ou ``sem resultado``.
@@ -230,6 +231,7 @@ class ActivityReporter:
         self._overflow_noted = False
         self._watcher: Optional[asyncio.Task] = None
         self._finished = False
+        self._paused = False
 
     # ---- ciclo de vida ----
     def start(self) -> None:
@@ -243,6 +245,15 @@ class ActivityReporter:
         except RuntimeError:
             return
         self._watcher = loop.create_task(self._watch_idle())
+
+    def pause(self) -> None:
+        """Suspende o aviso de inatividade (tarefa pausada no teto de tokens)."""
+        self._paused = True
+
+    def resume(self) -> None:
+        """Retoma o aviso de inatividade, contando o silêncio a partir de agora."""
+        self._paused = False
+        self.last_activity_at = self.clock()
 
     def finish(self, outcome: str, files_delivered: Optional[int] = None, *,
                result: Optional[str] = None) -> None:
@@ -414,7 +425,7 @@ class ActivityReporter:
             _quietly(self._check_idle)
 
     def _check_idle(self) -> None:
-        if self._finished:
+        if self._finished or self._paused:
             return
         self._flush_reads()
         if self.idle_warn_s <= 0 or self.idle or self.last_activity_at is None:
@@ -495,6 +506,15 @@ async def call_agent(ctx: RunContext, step_id: str, agent: str, prompt: str, *,
 
     Tokens: soma os de todas as chamadas, inclusive correções, tentativas repetidas pelo
     retry e chamadas que falharam no meio (``ProviderError.input_tokens``/``output_tokens``).
+    Os provedores que informam cada chamada (``request.on_usage``) têm os tokens somados na
+    hora; no fim, só entra a diferença entre o total do resultado (ou do erro) e o que já foi
+    contado, sem contar nada duas vezes.
+
+    Teto de tokens: antes de cada chamada ao modelo (``gate``, também passado como
+    ``request.before_call`` para os provedores que fazem várias chamadas numa conversa), se o
+    gasto chegou ao teto, a tarefa pausa (``RunContext.budget_pause``) e nada é enviado até
+    o usuário decidir. O aviso de inatividade fica suspenso durante a pausa. Parar a tarefa
+    sobe ``TokenBudgetStopped``.
 
     Falhas: o erro do provedor sobe tipado. Ao esgotar as correções, lança
     ``FormatNotDeliveredError``, com uma mensagem que sugere criar a tarefa com outro modelo.
@@ -505,11 +525,28 @@ async def call_agent(ctx: RunContext, step_id: str, agent: str, prompt: str, *,
     on_activity = activity.on_activity if activity is not None else None
     handles_retries = bool(getattr(provider, "handles_retries", False))
 
-    def account(input_tokens: int, output_tokens: int) -> None:
+    def add_tokens(input_tokens: int, output_tokens: int) -> int:
         total = max(0, int(input_tokens or 0)) + max(0, int(output_tokens or 0))
         ctx.add_tokens(total)
         if activity is not None:
             activity.tokens += total
+        return total
+
+    def account_rest(input_tokens: int, output_tokens: int, counted: int) -> None:
+        """Conta o que ainda não veio por ``on_usage``: o total menos o já contado."""
+        total = max(0, int(input_tokens or 0)) + max(0, int(output_tokens or 0))
+        add_tokens(max(0, total - counted), 0)
+
+    async def gate() -> None:
+        """Antes de cada chamada ao modelo: no teto, pausa até o usuário decidir."""
+        while ctx.budget_reached:
+            if activity is not None:
+                activity.pause()
+            try:
+                await ctx.budget_pause(step_id)
+            finally:
+                if activity is not None:
+                    activity.resume()
 
     def check(text: str) -> dict:
         data = base.extract_json(text)
@@ -538,12 +575,20 @@ async def call_agent(ctx: RunContext, step_id: str, agent: str, prompt: str, *,
         ctx.log(step_id, LogLevel.WARN, esc(msg))
 
     async def attempt(req: AgentRequest) -> AgentResult:
+        counted = 0
+
+        def on_usage(input_tokens: int, output_tokens: int) -> None:
+            nonlocal counted
+            counted += add_tokens(input_tokens, output_tokens)
+
+        await gate()
+        live = dataclasses.replace(req, on_usage=on_usage, before_call=gate)
         try:
-            result = await provider.run(req, on_activity=on_activity)
+            result = await provider.run(live, on_activity=on_activity)
         except ProviderError as exc:
-            account(exc.input_tokens, exc.output_tokens)
+            account_rest(exc.input_tokens, exc.output_tokens, counted)
             raise
-        account(result.input_tokens, result.output_tokens)
+        account_rest(result.input_tokens, result.output_tokens, counted)
         return result
 
     async def call(req: AgentRequest) -> AgentResult:

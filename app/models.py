@@ -20,7 +20,7 @@ from pydantic import BaseModel, Field, SecretStr, model_validator
 class StepStatus(str, Enum):
     PENDING = "pending"
     RUNNING = "running"
-    WAITING = "waiting"   # aguardando decisão do usuário (checkpoint)
+    WAITING = "waiting"   # aguardando decisão do usuário (checkpoint ou teto de tokens)
     DONE = "done"
     ERROR = "error"
     SKIPPED = "skipped"
@@ -29,7 +29,7 @@ class StepStatus(str, Enum):
 class RunStatus(str, Enum):
     IDLE = "idle"
     RUNNING = "running"
-    WAITING = "waiting"   # pausado em um checkpoint, aguardando o usuário
+    WAITING = "waiting"   # pausado em um checkpoint ou no teto de tokens, aguardando o usuário
     DONE = "done"
     ERROR = "error"
 
@@ -46,6 +46,9 @@ class TaskSettings(BaseModel):
     checkpoint_enabled: bool = True
     lint_enabled: bool = True
     retry_max: int = Field(default=3, ge=0, le=10)
+    # Teto de tokens da tarefa (entrada + saída de todas as chamadas). None = sem limite. Ao
+    # chegar nele, a tarefa pausa antes da próxima chamada ao modelo e espera o usuário.
+    token_budget: Optional[int] = Field(default=None, gt=0)
 
 
 class IssueInfo(BaseModel):
@@ -135,6 +138,9 @@ class RepoDefaults(BaseModel):
     # Conexão padrão das tarefas novas. No cadastro, None ou '' = sem conexão padrão. Na
     # edição, None (campo ausente) mantém a atual e '' remove o padrão.
     connection_id: Optional[str] = None
+    # Teto de tokens padrão das tarefas novas (None = sem limite). Na edição, o campo
+    # ausente mantém o atual e null quer dizer sem limite.
+    token_budget: Optional[int] = Field(default=None, gt=0)
 
 
 class RepoVerifyRequest(BaseModel):
@@ -348,7 +354,7 @@ class StepState(BaseModel):
     started_at: Optional[float] = None
     ended_at: Optional[float] = None
     attempt: int = 1             # usado nos retries do Coder/Reviewer
-    extra: dict[str, Any] = Field(default_factory=dict)  # checkpoint card, gaps, etc.
+    extra: dict[str, Any] = Field(default_factory=dict)  # checkpoint card, gaps, teto, etc.
 
 
 class RunState(BaseModel):

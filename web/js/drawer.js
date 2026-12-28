@@ -1,8 +1,9 @@
 import * as api from './api.js';
 import { overlayOpened, dismissOverlay } from './overlay.js';
 import { connectRunSSE, disconnectRunSSE } from './sse.js';
-import { clickOnKeys, formatElapsed, escapeHtml, repoShortName, prLink, showToast } from './utils.js';
+import { clickOnKeys, formatElapsed, formatTokens, escapeHtml, repoShortName, prLink, showToast } from './utils.js';
 import { initPlanModal, openPlanModal, closePlanModal, clearPlanDraft } from './plan-modal.js';
+import { initBudgetModal, openBudgetModal, closeBudgetModal } from './budget-modal.js';
 import { confirmAction } from './confirm-modal.js';
 import { openEditForm } from './form.js';
 import { issueBadgesHtml, cardModelText } from './board.js';
@@ -12,6 +13,7 @@ const RECONNECT_MS = 3000;
 const STATUS_ICON = { pending: '\u2015', waiting: '\u23F8', done: '\u2713', error: '\u2715', skipped: '\u2014' };
 const STATUS_LABEL = { idle: 'não iniciada', running: 'em execução', waiting: 'aguardando aprovação', done: 'concluída', error: 'erro' };
 const TYPE_LABEL = { agent: 'Agente', ui: 'UI', process: 'Processo' };
+const BUDGET_LABEL = 'teto de tokens atingido';
 
 /* Estado do agente na linha ao vivo do card (step.extra.agent_live). Na fase "gerando", o
    servidor manda o rótulo do agente em generating_label ('gerando o código' no Coder). */
@@ -40,6 +42,8 @@ let _logFilter = '';
 let _openSteps = new Set();
 /* Linhas longas expandidas, por chave `${step.id}:${índice}` (os logs só crescem; o reset os limpa). */
 let _expandedLogs = new Set();
+/* Abrir o modal do teto assim que a tarefa carregar (botão "Decidir" do card). */
+let _openBudget = false;
 
 const $ = (sel) => _root.querySelector(sel);
 
@@ -59,6 +63,7 @@ export function initDrawer(containerEl) {
       </div>
       <div class="detail-pane" data-pane="steps">
         <div class="detail-stats" id="detailStats"></div>
+        <div class="budget" id="detailBudget" hidden></div>
         <div class="detail-grid">
           <div id="detailSteps"></div>
           <div class="detail-artifacts" id="detailArtifacts"></div>
@@ -89,16 +94,19 @@ export function initDrawer(containerEl) {
   });
 
   initPlanModal((decision, feedback) => runAction(decision, feedback));
+  initBudgetModal((decision, limit, taskId) => decideBudget(decision, limit, taskId));
 
   setInterval(tick, 1000);
 }
 
-export async function openDrawer(taskId) {
+/** Abre o detalhe. Com ``openBudget``, já abre o modal do teto se a tarefa estiver pausada nele. */
+export async function openDrawer(taskId, { openBudget = false } = {}) {
   _taskId = taskId;
   _run = null;
   _openSteps = new Set();
   _expandedLogs = new Set();
   _logFilter = '';
+  _openBudget = Boolean(openBudget);
   $('#detail').classList.add('open');
   document.body.classList.add('detail-open');
   overlayOpened(hideDrawer);
@@ -117,6 +125,7 @@ function hideDrawer() {
   document.body.classList.remove('detail-open');
   _taskId = null;
   _run = null;
+  _openBudget = false;
 }
 
 /** A tarefa foi excluída: fecha o detalhe se for ela que está aberta. */
@@ -150,6 +159,10 @@ async function refreshDrawer() {
   renderArtifacts();
   renderDiff();
   renderLogs();
+  if (_openBudget) {
+    _openBudget = false;
+    if (budgetPaused()) showBudget();
+  }
 
   // Uma run concluída lida do banco não tem eventos para acompanhar.
   if (run.last_event_id === undefined) return;
@@ -219,10 +232,79 @@ function runConnectionText() {
   });
 }
 
+/* ── Teto de tokens ── */
+/**
+ * Teto da tarefa (``null`` = sem limite). O ``token_budget`` do resumo ao vivo, mesmo
+ * ``null``, vence o ``task_input`` guardado (que pode ser de antes da decisão).
+ */
+function budgetLimit() {
+  const value = 'token_budget' in _run
+    ? _run.token_budget
+    : (_run.task_input?.settings?.token_budget ?? _run.outputs['task_input.json']?.settings?.token_budget ?? null);
+  if (value === null || value === undefined) return null;
+  const limit = Number(value);
+  return Number.isFinite(limit) && limit > 0 ? limit : null;
+}
+
+/** Marca da pausa no teto ({used, limit, step}) da etapa que está esperando, ou ``null``. */
+function budgetMark() {
+  return _run.steps.map(s => s.extra && s.extra.budget).find(Boolean) || null;
+}
+
+/** A tarefa está pausada pelo teto de tokens, esperando a decisão do usuário? */
+function budgetPaused() {
+  return _run.status === 'waiting' && Boolean(budgetMark() || _run.budget_paused);
+}
+
+/** Barra de gasto em relação ao teto; some quando a tarefa não tem limite. */
+function renderBudget() {
+  const el = $('#detailBudget');
+  const limit = budgetLimit();
+  if (!limit) {
+    el.hidden = true;
+    el.classList.remove('over');
+    el.replaceChildren();
+    return;
+  }
+  const used = Math.max(0, Number(_run.tokens) || 0);
+  const pct = Math.round((used / limit) * 100);
+  const over = used >= limit;
+  const text = over
+    ? `${formatTokens(used)} usados \u00b7 teto de ${formatTokens(limit)} atingido`
+    : `${pct}% do teto de ${formatTokens(limit)} tokens`;
+  el.classList.toggle('over', over);
+  el.hidden = false;
+  el.innerHTML = `${escapeHtml(text)}<div class="budget-bar" role="progressbar" aria-label="Gasto de tokens em relação ao teto" aria-valuemin="0" aria-valuemax="${limit}" aria-valuenow="${Math.min(used, limit)}" aria-valuetext="${escapeHtml(text)}"><i style="width:${Math.min(100, pct)}%"></i></div>`;
+}
+
+function showBudget() {
+  if (!_run || !budgetPaused()) return;
+  const mark = budgetMark();
+  const waiting = _run.steps.find(s => s.status === 'waiting');
+  openBudgetModal(_taskId, {
+    used: Math.max(Number(mark?.used) || 0, Number(_run.tokens) || 0),
+    limit: Number(mark?.limit ?? budgetLimit()) || 0,
+    step: mark?.step || waiting?.title || '',
+  });
+}
+
+async function decideBudget(decision, limit, taskId) {
+  if (!taskId) return;
+  const current = taskId === _taskId;
+  if (current) $('#detailActions').querySelectorAll('button').forEach(b => { b.disabled = true; });
+  try {
+    await api.resolveBudget(taskId, decision, limit);
+  } catch (e) {
+    showToast(e.message);
+    if (_run && taskId === _taskId) renderActions();
+  }
+}
+
 /* ── Cabeçalho e ações ── */
 function runStatus() {
   if (_run.queued) return ['idle', 'na fila, aguardando vaga'];
   if (_run.awaiting_review) return ['waiting', 'aguardando você no GitHub'];
+  if (budgetPaused()) return ['waiting', BUDGET_LABEL];
   if (_run.status === 'error' && _run.failed_step) return ['error', `erro em: ${_run.failed_step}`];
   return [_run.status, STATUS_LABEL[_run.status]];
 }
@@ -258,8 +340,12 @@ function renderActions() {
     html += button('edit', 'secondary', 'Editar');
   }
   if (status === 'waiting') {
-    html += button('plan', 'secondary', 'Ver plano');
-    html += button('approve', 'primary', 'Aprovar');
+    if (budgetPaused()) {
+      html += button('budget', 'primary', 'Decidir');
+    } else {
+      html += button('plan', 'secondary', 'Ver plano');
+      html += button('approve', 'primary', 'Aprovar');
+    }
   }
   if (status === 'error' && !queued) html += button('retry', 'primary', 'Tentar de novo');
   if (status === 'running' || status === 'waiting') html += button('stop', 'danger', 'Parar');
@@ -293,6 +379,10 @@ async function runAction(action, feedback = '') {
   }
   if (action === 'plan') {
     showPlan();
+    return;
+  }
+  if (action === 'budget') {
+    showBudget();
     return;
   }
   if (action === 'delete' && !await confirmAction({
@@ -336,12 +426,7 @@ function renderStats() {
   const stat = (value, label) => `<div class="detail-stat"><div class="detail-stat-val">${value}</div><div class="detail-stat-lbl">${label}</div></div>`;
   $('#detailStats').innerHTML = stat(done, 'concluídas') + stat(active, 'ativa')
     + stat(_run.steps.length - done - active, 'restantes') + stat(formatTokens(_run.tokens || 0), 'tokens');
-}
-
-function formatTokens(n) {
-  if (n >= 1000000) return (n / 1000000).toFixed(1) + 'M';
-  if (n >= 1000) return (n / 1000).toFixed(1) + 'k';
-  return String(n);
+  renderBudget();
 }
 
 /** Chave do botão "mostrar tudo" em foco dentro de ``container`` (para devolver o foco). */
@@ -661,8 +746,15 @@ function onStepUpdate(data) {
   const idx = _run.steps.findIndex(s => s.id === data.id);
   if (idx < 0) return;
   const logsChanged = _run.steps[idx].logs.length !== data.logs.length;
-  _run.steps[idx] = data;
+  const hadBudget = Boolean(budgetMark());
+  _run.steps[idx] = { ...data, extra: data.extra || {} };
+  const hasBudget = Boolean(budgetMark());
   if (!_run.steps.some(s => s.extra.checkpoint)) closePlanModal();
+  if (!hasBudget) closeBudgetModal();
+  if (hadBudget !== hasBudget) {
+    renderHeader();
+    renderActions();
+  }
   renderStats();
   renderSteps();
   if (logsChanged) renderLogs();

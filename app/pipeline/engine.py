@@ -7,6 +7,10 @@ excluir runs ficam em ``app/pipeline/lifecycle.py``.
 Arquitetura de contexto: cada agente grava um arquivo .md na pasta de contexto do run
 (``data/runs/<task_id>/context/``) como artefato canônico do handoff, legível e exibido
 na UI. O orquestrador lê esse .md e injeta o conteúdo no prompt do próximo agente.
+
+Teto de tokens: com ``settings.token_budget``, a tarefa pausa antes da próxima chamada ao
+modelo quando o gasto chega ao teto (``RunContext.budget_pause``) e espera o usuário decidir:
+continuar com um novo teto, continuar sem limite ou parar.
 """
 from __future__ import annotations
 
@@ -71,11 +75,17 @@ GOTO_PREFIX = "goto:"
 
 # Marcas em ``step.extra`` que só valem enquanto a etapa está ativa (esperando alguém ou o
 # estado ao vivo do agente): somem ao sair de RUNNING/WAITING e ao restaurar a run.
-WAIT_MARKS = ("checkpoint", "awaiting_review", "agent_live")
+# ``budget`` é a pausa do teto de tokens: {used, limit, step}.
+WAIT_MARKS = ("checkpoint", "awaiting_review", "agent_live", "budget")
 
 # Etapas de agente (Analyst, Planner, Coder e Reviewer): guardam o histórico das execuções.
 # Ao tentar de novo, os logs anteriores ficam e a nova execução aparece depois deles.
 KEEP_LOGS_STEPS = frozenset({"s2", "s4", "s7", "s9"})
+
+# Decisões aceitas na pausa do teto de tokens.
+BUDGET_CONTINUE = "continue"
+BUDGET_UNLIMITED = "unlimited"
+BUDGET_STOP = "stop"
 
 StepHandler = Callable[["RunContext"], Awaitable[Optional[str]]]
 HANDLERS: dict[str, StepHandler] = {}
@@ -86,6 +96,15 @@ def register(step_id: str) -> Callable[[StepHandler], StepHandler]:
         HANDLERS[step_id] = fn
         return fn
     return deco
+
+
+class TokenBudgetStopped(BaseException):
+    """O usuário parou a tarefa na pausa do teto de tokens.
+
+    Herda de ``BaseException`` (como o cancelamento) para atravessar os ``except Exception``
+    das etapas e o retry sem virar "falha do agente": quem a trata é ``PipelineEngine.run``,
+    que deixa a etapa em erro, pronta para "Tentar de novo".
+    """
 
 
 _run_semaphore: asyncio.Semaphore | None = None
@@ -112,6 +131,7 @@ class RunContext:
         self.queued = False
         self._has_slot = False
         self._checkpoint: Optional[asyncio.Future] = None
+        self._budget: Optional[asyncio.Future] = None
         self.run = RunState(
             task_id=task_input.task_id,
             title=task_input.title,
@@ -232,6 +252,9 @@ class RunContext:
             "connection_id": self.task_input.connection_id,
             "connection_name": self.task_input.connection_name,
             "connection_kind": self.task_input.connection_kind,
+            # Teto de tokens (None = sem limite) e a pausa esperando a decisão do usuário.
+            "token_budget": self.token_budget,
+            "budget_paused": self.budget_waiting,
             **database.issue_close_fields(r.outputs),
         }
 
@@ -337,6 +360,84 @@ class RunContext:
         self.task.cancel()
         return True
 
+    # ---- teto de tokens ----
+    @property
+    def token_budget(self) -> Optional[int]:
+        """Teto de tokens da tarefa (``None`` = sem limite)."""
+        return self.task_input.settings.token_budget
+
+    @property
+    def budget_reached(self) -> bool:
+        """O gasto da tarefa chegou ao teto? Sem teto, nunca."""
+        limit = self.token_budget
+        return limit is not None and self.run.tokens >= limit
+
+    @property
+    def budget_waiting(self) -> bool:
+        """A tarefa está pausada no teto de tokens, esperando a decisão do usuário?"""
+        return self._budget is not None and not self._budget.done()
+
+    def set_token_budget(self, limit: Optional[int]) -> None:
+        """Troca o teto (``None`` = sem limite) na memória, no banco e no ``task_input.json``."""
+        new_settings = self.task_input.settings.model_copy(update={"token_budget": limit})
+        self.task_input = self.task_input.model_copy(update={"settings": new_settings})
+        database.save_run(self.run, self.task_input)
+        self.save_output("task_input.json", json.loads(self.task_input.model_dump_json()))
+        self.emit_run()
+
+    def resolve_budget(self, decision: dict[str, Any]) -> bool:
+        """Entrega a decisão do usuário à pausa do teto. ``False`` se não há pausa aberta."""
+        if self._budget is not None and not self._budget.done():
+            self._budget.set_result(decision)
+            return True
+        return False
+
+    async def budget_pause(self, step_id: str) -> None:
+        """Pausa a tarefa no teto de tokens, antes da próxima chamada ao modelo.
+
+        A etapa e a run ficam em WAITING com ``step.extra.budget`` ({used, limit, step}), a
+        vaga de execução é devolvida e nada é enviado ao modelo até a decisão (sem timeout).
+        Depois dela, a etapa volta a RUNNING e:
+
+        * ``continue``: grava o novo teto (``decision['token_budget']``) e segue;
+        * ``unlimited``: remove o teto e segue;
+        * ``stop``: lança ``TokenBudgetStopped``.
+
+        Para seguir, a tarefa ocupa uma vaga de novo (esperando na fila, se preciso).
+        """
+        used, limit = self.run.tokens, self.token_budget
+        step = self.run.step(step_id)
+        self._budget = asyncio.get_running_loop().create_future()
+        self.set_status(step_id, StepStatus.WAITING)
+        self.set_extra(step_id, {"budget": {
+            "used": used, "limit": limit, "step": step.title if step else step_id,
+        }})
+        self.run.status = RunStatus.WAITING
+        self.emit_run()
+        self.log(step_id, LogLevel.WARN,
+                 f"Teto de tokens atingido ({used} de {limit}) — tarefa pausada; nada é "
+                 "enviado ao modelo até você decidir")
+        self.release_slot()
+        try:
+            decision = await self._budget
+        finally:
+            self._budget = None
+        self.clear_extra(step_id, "budget")
+        self.set_status(step_id, StepStatus.RUNNING)
+        self.run.status = RunStatus.RUNNING
+        self.emit_run()
+        choice = decision.get("decision")
+        if choice == BUDGET_STOP:
+            raise TokenBudgetStopped()
+        if choice == BUDGET_UNLIMITED:
+            self.set_token_budget(None)
+            self.log(step_id, LogLevel.INFO, "Teto de tokens removido — a tarefa continua sem limite")
+        else:
+            new_limit = int(decision["token_budget"])
+            self.set_token_budget(new_limit)
+            self.log(step_id, LogLevel.INFO, f"Novo teto de tokens: {new_limit} — a tarefa continua")
+        await self.acquire_slot()
+
     # ---- persistência de artefatos ----
     def set_output(self, name: str, value: Any) -> None:
         """Guarda um dado da run em memória e no banco."""
@@ -408,6 +509,8 @@ class PipelineEngine:
                 else:
                     i += 1
             ctx.finish(RunStatus.DONE)
+        except TokenBudgetStopped:
+            ctx.fail(ORDER[i], LogLevel.WARN, "Tarefa parada pelo usuário no teto de tokens")
         except asyncio.CancelledError:
             ctx.fail(ORDER[i], LogLevel.WARN, "Execução interrompida pelo usuário")
         except Exception as exc:

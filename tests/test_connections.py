@@ -34,26 +34,40 @@ INVALID_KEYS = ["sk-ant-abc\nSEGREDO-1", "sk-ant abc-SEGREDO", "sk-ant-SEGREDO-a
 INVALID_IDS = ["quebra", "espaco", "acento", "controle", "tab"]
 # Metadados dos tipos que não usam tamanho de contexto.
 NO_CONTEXT = {"uses_context": False, "default_base_url": "", "default_num_ctx": None}
+# Observação do programa CLI do Codex, mostrada na tela.
+CODEX_NOTE = "O Codex lê o repositório executando comandos em um ambiente isolado, somente leitura."
 # Tipos que podem ser cadastrados, com os metadados que a tela usa para montar os modos.
 KINDS = [
     {"kind": "claude_cli", "label": "Claude (CLI)", "mode": "cli", "uses_base_url": False,
      "uses_key": False, "install_command": "npm install -g @anthropic-ai/claude-code",
-     "login_command": "claude auth login", **NO_CONTEXT},
+     "login_command": "claude auth login", "cli_note": "", **NO_CONTEXT},
+    {"kind": "codex_cli", "label": "Codex (CLI)", "mode": "cli", "uses_base_url": False,
+     "uses_key": False, "install_command": "npm install -g @openai/codex",
+     "login_command": "codex login", "cli_note": CODEX_NOTE, **NO_CONTEXT},
     {"kind": "anthropic_api", "label": "Anthropic (API)", "mode": "api", "uses_base_url": False,
-     "uses_key": True, "install_command": "", "login_command": "", **NO_CONTEXT},
+     "uses_key": True, "install_command": "", "login_command": "", "cli_note": "", **NO_CONTEXT},
     {"kind": "openai_api", "label": "OpenAI (API)", "mode": "api", "uses_base_url": False,
-     "uses_key": True, "install_command": "", "login_command": "", **NO_CONTEXT},
+     "uses_key": True, "install_command": "", "login_command": "", "cli_note": "", **NO_CONTEXT},
     {"kind": "gemini_api", "label": "Gemini (API)", "mode": "api", "uses_base_url": False,
-     "uses_key": True, "install_command": "", "login_command": "", **NO_CONTEXT},
+     "uses_key": True, "install_command": "", "login_command": "", "cli_note": "", **NO_CONTEXT},
     {"kind": "ollama", "label": "Ollama", "mode": "local", "uses_base_url": True,
-     "uses_key": False, "install_command": "", "login_command": "", "uses_context": True,
-     "default_base_url": OLLAMA_URL, "default_num_ctx": 32768},
+     "uses_key": False, "install_command": "", "login_command": "", "cli_note": "",
+     "uses_context": True, "default_base_url": OLLAMA_URL, "default_num_ctx": 32768},
 ]
 
 
 @pytest.fixture
 def client():
     return TestClient(app)              # sem "with": o startup do servidor não roda
+
+
+@pytest.fixture
+def kind_sem_provedor(monkeypatch):
+    """Tipo previsto, ainda sem provedor, inserido só durante o teste. Devolve o nome."""
+    monkeypatch.setitem(llm_registry.CONNECTION_KINDS, "futuro_cli",
+                        {"label": "Futuro (CLI)", "mode": "cli", "uses_base_url": False,
+                         "uses_key": False})
+    return "futuro_cli"
 
 
 def _keys_dir():
@@ -84,11 +98,12 @@ def test_kinds_lista_so_os_tipos_com_provedor(client):
     assert response.json() == {"kinds": KINDS}
 
 
-def test_kinds_nao_expoem_tipos_sem_provedor(client):
+def test_kinds_nao_expoem_tipos_sem_provedor(client, kind_sem_provedor):
     kinds = client.get("/api/connections/kinds").json()["kinds"]
     listed = {item["kind"] for item in kinds}
-    assert listed == {"claude_cli", "anthropic_api", "openai_api", "gemini_api", "ollama"}
-    assert "codex_cli" not in listed
+    assert listed == {"claude_cli", "codex_cli", "anthropic_api", "openai_api", "gemini_api",
+                      "ollama"}
+    assert kind_sem_provedor not in listed
     assert {item["mode"] for item in kinds} == {"cli", "api", "local"}
 
 
@@ -111,13 +126,13 @@ def test_criar_sem_chave(client):
 
 
 @pytest.mark.parametrize("body, fragment", [
-    ({"kind": "codex_cli", "name": "Codex"}, "ainda não está disponível"),
+    ({"kind": "futuro_cli", "name": "Futuro"}, "ainda não está disponível"),
     ({"kind": "ollama", "name": "Local", "base_url": "ftp://x"}, "comece com http"),
     ({"kind": "xpto", "name": "X"}, "Tipo de conexão desconhecido"),
     ({"kind": "claude_cli", "name": "   "}, "Informe o nome"),
     ({"kind": "claude_cli", "name": "C", "base_url": "http://x"}, "não usa endereço"),
 ])
-def test_criar_recusa_com_mensagem_em_portugues(client, body, fragment):
+def test_criar_recusa_com_mensagem_em_portugues(client, kind_sem_provedor, body, fragment):
     response = client.post("/api/connections", json={**body, "api_key": KEY})
     assert response.status_code == 422
     assert fragment in response.json()["detail"]
@@ -175,7 +190,7 @@ def test_corpo_invalido_nao_devolve_a_chave(client):
 @pytest.mark.parametrize("method, body, field", [
     ("post", {"kind": "claude_cli", "name": "   ", "api_key": KEY}, "name"),
     ("post", {"kind": "xpto", "name": "X", "api_key": KEY}, "kind"),
-    ("post", {"kind": "codex_cli", "name": "Codex", "api_key": KEY}, "kind"),
+    ("post", {"kind": "futuro_cli", "name": "Futuro", "api_key": KEY}, "kind"),
     ("post", {"kind": "claude_cli", "name": "C", "base_url": "http://x", "api_key": KEY},
      "base_url"),
     ("post", {"kind": "claude_cli", "name": "C", "api_key": "sk-ant abc-SEGREDO"}, "api_key"),
@@ -184,7 +199,7 @@ def test_corpo_invalido_nao_devolve_a_chave(client):
     ("put", {"name": "   "}, "name"),
 ], ids=["nome", "tipo-desconhecido", "tipo-indisponivel", "endereco", "chave-post",
         "contexto", "chave-put", "nome-put"])
-def test_erros_dizem_o_campo(client, method, body, field):
+def test_erros_dizem_o_campo(client, kind_sem_provedor, method, body, field):
     if method == "post":
         response = client.post("/api/connections", json=body)
     else:
@@ -223,6 +238,42 @@ def test_erros_sem_campo_nao_trazem_field(client):
     assert busy.status_code == 409
     assert "field" not in busy.json()
     assert "está em uso" in busy.json()["detail"]
+
+
+# ── Codex por CLI: cadastro e teste sem chamar o CLI real ──
+class CodexStub(Provider):
+    """Provedor codex_cli dublado: grava as configurações e aprova o teste."""
+
+    kind = "codex_cli"
+
+    def __init__(self):
+        self.configs = []
+
+    async def run(self, request, on_activity=None):
+        raise AssertionError("o teste de conexão não roda o agente")
+
+    async def test_connection(self, config):
+        self.configs.append(config)
+        return ConnectionTestResult(True, "")
+
+
+def test_codex_cli_cadastra_e_testa_sem_chamar_o_cli(client, monkeypatch):
+    response = client.post("/api/connections", json={"kind": "codex_cli", "name": "Codex"})
+    assert response.status_code == 201, response.text
+    created = response.json()
+    assert (created["kind"], created["kind_label"]) == ("codex_cli", "Codex (CLI)")
+    assert created["has_key"] is False and created["base_url"] == ""
+    assert _key_files() == []
+
+    stub = CodexStub()
+    monkeypatch.setitem(llm_registry._PROVIDERS, "codex_cli", stub)
+    tested = client.post(f"/api/connections/{created['id']}/test").json()
+    assert tested["ok"] is True and tested["message"] == ""
+    assert tested["connection"]["last_test"]["ok"] is True
+    assert tested["connection"]["last_test"]["at"]
+    assert database.get_connection(created["id"])["last_test_ok"] is True
+    (config,) = stub.configs
+    assert config.kind == "codex_cli" and config.api_key is None
 
 
 # ── edição, leitura e 404 ──

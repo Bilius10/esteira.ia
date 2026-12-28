@@ -5,8 +5,9 @@
  *
  * * As respostas atrasadas da lista de modelos são descartadas (contador de pedido).
  * * O selo "testado" só informa: nenhum modelo é bloqueado.
- * * Cada opção mostra, na linha ``.combo-meta``, o contexto, o tamanho em disco (quando a
- *   conexão informa ``size_bytes``, ex.: "4,1 GB") e "sem ferramentas" para o modelo com
+ * * Cada opção mostra, na linha ``.combo-meta``, "padrão da conta" (só em ``'default'``), o
+ *   contexto, o tamanho em disco (quando a conexão informa ``size_bytes``, ex.: "4,1 GB") e
+ *   "sem ferramentas" para o modelo com
  *   ``supports_tools === false``. Escolher um modelo sem ferramentas acrescenta ao aviso do
  *   campo que ele não consegue ler o repositório.
  * * ``'default'`` (o modelo padrão da conta no CLI) só fica no campo quando a conexão o
@@ -30,6 +31,7 @@ const UNTESTED_HINT = 'Este modelo ainda não foi testado pela esteira.';
 const NO_TOOLS_HINT = 'Este modelo não usa ferramentas: ele não consegue ler o repositório e roda só com o prompt da etapa.';
 const NO_TOOLS_META = 'sem ferramentas';
 const DEFAULT_MODEL = 'default';
+const DEFAULT_META = 'padrão da conta';
 const TOKENS = new Intl.NumberFormat('pt-BR');
 const ONE_DECIMAL = new Intl.NumberFormat('pt-BR', { minimumFractionDigits: 1, maximumFractionDigits: 1 });
 const BYTES_PER_GB = 1e9;
@@ -43,9 +45,10 @@ export function formatSize(bytes) {
   return `${TOKENS.format(Math.max(1, Math.round(value / BYTES_PER_MB)))} MB`;
 }
 
-/** Linha de detalhes de um modelo: contexto, tamanho e "sem ferramentas", por ' · '. */
+/** Detalhes de um modelo: "padrão da conta", contexto, tamanho e "sem ferramentas", por ' · '. */
 function metaText(model) {
   const parts = [];
+  if (model.name === DEFAULT_MODEL) parts.push(DEFAULT_META);
   const context = Number(model.context_window);
   if (model.context_window && Number.isFinite(context) && context > 0) {
     parts.push(`contexto de ${TOKENS.format(context)} tokens`);

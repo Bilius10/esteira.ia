@@ -15,7 +15,15 @@ import app.pipeline.agents.base as base
 from app import database
 from app.models import LogLevel
 from app.pipeline.agents import prompting, stream
-from app.pipeline.llm import anthropic_api, claude_cli, gemini_api, ollama, registry
+from app.pipeline.llm import (
+    anthropic_api,
+    claude_cli,
+    cli_process,
+    codex_cli,
+    gemini_api,
+    ollama,
+    registry,
+)
 from app.pipeline.llm import base as llm_base
 from app.pipeline.llm import loop as llm_loop
 from app.pipeline.llm import tools as llm_tools
@@ -195,15 +203,16 @@ def test_registro_devolve_o_provedor_do_claude(monkeypatch):
     assert registry.DEFAULT_CONNECTION == "claude_cli"
 
 
-@pytest.mark.parametrize("kind", ["codex_cli", "", None])
+@pytest.mark.parametrize("kind", ["xpto", "", None])
 def test_registro_com_tipo_desconhecido_para_com_erro_claro(kind):
     with pytest.raises(PermanentError, match="tipo de conexão desconhecido") as err:
         registry.get_provider(kind)
-    assert "Disponíveis: anthropic_api, claude_cli, gemini_api, ollama, openai_api" in str(err.value)
+    assert ("Disponíveis: anthropic_api, claude_cli, codex_cli, gemini_api, ollama, openai_api"
+            in str(err.value))
     assert not err.value.retryable
 
 
-def test_registro_lista_so_os_tipos_com_provedor():
+def test_registro_lista_so_os_tipos_com_provedor(monkeypatch):
     assert set(registry.CONNECTION_KINDS) == {"claude_cli", "codex_cli", "anthropic_api",
                                               "openai_api", "gemini_api", "ollama"}
     ollama_meta = registry.CONNECTION_KINDS["ollama"]
@@ -214,30 +223,50 @@ def test_registro_lista_so_os_tipos_com_provedor():
         "uses_context": True, "default_base_url": "http://localhost:11434",
         "default_num_ctx": 32768}
     no_context = {"uses_context": False, "default_base_url": "", "default_num_ctx": None}
+    codex_note = ("O Codex lê o repositório executando comandos em um ambiente isolado, "
+                  "somente leitura.")
     assert registry.available_kinds() == [
         {"kind": "claude_cli", "label": "Claude (CLI)", "mode": "cli", "uses_base_url": False,
          "uses_key": False, "install_command": "npm install -g @anthropic-ai/claude-code",
-         "login_command": "claude auth login", **no_context},
+         "login_command": "claude auth login", "cli_note": "", **no_context},
+        {"kind": "codex_cli", "label": "Codex (CLI)", "mode": "cli", "uses_base_url": False,
+         "uses_key": False, "install_command": "npm install -g @openai/codex",
+         "login_command": "codex login", "cli_note": codex_note, **no_context},
         {"kind": "anthropic_api", "label": "Anthropic (API)", "mode": "api",
          "uses_base_url": False, "uses_key": True, "install_command": "", "login_command": "",
-         **no_context},
+         "cli_note": "", **no_context},
         {"kind": "openai_api", "label": "OpenAI (API)", "mode": "api",
          "uses_base_url": False, "uses_key": True, "install_command": "", "login_command": "",
-         **no_context},
+         "cli_note": "", **no_context},
         {"kind": "gemini_api", "label": "Gemini (API)", "mode": "api",
          "uses_base_url": False, "uses_key": True, "install_command": "", "login_command": "",
-         **no_context},
+         "cli_note": "", **no_context},
         {"kind": "ollama", "label": "Ollama", "mode": "local", "uses_base_url": True,
-         "uses_key": False, "install_command": "", "login_command": "",
+         "uses_key": False, "install_command": "", "login_command": "", "cli_note": "",
          "uses_context": True, "default_base_url": "http://localhost:11434",
          "default_num_ctx": 32768}]
     assert registry.is_available("claude_cli") and registry.is_available(" claude_cli ")
+    assert registry.is_available("codex_cli")
     assert registry.is_available("anthropic_api")
     assert registry.is_available("openai_api")
     assert registry.is_available("gemini_api")
     assert registry.is_available("ollama")
-    assert not registry.is_available("codex_cli") and not registry.is_available("xpto")
+    assert not registry.is_available("xpto")
     assert not registry.is_available("") and not registry.is_available(None)
+
+    # Um tipo previsto, ainda sem provedor, não pode ser cadastrado nem aparece na lista.
+    monkeypatch.setitem(registry.CONNECTION_KINDS, "futuro_cli",
+                        {"label": "Futuro (CLI)", "mode": "cli", "uses_base_url": False,
+                         "uses_key": False})
+    assert not registry.is_available("futuro_cli")
+    assert "futuro_cli" not in {item["kind"] for item in registry.available_kinds()}
+
+
+def test_registro_devolve_o_provedor_do_codex():
+    provider = registry.get_provider("codex_cli")
+    assert isinstance(provider, codex_cli.CodexCliProvider)
+    assert provider.kind == "codex_cli"
+    assert provider.handles_retries is False and provider.handles_format_correction is False
 
 
 def test_registro_devolve_o_provedor_do_gemini():
@@ -348,7 +377,7 @@ def test_fachada_monta_o_pedido_e_usa_o_registro(monkeypatch, tmp_path):
 
 def test_fachada_com_conexao_desconhecida_para_com_erro(tmp_path):
     with pytest.raises(PermanentError, match="tipo de conexão desconhecido"):
-        asyncio.run(REAL_FACADE("opus", "s", "u", workspace=tmp_path, connection="codex_cli"))
+        asyncio.run(REAL_FACADE("opus", "s", "u", workspace=tmp_path, connection="xpto"))
 
 
 def test_call_agent_usa_o_provedor_do_registro(monkeypatch, tmp_path):
@@ -424,6 +453,22 @@ def test_reexportacoes_mantem_a_identidade():
     assert stream.parse_line is claude_cli.parse_line
     assert base.AgentResult is llm_base.AgentResult
     assert base.AgentRequest is llm_base.AgentRequest
+
+
+def test_extracao_do_processo_mantem_os_nomes_do_claude_cli():
+    assert claude_cli.parse_line is cli_process.parse_line
+    assert stream.parse_line is cli_process.parse_line
+    assert claude_cli._stop_process is cli_process.stop_process
+    assert claude_cli._read_stdout is cli_process.read_stdout
+    assert claude_cli._read_stderr is cli_process.read_stderr
+    assert claude_cli._write_stdin is cli_process.write_stdin
+    assert claude_cli._keep_head is cli_process.keep_head
+    assert claude_cli._cli_env is cli_process.cli_env
+    assert claude_cli._int is cli_process.to_int
+    assert claude_cli._READ_CHUNK == cli_process.READ_CHUNK
+    assert claude_cli._STDOUT_HEAD_BYTES == cli_process.STDOUT_HEAD_BYTES
+    assert claude_cli._STDERR_HEAD_BYTES == cli_process.STDERR_HEAD_BYTES
+    assert claude_cli._STOP_TIMEOUT_S == cli_process.STOP_TIMEOUT_S == 5
 
 
 # ── bases cognitivas neutras ──
@@ -624,6 +669,19 @@ def test_pedido_com_on_warning_continua_igual():
     assert repr(with_warning) == repr(plain)
     assert "on_warning" not in repr(with_warning)
     assert plain.on_warning is None
+
+
+def test_pedido_com_imagens_continua_igual():
+    workspace = Path("/repo")
+    plain = llm_base.AgentRequest(model="m", system_prompt="s", user_message="u",
+                                  workspace=workspace)
+    with_images = llm_base.AgentRequest(
+        model="m", system_prompt="s", user_message="u", workspace=workspace,
+        images=(Path("/repo/.esteira/attachments/tela.png"),))
+    assert with_images == plain
+    assert repr(with_images) == repr(plain)
+    assert "tela.png" not in repr(with_images)
+    assert plain.images == ()
 
 
 class WarningRecorder(Recorder):

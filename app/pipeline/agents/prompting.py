@@ -98,10 +98,45 @@ def attachments_section(ctx: RunContext) -> str:
     return "\n\n## Anexos do usuário\n" + _ATTACHMENTS_NOTICE + "\n\n" + "\n".join(items)
 
 
+# Extensões dos anexos que vão como imagem aos provedores que anexam imagem (codex_cli).
+_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
+
+
+def _image_attachments(ctx: RunContext) -> tuple[Path, ...]:
+    """Caminhos absolutos das imagens anexadas pelo usuário que já estão no workspace.
+
+    Parte só da lista de anexos da tarefa (``task_input.attachments``), nunca de uma
+    varredura de ``.esteira/attachments``: o repositório clonado poderia trazer essa pasta já
+    commitada. Ficam de fora os nomes com pasta, as extensões que não são de imagem, os
+    arquivos que não existem e os que, resolvidos, caem fora do workspace. Sem workspace (ou
+    se ele não é uma pasta), devolve vazio.
+    """
+    workspace = ctx.workspace
+    if workspace is None or not workspace.is_dir():
+        return ()
+    root = workspace.resolve()
+    folder = workspace / attachments.WORKSPACE_DIR
+    found: list[Path] = []
+    for name in ctx.task_input.attachments:
+        if not name or Path(name).name != name:
+            continue
+        if Path(name).suffix.lower() not in _IMAGE_EXTENSIONS:
+            continue
+        path = folder / name
+        try:
+            if not path.is_file() or not path.resolve().is_relative_to(root):
+                continue
+        except OSError:
+            continue
+        found.append(path)
+    return tuple(found)
+
+
 # ──────────────────────────── acompanhamento ao vivo ────────────────────────────
 _LIVE_KEY = "agent_live"
 _READ_BATCH = 5
 _SEARCH_TERM_MAX = 80
+_COMMAND_MAX = 120
 _SUMMARY_LEVEL = {"ok": LogLevel.OK, "interrompido": LogLevel.WARN, "erro": LogLevel.ERR}
 
 # Texto da fase "gerando" de cada perfil e resultado do resumo quando a etapa não informa um.
@@ -184,10 +219,12 @@ def _quietly(action: Callable[[], Any]) -> None:
 class ActivityReporter:
     """Liga o stream do agente aos logs da etapa e ao estado ao vivo (``step.extra.agent_live``).
 
-    * registra leituras (agrupadas, com caminho relativo), buscas, mensagens curtas e a
-      passagem para a fase "gerando" (texto configurável em ``generating``: "gerando o
-      código" no Coder, "gerando a resposta" nos demais), tudo com escape HTML e com um
-      teto de linhas (``max_lines``); o que passar do teto só conta no resumo;
+    * registra leituras (agrupadas, com caminho relativo), buscas, comandos executados pelo
+      agente (``Executando <comando>``, cortado em ``_COMMAND_MAX`` caracteres; só nos
+      provedores que executam comandos, ex.: codex_cli), mensagens curtas e a passagem para a
+      fase "gerando" (texto configurável em ``generating``: "gerando o código" no Coder,
+      "gerando a resposta" nos demais), tudo com escape HTML e com um teto de linhas
+      (``max_lines``); o que passar do teto só conta no resumo;
     * com ``show_files`` (o padrão, usado pelo Coder), registra também os arquivos já
       gerados (``Gerado:``); sem ele, os caminhos da resposta são ignorados;
     * grava fase, rótulo da fase "gerando", início, última atividade e o aviso de
@@ -293,6 +330,8 @@ class ActivityReporter:
             self._on_read(act.value)
         elif kind == "search":
             self._on_search(act)
+        elif kind == "command":
+            self._on_command(act.value)
         elif kind == "text":
             if self.phase == "reading" and act.value:
                 self._emit_line(LogLevel.INFO, f"Agente: {esc(act.value)}")
@@ -325,6 +364,16 @@ class ActivityReporter:
         if act.path:
             msg += f" em {file_span(self._rel(act.path))}"
         self._emit_line(LogLevel.INFO, msg)
+
+    def _on_command(self, value: str) -> None:
+        """Comando de shell executado pelo agente: vazio é ignorado; o resto sai cortado em
+        ``_COMMAND_MAX`` caracteres e com escape (o texto vem do modelo)."""
+        cmd = (value or "").strip()
+        if not cmd:
+            return
+        if len(cmd) > _COMMAND_MAX:
+            cmd = cmd[:_COMMAND_MAX] + "…"
+        self._emit_line(LogLevel.INFO, f"Executando {file_span(cmd)}")
 
     def _on_file(self, raw: str) -> None:
         path = self._repo_path(raw)
@@ -481,6 +530,12 @@ async def call_agent(ctx: RunContext, step_id: str, agent: str, prompt: str, *,
     ``Provider.run``. Os provedores que não usam chave (claude_cli) a ignoram. Nada sobre a
     chave é registrado.
 
+    Imagens: ``request.images`` leva as imagens anexadas pelo usuário que já estão no
+    workspace (``_image_attachments``), montadas a partir da lista de anexos da tarefa (os
+    anexos já foram copiados por ``attachments_section`` ao montar o prompt). Só os
+    provedores que anexam imagem (codex_cli) as usam. A correção de formato reaproveita o
+    pedido, então as imagens seguem nas chamadas novas.
+
     Com ``activity``, o stream do agente alimenta os logs e o estado ao vivo da etapa.
 
     Validação: a resposta precisa trazer um JSON e, com ``validate``, passar pela checagem da
@@ -617,6 +672,7 @@ async def call_agent(ctx: RunContext, step_id: str, agent: str, prompt: str, *,
         workspace=ctx.workspace,
         on_warning=log_warning,
         connection=connection,
+        images=_image_attachments(ctx),
     )
     retry_fields = {"on_retry": log_retry} if handles_retries else {}
 

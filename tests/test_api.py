@@ -4,6 +4,7 @@ import json
 import uuid
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
@@ -17,6 +18,7 @@ from app.pipeline.engine import RUNS, RunContext, get_run, publish_run
 from app.pipeline.llm.base import ConnectionTestResult
 from app.processes import attachments, connections
 from tests.conftest import ViaRunAgent, connection_fields, default_connection, make_ctx
+from tests.test_lifecycle import until
 
 EDIT = {
     "title": "Busca v2", "description": "nova desc", "repo_url": "github.com/c/d",
@@ -357,7 +359,8 @@ def test_criar_run_com_repo_id_vincula_e_usa_a_url_canonica(client):
     assert saved["repo_url"] == "https://github.com/Acme/Api"
     # Valem os valores enviados com a tarefa, não os padrões do repositório.
     assert (saved["base_branch"], saved["model"], saved["effort"]) == ("feature", "sonnet", "high")
-    assert saved["settings"] == {"retry_max": 2, "checkpoint_enabled": False, "lint_enabled": True}
+    assert saved["settings"] == {"retry_max": 2, "checkpoint_enabled": False, "lint_enabled": True,
+                                 "token_budget": None}
 
     card = client.get("/api/runs").json()["runs"][0]
     assert card["repo_id"] == repo["id"]
@@ -854,3 +857,142 @@ def test_servidor_sobe_mesmo_com_falha_na_migracao_da_conexao(monkeypatch):
     monkeypatch.setattr(connections, "migrate_initial", boom)
     with TestClient(app) as running:
         assert running.get("/api/health").json()["ok"] is True
+
+
+# ── teto de tokens ──
+NOT_BUDGET_PAUSED = "esta tarefa não está pausada pelo teto de tokens"
+
+
+def _row_of(runs, run_id):
+    [row] = [r for r in runs if r["task_id"] == run_id]
+    return row
+
+
+def test_criar_run_com_teto_grava_no_task_input(client):
+    response = client.post("/api/runs", json={**NEW_RUN, "settings": {"token_budget": 500000}})
+    assert response.status_code == 200
+    run_id = response.json()["task_id"]
+    assert get_run(run_id).token_budget == 500000
+    assert database.get_run(run_id)["task_input"]["settings"]["token_budget"] == 500000
+
+    loose = client.post("/api/runs", json=NEW_RUN).json()["task_id"]
+    assert database.get_run(loose)["task_input"]["settings"]["token_budget"] is None
+
+    for invalid in (0, -1, "abc", 1.5):
+        bad = client.post("/api/runs", json={**NEW_RUN, "settings": {"token_budget": invalid}})
+        assert bad.status_code == 422, invalid
+    assert client.get("/api/runs").json()["total"] == 2
+
+
+def test_editar_run_troca_e_limpa_o_teto(client):
+    run_id = client.post("/api/runs", json=NEW_RUN).json()["task_id"]
+    body = {**EDIT, "settings": {**EDIT["settings"], "token_budget": 300000}}
+    assert client.put(f"/api/runs/{run_id}", json=body).status_code == 200
+    assert get_run(run_id).token_budget == 300000
+    assert database.get_run(run_id)["task_input"]["settings"]["token_budget"] == 300000
+
+    cleared = {**body, "settings": {**body["settings"], "token_budget": None}}
+    assert client.put(f"/api/runs/{run_id}", json=cleared).status_code == 200
+    assert get_run(run_id).token_budget is None
+    assert database.get_run(run_id)["task_input"]["settings"]["token_budget"] is None
+
+
+def test_lista_e_detalhe_trazem_o_teto(client):
+    run_id = make_ctx(token_budget=800).run.task_id
+    row = _row_of(client.get("/api/runs").json()["runs"], run_id)
+    assert (row["token_budget"], row["budget_paused"]) == (800, False)
+    detail = client.get(f"/api/runs/{run_id}").json()
+    assert (detail["token_budget"], detail["budget_paused"]) == (800, False)
+
+
+def test_decisao_do_teto_fora_da_pausa(client):
+    assert client.post("/api/runs/nao-existe/budget", json={"decision": "stop"}).status_code == 404
+    run_id = make_ctx(token_budget=500).run.task_id
+    response = client.post(f"/api/runs/{run_id}/budget", json={"decision": "unlimited"})
+    assert response.status_code == 409 and response.json()["detail"] == NOT_BUDGET_PAUSED
+    assert client.post(f"/api/runs/{run_id}/budget", json={"decision": "talvez"}).status_code == 422
+
+
+def _async_client():
+    """Cliente HTTP no mesmo laço de eventos da run: a decisão chega à pausa de verdade."""
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://teste")
+
+
+async def _budget_paused():
+    """Run com teto de 500: o Analyst e o Planner gastam 600 e ela pausa antes do Coder."""
+    ctx = make_ctx(token_budget=500)
+    lifecycle.start(ctx)
+    await until(lambda: ctx.budget_waiting, "não pausou no teto de tokens")
+    return ctx
+
+
+def test_decisao_do_teto_valida_o_novo_teto_com_a_run_pausada():
+    async def main():
+        ctx = await _budget_paused()
+        run_id = ctx.run.task_id
+        url = f"/api/runs/{run_id}/budget"
+        async with _async_client() as api:
+            for body in ({"decision": "continue"},
+                         {"decision": "continue", "token_budget": 0},
+                         {"decision": "continue", "token_budget": -1}):
+                response = await api.post(url, json=body)
+                assert response.status_code == 422, body
+                assert response.json()["field"] == "token_budget"
+            response = await api.post(url, json={"decision": "continue", "token_budget": 600})
+            assert response.status_code == 422
+            assert "maior que o gasto atual (600 tokens)" in response.json()["detail"]
+            response = await api.post(url, json={"decision": "continue", "token_budget": "abc"})
+            assert response.status_code == 422
+            # O checkpoint não decide a pausa do teto.
+            response = await api.post(f"/api/runs/{run_id}/checkpoint",
+                                      json={"decision": "approve"})
+            assert response.status_code == 409
+            assert ctx.budget_waiting
+
+            row = _row_of((await api.get("/api/runs")).json()["runs"], run_id)
+            assert (row["token_budget"], row["budget_paused"]) == (500, True)
+            detail = (await api.get(f"/api/runs/{run_id}")).json()
+            assert (detail["token_budget"], detail["budget_paused"]) == (500, True)
+            assert detail["status"] == "waiting"
+
+            assert (await api.post(url, json={"decision": "stop"})).status_code == 200
+        await ctx.task
+        return ctx
+    ctx = asyncio.run(main())
+    assert ctx.run.status == RunStatus.ERROR and ctx.token_budget == 500
+
+
+@pytest.mark.parametrize("body, status, budget", [
+    ({"decision": "continue", "token_budget": 100000}, RunStatus.DONE, 100000),
+    ({"decision": "unlimited"}, RunStatus.DONE, None),
+    ({"decision": "stop"}, RunStatus.ERROR, 500),
+])
+def test_decisao_do_teto_pela_api(body, status, budget):
+    async def main():
+        ctx = await _budget_paused()
+        async with _async_client() as api:
+            response = await api.post(f"/api/runs/{ctx.run.task_id}/budget", json=body)
+            assert response.status_code == 200 and response.json() == {"ok": True}
+        await ctx.task
+        return ctx
+    ctx = asyncio.run(main())
+    assert ctx.run.status == status and ctx.token_budget == budget
+    assert database.get_run(ctx.run.task_id)["task_input"]["settings"]["token_budget"] == budget
+    assert ctx.summary()["budget_paused"] is False
+
+
+def test_decisao_do_teto_com_a_run_no_checkpoint_responde_409():
+    async def main():
+        ctx = make_ctx(checkpoint=True)
+        lifecycle.start(ctx)
+        await until(lambda: ctx._checkpoint is not None and not ctx._checkpoint.done(),
+                    "não chegou ao checkpoint")
+        async with _async_client() as api:
+            response = await api.post(f"/api/runs/{ctx.run.task_id}/budget",
+                                      json={"decision": "unlimited"})
+            assert response.status_code == 409
+            assert response.json()["detail"] == NOT_BUDGET_PAUSED
+        ctx.resolve_checkpoint({"decision": "approve"})
+        await ctx.task
+        return ctx
+    assert asyncio.run(main()).run.status == RunStatus.DONE

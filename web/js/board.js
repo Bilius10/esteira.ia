@@ -1,4 +1,4 @@
-import { clickOnKeys, escapeHtml, formatElapsed, prLink, repoShortName, showToast, truncate } from './utils.js';
+import { clickOnKeys, escapeHtml, formatElapsed, formatTokens, prLink, repoShortName, showToast, truncate } from './utils.js';
 import { fetchRunDetail, startRun } from './api.js';
 import { openEditForm } from './form.js';
 
@@ -142,7 +142,22 @@ function _renderAll() {
   updateColumnCounts();
 }
 
+/** A tarefa está pausada pelo teto de tokens, esperando a decisão do usuário? */
+function _budgetPaused(run) {
+  return run.status === 'waiting' && Boolean(run.budget_paused);
+}
+
+/** Motivo da pausa com o gasto e o teto (ex.: 'teto de tokens atingido · 503,1k de 500k'). */
+function _budgetLabel(run) {
+  const limit = Number(run.token_budget) || 0;
+  const amounts = limit > 0 ? ` \u00b7 ${formatTokens(run.tokens)} de ${formatTokens(limit)}` : '';
+  return `teto de tokens atingido${amounts}`;
+}
+
 function _cardAction(run, incomplete) {
+  if (_budgetPaused(run)) {
+    return '<button type="button" class="card-start-btn card-complete-btn card-budget-btn">Decidir</button>';
+  }
   if (run.status !== 'idle' || run.queued) return '';
   return incomplete
     ? '<button class="card-start-btn card-complete-btn">Completar dados</button>'
@@ -192,10 +207,15 @@ function renderCard(run) {
       startBtn.textContent = 'Iniciar';
     }
   });
-  const completeBtn = el.querySelector('.card-complete-btn');
+  const completeBtn = el.querySelector('.card-complete-btn:not(.card-budget-btn)');
   completeBtn?.addEventListener('click', (e) => {
     e.stopPropagation();
     _openCompletion(taskId, completeBtn);
+  });
+  // "Decidir": abre o detalhe já com o modal do teto de tokens.
+  el.querySelector('.card-budget-btn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    _onCardClick(taskId, { openBudget: true });
   });
   el.querySelector('.card-pr')?.addEventListener('click', (e) => e.stopPropagation());
   el.querySelector('a.card-issue-badge')?.addEventListener('click', (e) => e.stopPropagation());
@@ -315,7 +335,11 @@ function cardLabel(run) {
   if (run.status === 'idle' && run.needs_completion && !run.queued) return { text: 'Falta completar os dados', cls: 'attention' };
   if (run.status === 'done') return run.issue_closed ? { text: 'Concluída, issue fechada', cls: 'ok' } : { text: 'Concluída' };
   if (run.status === 'error') return { text: run.failed_step ? `Erro em: ${run.failed_step}` : 'Erro', cls: 'error' };
-  if (run.status === 'waiting') return { text: 'Aguardando sua aprovação', cls: 'attention' };
+  if (run.status === 'waiting') {
+    return run.budget_paused
+      ? { text: _budgetLabel(run), cls: 'attention' }
+      : { text: 'Aguardando sua aprovação', cls: 'attention' };
+  }
   if (run.awaiting_review) return { text: 'Aguardando você no GitHub', cls: 'attention' };
   const current = (run.steps || []).find(s => s.status === 'running');
   return { text: current ? `${current.title}...` : '' };

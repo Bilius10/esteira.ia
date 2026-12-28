@@ -100,6 +100,7 @@
   .detail-stats { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
   .detail-stat { padding: 8px 2px; }
   .detail-stat-val { font-size: 16px; }
+  .budget { font-size: 13px; }
   .phase-name, .phase-status { font-size: 12px; }
   .step-card-head { min-height: 56px; }
   .step-card-title { font-size: 14px; }
@@ -133,6 +134,12 @@
   .plan-sub { overflow-wrap: anywhere; }
   .plan-body { padding: 4px 16px; overscroll-behavior: contain; }
   .plan-buttons .action-btn { flex: 1; }
+
+  /* Modal do teto de tokens: caixa no meio da tela, depois das regras do plano para vencê-las */
+  .budget-overlay { padding: 16px; }
+  .budget-box { height: auto; max-height: 100%; border: 1px solid var(--border); border-radius: 12px; }
+  .budget-box .plan-body { padding: 16px; }
+  .choice input[type=text] { font-size: 16px; width: 110px; }
 
   .toast { left: 12px; right: 12px; bottom: 12px; max-width: none; }
 }

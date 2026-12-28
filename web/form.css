@@ -444,3 +444,10 @@
 .combo-meta { font-size: 12px; color: var(--muted); }
 .tested { flex: none; padding: 2px 8px; border-radius: 6px; background: rgba(34, 197, 94, .13); color: var(--accent2); font-size: 11px; }
 .combo-free { padding: 8px 10px; font-size: 12px; color: var(--muted); border-top: 1px solid var(--border); margin-top: 4px; }
+
+/* ── Teto de tokens (tarefa e padrões do repositório) ── */
+/* A dica fica logo abaixo da linha do teto, como no mock. */
+.budget-hint { margin: -8px 0 16px; }
+/* O campo Tokens e a nota do CLI somem de verdade quando escondidos, mesmo no .field-row. */
+.new-task-drawer .budget-field[hidden],
+.new-task-drawer .budget-cli-note[hidden] { display: none !important; }

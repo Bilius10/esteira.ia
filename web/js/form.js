@@ -3,15 +3,16 @@ import { overlayOpened, dismissOverlay } from './overlay.js';
 import { openRepoCreate } from './repo-form.js';
 import { openConnectionCreate } from './connections.js';
 import { createModelCombo } from './model-combo.js';
-import { repoShortName } from './utils.js';
+import { formatTokenInput, parseTokenCount, repoShortName } from './utils.js';
 
-const FIELD_IDS = ['fTitle', 'fDesc', 'fRepo', 'fBranch', 'fConn', 'fModel', 'fEffort', 'fRetries', 'fCheckpoint', 'fLint', 'fCogBase'];
+const FIELD_IDS = ['fTitle', 'fDesc', 'fRepo', 'fBranch', 'fConn', 'fModel', 'fEffort', 'fRetries', 'fBudgetMode', 'fBudget', 'fCheckpoint', 'fLint', 'fCogBase'];
 const EXTENSIBLE_SELECTS = new Set(['fEffort']);
 
 const CONN_GONE_TASK = 'A conexão desta tarefa não existe mais. Escolha outra.';
 const CONN_NONE_TASK = 'Escolha uma conexão para esta tarefa.';
 const CONN_GONE_REPO = 'A conexão padrão deste repositório não existe mais. Escolha outra.';
 const MODEL_REQUIRED = 'Escolha ou digite o modelo';
+const BUDGET_INVALID = 'Informe um número inteiro de tokens maior que zero.';
 // Modelo padrão da conta no CLI: só vale quando a conexão o oferece na lista de modelos.
 const DEFAULT_MODEL = 'default';
 
@@ -30,6 +31,7 @@ let _connections = [];       // conexões cadastradas (GET /api/connections), se
 let _connectionsLoaded = false;
 let _modelCombo = null;      // campo Modelo (model-combo.js)
 let _comboConnId = null;     // conexão cujos modelos estão no campo Modelo
+let _cliKinds = new Set();   // tipos de conexão em modo CLI (GET /api/connections/kinds)
 
 export function initForm(containerEl) {
   _containerEl = containerEl;
@@ -90,6 +92,21 @@ export function initForm(containerEl) {
           </div>
           <div class="field-row">
             <div class="field">
+              <label class="field-label" for="fBudgetMode">Teto de tokens</label>
+              <select id="fBudgetMode" aria-describedby="fBudgetHint">
+                <option value="none" selected>Sem limite</option>
+                <option value="set">Definir teto</option>
+              </select>
+            </div>
+            <div class="field budget-field" id="fBudgetField" hidden>
+              <label class="field-label" for="fBudget">Tokens</label>
+              <input type="text" id="fBudget" inputmode="numeric" autocomplete="off" placeholder="500.000" aria-describedby="fBudgetHint">
+            </div>
+          </div>
+          <p class="field-hint budget-hint" id="fBudgetHint">Ao atingir o teto, a tarefa pausa e pergunta se deve continuar.</p>
+          <p class="note budget-cli-note" id="fBudgetCliNote" hidden>Nesta conexão (CLI), o gasto só é conferido entre uma execução e outra do agente: uma execução em andamento vai até o fim e pode passar bastante do teto.</p>
+          <div class="field-row">
+            <div class="field">
               <label class="field-label" for="fCheckpoint">Checkpoint</label>
               <select id="fCheckpoint">
                 <option value="true" selected>Habilitado</option>
@@ -140,6 +157,16 @@ export function initForm(containerEl) {
   containerEl.querySelector('#fRepo').addEventListener('change', _applyRepoDefaults);
   containerEl.querySelector('#fConn').addEventListener('change', _onConnectionChange);
 
+  // Teto de tokens: o campo Tokens só aparece em "Definir teto" e aceita separador de milhar.
+  const budgetMode = containerEl.querySelector('#fBudgetMode');
+  const budgetInput = containerEl.querySelector('#fBudget');
+  budgetMode.addEventListener('change', () => {
+    _syncBudget();
+    if (budgetMode.value === 'set') budgetInput.focus();
+  });
+  budgetInput.addEventListener('input', () => _clearFieldError('fBudget'));
+  budgetInput.addEventListener('blur', _reformatBudget);
+
   const overlay = containerEl.querySelector('#newTaskModal');
   overlay.addEventListener('click', (e) => {
     if (e.target === overlay) closeForm();
@@ -156,6 +183,14 @@ export function initForm(containerEl) {
   api.fetchHealth()
     .then((health) => { _limits = health?.attachments || null; })
     .catch(() => {});
+
+  // Tipos em modo CLI: neles a nota do teto explica que a conferência é entre execuções.
+  api.fetchConnectionKinds()
+    .then(({ kinds }) => {
+      _cliKinds = new Set((Array.isArray(kinds) ? kinds : []).filter(k => k.mode === 'cli').map(k => k.kind));
+      _syncBudget();
+    })
+    .catch(() => { _cliKinds = new Set(); });
 }
 
 /**
@@ -164,9 +199,9 @@ export function initForm(containerEl) {
  * Com ``repoId`` (aba de repositório escolhida no quadro), o repositório já vem
  * selecionado. Se o rascunho estava sem repositório ou com outro, vale o da aba e só
  * os padrões do repositório são trocados (branch, conexão, modelo, effort, tentativas,
- * checkpoint, lint e base cognitiva); título, descrição e anexos do rascunho ficam.
- * Se o rascunho já está com esse repositório, nada muda, para não perder ajustes
- * manuais nos padrões. O modo edição nunca é afetado. Sem nenhuma conexão (e já com
+ * teto de tokens, checkpoint, lint e base cognitiva); título, descrição e anexos do
+ * rascunho ficam. Se o rascunho já está com esse repositório, nada muda, para não perder
+ * ajustes manuais nos padrões. O modo edição nunca é afetado. Sem nenhuma conexão (e já com
  * repositório), o foco vai para o botão de cadastrar conexão.
  */
 export function openForm(repoId = null) {
@@ -213,6 +248,7 @@ export async function openEditForm(taskId, taskInput, onSaved) {
   _completing = Boolean(taskInput.issue && taskInput.needs_completion);
   _clearErrors();
   const settings = taskInput.settings || {};
+  const budget = Number(settings.token_budget) > 0 ? Number(settings.token_budget) : null;
   _writeValues({
     fTitle: taskInput.title ?? '',
     fDesc: taskInput.description ?? '',
@@ -222,6 +258,8 @@ export async function openEditForm(taskId, taskInput, onSaved) {
     fModel: taskInput.model ?? DEFAULT_MODEL,
     fEffort: taskInput.effort ?? 'medium',
     fRetries: String(settings.retry_max ?? 3),
+    fBudgetMode: budget ? 'set' : 'none',
+    fBudget: budget ? formatTokenInput(budget) : '',
     fCheckpoint: String(settings.checkpoint_enabled ?? true),
     fLint: String(settings.lint_enabled ?? true),
     fCogBase: taskInput.cognitive_base_url || '',
@@ -373,6 +411,7 @@ function _writeValues(values) {
     if (EXTENSIBLE_SELECTS.has(id)) _ensureOption(el, value);
     el.value = value;
   }
+  _syncBudget();
 }
 
 function _ensureOption(select, value) {
@@ -447,6 +486,7 @@ async function _applyRepoDefaults() {
   _ensureOption(_containerEl.querySelector('#fEffort'), effort);
   _containerEl.querySelector('#fEffort').value = effort;
   _containerEl.querySelector('#fRetries').value = String(repo.retry_max ?? 3);
+  _writeBudget(repo.token_budget);
   _containerEl.querySelector('#fCheckpoint').value = String(repo.checkpoint_enabled ?? true);
   _containerEl.querySelector('#fLint').value = String(repo.lint_enabled ?? true);
   _containerEl.querySelector('#fCogBase').value = repo.cognitive_base_url || '';
@@ -455,6 +495,46 @@ async function _applyRepoDefaults() {
   if (!_connectionsLoaded && !(await _loadConnections())) return;
   if (_containerEl.querySelector('#fRepo').value !== String(repo.id)) return;   // trocou no meio
   _applyRepoConnection(repo.connection_id);
+}
+
+// ── teto de tokens ──
+function _budgetMode() {
+  return _containerEl.querySelector('#fBudgetMode').value === 'set' ? 'set' : 'none';
+}
+
+/** Teto a enviar: o número digitado em "Definir teto" ou ``null`` (sem limite). */
+function _budgetValue() {
+  return _budgetMode() === 'set' ? parseTokenCount(_containerEl.querySelector('#fBudget').value) : null;
+}
+
+/** Preenche o teto (``null`` ou ausente = Sem limite). */
+function _writeBudget(limit) {
+  const has = Number(limit) > 0;
+  _containerEl.querySelector('#fBudgetMode').value = has ? 'set' : 'none';
+  _containerEl.querySelector('#fBudget').value = has ? formatTokenInput(limit) : '';
+  _syncBudget();
+}
+
+/**
+ * Mostra o campo Tokens só em "Definir teto" e a nota do CLI quando a conexão escolhida é de
+ * um tipo em modo CLI (lá o gasto só é conferido entre uma execução e outra).
+ */
+function _syncBudget() {
+  if (!_containerEl) return;
+  const mode = _containerEl.querySelector('#fBudgetMode');
+  if (mode.value !== 'set' && mode.value !== 'none') mode.value = 'none';
+  const set = mode.value === 'set';
+  _containerEl.querySelector('#fBudgetField').hidden = !set;
+  const conn = _connById(_connSelect().value);
+  _containerEl.querySelector('#fBudgetCliNote').hidden = !(set && conn && _cliKinds.has(conn.kind));
+  if (!set) _clearFieldError('fBudget');
+}
+
+/** Reescreve o número digitado com separador de milhar (só quando ele é válido). */
+function _reformatBudget() {
+  const input = _containerEl.querySelector('#fBudget');
+  const value = parseTokenCount(input.value);
+  if (value !== null) input.value = formatTokenInput(value);
 }
 
 // ── conexão ──
@@ -467,10 +547,11 @@ function _connById(id) {
   return _connections.find(c => String(c.id) === String(id)) || null;
 }
 
-/** Troca a conexão cujos modelos aparecem no campo Modelo. */
+/** Troca a conexão cujos modelos aparecem no campo Modelo (e a nota do teto no CLI). */
 function _setComboConnection(id, keepValue) {
   _comboConnId = id || null;
   _modelCombo.setConnection(_comboConnId, { keepValue });
+  _syncBudget();
 }
 
 /**
@@ -487,6 +568,7 @@ function _onConnectionChange() {
   _clearFieldError('fConn');
   _clearFieldError('fModel');
   _setComboConnection(_connSelect().value || null, false);
+  _syncBudget();
 }
 
 /**
@@ -520,6 +602,7 @@ async function _loadConnections() {
   const empty = _connections.length === 0;
   select.disabled = empty;
   _containerEl.querySelector('#fConnEmpty').hidden = !empty;
+  _syncBudget();
   return true;
 }
 
@@ -658,6 +741,7 @@ function resetForm() {
   _modelCombo.setValue('');
   _containerEl.querySelector('#fEffort').value = 'medium';
   _containerEl.querySelector('#fRetries').value = '3';
+  _writeBudget(null);
   _containerEl.querySelector('#fCheckpoint').value = 'true';
   _containerEl.querySelector('#fLint').value = 'true';
   _containerEl.querySelector('#fCogBase').value = '';
@@ -723,6 +807,11 @@ function validateForm() {
     _fieldError('fModel', MODEL_REQUIRED);
     valid = false;
   }
+  // Teto de tokens: em "Definir teto", um inteiro positivo (aceita separador de milhar).
+  if (_budgetMode() === 'set' && _budgetValue() === null) {
+    _fieldError('fBudget', BUDGET_INVALID);
+    valid = false;
+  }
   // Primeiro campo com erro; sem conexões o select fica desabilitado e o foco vai ao cadastro.
   const first = _containerEl.querySelector('.field.error');
   const target = first?.querySelector('input, textarea, select');
@@ -748,6 +837,7 @@ function collectFormData() {
       checkpoint_enabled: _containerEl.querySelector('#fCheckpoint').value === 'true',
       lint_enabled: _containerEl.querySelector('#fLint').value === 'true',
       retry_max: parseInt(_containerEl.querySelector('#fRetries').value, 10) || 3,
+      token_budget: _budgetValue(),
     },
   };
 }
@@ -805,6 +895,7 @@ async function submitForm() {
     // Erro de um campo (ex.: conexão removida no meio) aparece junto dele.
     if (e.field === 'connection_id') _fieldError('fConn', e.message);
     else if (e.field === 'model') _fieldError('fModel', e.message);
+    else if (e.field === 'token_budget' && _budgetMode() === 'set') _fieldError('fBudget', e.message);
     else _showFooterError(`Erro: ${e.message}`);
   } finally {
     btn.disabled = false;

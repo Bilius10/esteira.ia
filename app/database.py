@@ -35,6 +35,10 @@ cópia ``connection_name``/``connection_kind``), consultada com ``json_extract``
 ``migrate_initial_connection`` cria, uma única vez, a conexão inicial das instalações antigas
 e vincula a ela as tarefas e os repositórios existentes.
 
+Teto de tokens: o padrão de cada repositório fica em ``repos.token_budget`` (inteiro, NULL =
+sem limite), criada pela mesma migração aditiva e NULL nos repositórios já cadastrados. O
+teto de cada tarefa fica no ``task_input_json`` (``settings.token_budget``).
+
 A tabela ``meta`` (``key``/``value``, ``CREATE TABLE IF NOT EXISTS``) guarda marcas internas
 do banco. A marca ``INITIAL_CONNECTION_MARK`` registra que a migração da conexão inicial já foi
 decidida (criando a conexão ou não): ela é gravada na primeira subida com o schema novo e, a
@@ -87,6 +91,7 @@ _REPO_DEFAULTS: dict[str, Any] = {
     "cognitive_base_url": "",
     "sync_issues": False,
     "connection_id": None,
+    "token_budget": None,
 }
 _REPO_BOOL_FIELDS = ("checkpoint_enabled", "lint_enabled", "sync_issues")
 
@@ -212,7 +217,8 @@ def init_db(db_path: str | None = None) -> sqlite3.Connection:
     colunas da busca de issues (``repos.sync_issues``, ``repos.last_sync_at``,
     ``repos.last_sync_error`` e ``repo_issues.seen_hash``), a tabela ``connections``, a
     coluna ``connections.num_ctx`` (NULL nas conexões existentes), a coluna
-    ``repos.connection_id`` e a tabela ``meta`` sem perder dados. As marcas já gravadas em
+    ``repos.connection_id``, a coluna ``repos.token_budget`` (NULL = sem limite nos
+    repositórios existentes) e a tabela ``meta`` sem perder dados. As marcas já gravadas em
     ``meta`` são preservadas.
     """
     global _conn
@@ -241,6 +247,8 @@ def init_db(db_path: str | None = None) -> sqlite3.Connection:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_repos_connection ON repos(connection_id)")
             # Tamanho do contexto da conexão (NULL nas existentes e nos tipos sem contexto).
             _ensure_column(conn, "connections", "num_ctx", "INTEGER")
+            # Teto de tokens padrão das tarefas novas (NULL = sem limite nos já cadastrados).
+            _ensure_column(conn, "repos", "token_budget", "INTEGER")
         _conn = conn
     return conn
 
@@ -676,7 +684,8 @@ def create_repo(data: dict) -> dict:
     """Cadastra um repositório e devolve o registro gravado.
 
     ``data`` traz ``slug``, ``full_name`` e ``url``; os padrões ausentes usam os valores
-    de fábrica. Um slug repetido levanta ``sqlite3.IntegrityError``.
+    de fábrica (o teto de tokens ausente fica sem limite). Um slug repetido levanta
+    ``sqlite3.IntegrityError``.
     """
     conn = _get_conn()
     with _lock, conn:
@@ -830,7 +839,8 @@ def list_sync_repos() -> list[dict]:
 def update_repo_defaults(repo_id: int, data: dict) -> dict | None:
     """Atualiza só os padrões das tarefas; slug, url e full_name nunca mudam.
 
-    Devolve o registro atualizado, ou ``None`` se o id não existir.
+    Só as chaves presentes em ``data`` mudam (``token_budget`` presente e ``None`` grava
+    sem limite). Devolve o registro atualizado, ou ``None`` se o id não existir.
     """
     fields = [key for key in _REPO_DEFAULTS if key in data]
     sets = [f"{key} = ?" for key in fields] + ["updated_at = ?"]

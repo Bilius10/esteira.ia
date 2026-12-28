@@ -7,7 +7,9 @@ acesso ao repositório deste provedor) e o conteúdo montado pela etapa, e pode 
 repositório clonado executando comandos de leitura no shell. Quem aplica o resultado é a
 esteira. Como o repositório é conteúdo de terceiros, o CLI roda isolado:
 
-* ``--sandbox read-only``: os comandos rodam num sandbox somente leitura, sem rede;
+* ``--sandbox read-only``: os comandos rodam num sandbox somente leitura, sem rede. Ele impede
+  gravar e acessar a rede, mas não limita a leitura ao repositório: os comandos leem o que o
+  usuário do sistema consegue ler;
 * ``--ignore-user-config`` e ``--ignore-rules``: ignora ``~/.codex/config.toml`` e os
   arquivos ``.rules`` (o login continua valendo);
 * ``--ephemeral``: a sessão não é gravada em disco;
@@ -18,7 +20,8 @@ esteira. Como o repositório é conteúdo de terceiros, o CLI roda isolado:
 * nunca ``--trust``.
 
 O prompt vai pela entrada padrão (``-`` no fim dos argumentos) e as imagens anexadas pelo
-usuário (``AgentRequest.images``) vão com ``--image``. A execução do processo (leitura em
+usuário (``AgentRequest.images``) vão com ``--image``, sempre seguido de outra opção: ele
+aceita vários valores e tomaria o ``-`` do prompt como imagem. A execução do processo (leitura em
 tempo real, só o começo do stderr guardado e o encerramento no cancelamento: terminate, 5 s,
 kill) é a peça comum ``cli_process`` (``app/pipeline/llm/cli_process.py``), a mesma do
 ``claude_cli``.
@@ -128,15 +131,21 @@ def _write_instructions(text: str) -> Path:
 
 def _build_args(codex: str, model: str, effort: str, instructions: Path,
                 images: Sequence[Path]) -> list[str]:
-    """Argumentos do ``codex exec``, nesta ordem: isolamento, instruções, modelo, esforço,
-    imagens e ``-`` (prompt pela entrada padrão). Nunca ``--trust``.
+    """Argumentos do ``codex exec``, nesta ordem: imagens, isolamento, instruções, modelo,
+    esforço e ``-`` (prompt pela entrada padrão). Nunca ``--trust``.
+
+    As imagens vêm primeiro porque ``--image`` aceita vários valores seguidos: logo antes do
+    ``-``, ele o tomaria como mais uma imagem.
 
     O caminho das instruções vai entre aspas (``json.dumps``) para valer como string TOML no
     ``-c``. ``default`` (ou vazio) não manda ``--model``: vale o modelo padrão da conta. O
     esforço só vai quando é um dos valores aceitos.
     """
-    args = [
-        codex, "exec", "--json",
+    args = [codex, "exec"]
+    for image in images:
+        args += ["--image", str(image)]
+    args += [
+        "--json",
         "--sandbox", "read-only",
         "--ignore-user-config", "--ignore-rules", "--ephemeral", "--skip-git-repo-check",
         "-c", "project_doc_max_bytes=0",
@@ -146,8 +155,6 @@ def _build_args(codex: str, model: str, effort: str, instructions: Path,
         args += ["--model", model]
     if effort in _VALID_EFFORT:
         args += ["-c", f"model_reasoning_effort={effort}"]
-    for image in images:
-        args += ["--image", str(image)]
     args.append("-")
     return args
 
@@ -323,8 +330,9 @@ class CodexEventParser:
     """Acumula o estado da saída ``--json`` do Codex e traduz cada evento em ``Activity``.
 
     * ``last_message``: texto da última ``agent_message`` completa (a resposta);
-    * ``input_tokens`` e ``output_tokens``: soma de todos os ``turn.completed.usage``
-      (entrada + entrada em cache; saída + raciocínio);
+    * ``input_tokens`` e ``output_tokens``: soma de todos os ``turn.completed.usage``. A
+      entrada já inclui os tokens em cache (``cached_input_tokens``) e a saída já inclui os de
+      raciocínio (``reasoning_output_tokens``): somá-los de novo contaria em dobro;
     * ``failure``: mensagem do último ``turn.failed`` ou ``error``; ``turn_failed`` diz se
       houve ``turn.failed``. Um ``error`` sozinho não decide a falha: o CLI pode se recuperar
       e responder.
@@ -397,10 +405,8 @@ class CodexEventParser:
     def _add_usage(self, usage: Any) -> None:
         if not isinstance(usage, dict):
             return
-        self.input_tokens += (to_int(usage.get("input_tokens"))
-                              + to_int(usage.get("cached_input_tokens")))
-        self.output_tokens += (to_int(usage.get("output_tokens"))
-                               + to_int(usage.get("reasoning_output_tokens")))
+        self.input_tokens += to_int(usage.get("input_tokens"))
+        self.output_tokens += to_int(usage.get("output_tokens"))
 
 
 # ──────────────────────────── erros ────────────────────────────
@@ -469,6 +475,21 @@ def _existing_images(images: Sequence[Any]) -> list[Path]:
     return found
 
 
+def _without_comma(image: Path, temporary: list[Path]) -> Path:
+    """A própria imagem ou, se o caminho tem vírgula, uma cópia temporária sem ela.
+
+    ``--image`` separa os valores por vírgula, sem escape: "tela, v2.png" viraria dois arquivos
+    que não existem. A cópia entra em ``temporary``, que quem chama apaga no fim.
+    """
+    if "," not in str(image):
+        return image
+    fd, name = tempfile.mkstemp(prefix="esteira-codex-", suffix=image.suffix)
+    os.close(fd)
+    temporary.append(Path(name))
+    shutil.copyfile(image, name)
+    return Path(name)
+
+
 async def run_agent_async(request: AgentRequest,
                           on_activity: Optional[ActivityCallback] = None) -> AgentResult:
     """Invoca o Codex dentro do workspace e lê a saída ``--json`` em tempo real.
@@ -476,7 +497,8 @@ async def run_agent_async(request: AgentRequest,
     ``on_activity`` (opcional) recebe cada ``Activity`` assim que ela acontece; um erro no
     callback é ignorado e nunca derruba o agente. Cancelar a tarefa encerra o CLI
     (terminate, 5 s, kill). O arquivo temporário das instruções é apagado em todos os
-    caminhos: sucesso, erro, cancelamento e falha antes de o processo iniciar.
+    caminhos: sucesso, erro, cancelamento e falha antes de o processo iniciar. O mesmo vale
+    para as cópias temporárias de imagens (``_without_comma``).
     """
     workspace = request.workspace
     if workspace is None or not Path(workspace).is_dir():
@@ -502,10 +524,11 @@ async def run_agent_async(request: AgentRequest,
             except Exception:
                 pass
 
-    instructions: Optional[Path] = None
+    temporary: list[Path] = []
     try:
         instructions = _write_instructions(request.system_prompt + _REPOSITORY_ACCESS)
-        images = _existing_images(request.images)
+        temporary.append(instructions)
+        images = [_without_comma(image, temporary) for image in _existing_images(request.images)]
         args = _build_args(codex, request.model, request.effort, instructions, images)
         try:
             out = await run_process(args, env=cli_env(codex), cwd=str(workspace),
@@ -515,9 +538,9 @@ async def run_agent_async(request: AgentRequest,
             raise PermanentError(_NOT_INSTALLED) from None
         return _result(parser, out, request.model)
     finally:
-        if instructions is not None:
+        for path in temporary:
             with contextlib.suppress(OSError):
-                instructions.unlink()
+                path.unlink()
 
 
 # ──────────────────────────── teste da conexão e modelos ────────────────────────────

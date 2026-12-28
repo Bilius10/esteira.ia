@@ -144,16 +144,17 @@ def test_argumentos_de_isolamento_na_ordem_exata():
     images = [Path("/repo/.esteira/attachments/tela.png"), Path("/repo/.esteira/attachments/b.jpg")]
     args = codex_cli._build_args("/opt/bin/codex", "gpt-5-codex", "high", instructions, images)
     assert args == [
-        "/opt/bin/codex", "exec", "--json", "--sandbox", "read-only", "--ignore-user-config",
+        "/opt/bin/codex", "exec", "--image", str(images[0]), "--image", str(images[1]),
+        "--json", "--sandbox", "read-only", "--ignore-user-config",
         "--ignore-rules", "--ephemeral", "--skip-git-repo-check", "-c", "project_doc_max_bytes=0",
         "-c", "model_instructions_file=" + json.dumps(str(instructions)),
-        "--model", "gpt-5-codex", "-c", "model_reasoning_effort=high",
-        "--image", str(images[0]), "--image", str(images[1]), "-"]
+        "--model", "gpt-5-codex", "-c", "model_reasoning_effort=high", "-"]
     assert args[args.index("--sandbox") + 1] == "read-only"
     assert args[-1] == "-"
-    assert max(i for i, arg in enumerate(args) if arg == "--image") < args.index("-")
+    # --image aceita vários valores: depois de cada imagem tem de vir outra opção, nunca o "-".
+    assert all(args[i + 2].startswith("--") for i, arg in enumerate(args) if arg == "--image")
     assert "--trust" not in args
-    assert args[12].startswith('model_instructions_file="')       # string TOML entre aspas
+    assert args[16].startswith('model_instructions_file="')       # string TOML entre aspas
 
 
 @pytest.mark.parametrize("model, effort", [("default", "turbo"), ("", ""), ("default", "HIGH")])
@@ -174,13 +175,14 @@ def test_sucesso_de_ponta_a_ponta(monkeypatch, tmp_path, temp_dir):
         *command("c2", "rg -n foo app"),
         message("m1", "Vou ler o projeto"),
         message("m2", ANSWER),
+        # O cache faz parte da entrada e o raciocínio, da saída: não somam de novo.
         usage(input_tokens=10, cached_input_tokens=5, output_tokens=20, reasoning_output_tokens=7),
     ])
     seen = []
     result = run(make_request(repo), seen)
 
     assert result.text == ANSWER
-    assert (result.input_tokens, result.output_tokens) == (15, 27)
+    assert (result.input_tokens, result.output_tokens) == (10, 20)
     assert [a.value for a in kinds(seen, "read")] == ["app/main.py"]
     assert [(a.value, a.tool, a.path) for a in kinds(seen, "search")] == [("foo", "rg", "app")]
     assert [a.value for a in kinds(seen, "text")] == ["Vou ler o projeto"]
@@ -280,10 +282,10 @@ def test_parser_ignora_o_que_nao_e_dict():
 def test_parser_soma_tokens_entre_turnos_e_le_as_falhas():
     parser = codex_cli.CodexEventParser()
     parser.feed({"type": "turn.completed", "usage": {
-        "input_tokens": 1, "cached_input_tokens": 2, "output_tokens": 3,
+        "input_tokens": 5, "cached_input_tokens": 2, "output_tokens": 6,
         "reasoning_output_tokens": 4}})
     parser.feed({"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 20}})
-    assert (parser.input_tokens, parser.output_tokens) == (13, 27)
+    assert (parser.input_tokens, parser.output_tokens) == (15, 26)
     parser.feed({"type": "error", "message": "reconectando"})
     assert parser.failure == "reconectando" and parser.turn_failed is False
     parser.feed({"type": "turn.failed", "error": "falhou como texto"})
@@ -364,7 +366,7 @@ def test_turno_com_falha_cita_o_modelo_e_leva_os_tokens(monkeypatch, tmp_path):
     with pytest.raises(PermanentError) as err:
         run(make_request(repo, model="xyz"))
     assert "não reconhece o modelo 'xyz'" in str(err.value)
-    assert (err.value.input_tokens, err.value.output_tokens) == (5, 6)
+    assert (err.value.input_tokens, err.value.output_tokens) == (4, 6)
     args = argv(tmp_path)
     assert args[args.index("--model") + 1] == "xyz"
 
@@ -501,7 +503,19 @@ def test_so_as_imagens_que_existem_vao_com_image(monkeypatch, tmp_path):
     args = argv(tmp_path)
     images = [args[i + 1] for i, arg in enumerate(args) if arg == "--image"]
     assert images == [str(existing)]
-    assert args.index("--image") < args.index("-")
+    assert args[args.index("--image") + 2] == "--json" and args[-1] == "-"
+
+
+def test_imagem_com_virgula_vai_por_copia_apagada_no_fim(monkeypatch, tmp_path, temp_dir):
+    repo = fake_codex(monkeypatch, tmp_path, [message("m1", ANSWER),
+                                              usage(input_tokens=1, output_tokens=1)])
+    image = repo / "tela, v2.png"
+    image.write_bytes(b"\x89PNG")
+    assert run(make_request(repo, images=(image,))).text == ANSWER
+    args = argv(tmp_path)
+    sent = args[args.index("--image") + 1]
+    assert "," not in sent and sent.endswith(".png")
+    assert not Path(sent).exists() and leftovers(temp_dir) == [] and image.exists()
 
 
 # ── teste da conexão ──

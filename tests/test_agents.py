@@ -15,6 +15,8 @@ from app.pipeline.agents import prompting
 from app.pipeline.engine import PipelineEngine
 from app.pipeline.llm import activity as llm_activity
 from app.pipeline.llm import claude_cli
+from app.pipeline.llm import registry
+from app.pipeline.llm.base import Activity, AgentResult, Provider
 from app.pipeline.llm.errors import PermanentError, RateLimitError
 from app.pipeline.steps import step06_coder
 from tests.conftest import coder_answer, make_ctx, planner_answer, reviewer_answer
@@ -406,6 +408,15 @@ def test_cancelar_encerra_o_cli(monkeypatch, tmp_path):
     asyncio.run(main())
 
 
+def test_stop_process_em_processo_ja_encerrado_nao_falha():
+    async def main():
+        proc = await asyncio.create_subprocess_exec(sys.executable, "-c", "pass")
+        await proc.wait()
+        await claude_cli._stop_process(proc)
+        return proc.returncode
+    assert asyncio.run(main()) == 0
+
+
 def test_callback_com_erro_nao_derruba_o_agente(monkeypatch, tmp_path):
     repo = fake_cli(monkeypatch, tmp_path, [
         assistant(tool("Read", file_path="app/x.py")),
@@ -504,6 +515,82 @@ def test_answer_tracker_caminho_partido_entre_deltas_sai_uma_vez():
     assert tracker.generating
     short = llm_activity.AnswerTracker().whole("Vou   ler")
     assert [(a.kind, a.value) for a in short] == [("text", "Vou ler")]
+
+
+# ── comandos executados pelo agente (provedores que executam comandos) ──
+def _reporter(tmp_path):
+    ctx = make_ctx()
+    ctx.workspace = tmp_path
+    reporter = prompting.ActivityReporter(ctx, "s7", idle_warn_s=0)
+    return reporter, ctx.run.step("s7")
+
+
+def _running(step):
+    return [line.msg for line in step.logs if line.msg.startswith("Executando")]
+
+
+def test_reporter_registra_comando_com_escape(tmp_path):
+    reporter, step = _reporter(tmp_path)
+    reporter.on_activity(Activity("command", "npm test <script>&x"))
+    (line,) = _running(step)
+    assert "&lt;script&gt;&amp;x" in line and "<script>" not in line
+
+
+def test_reporter_corta_comando_longo_e_ignora_vazio(tmp_path):
+    reporter, step = _reporter(tmp_path)
+    reporter.on_activity(Activity("command", ""))
+    reporter.on_activity(Activity("command", "   "))
+    assert _running(step) == []
+    reporter.on_activity(Activity("command", "y" * 200))
+    (line,) = _running(step)
+    assert "y" * 120 + "…" in line and "y" * 121 not in line
+
+
+def test_comando_descarrega_as_leituras_pendentes_antes(tmp_path):
+    reporter, step = _reporter(tmp_path)
+    reporter.on_activity(Activity("read", str(tmp_path / "app" / "a.py")))
+    assert not any(line.msg.startswith("Lendo") for line in step.logs)
+    reporter.on_activity(Activity("command", "npm test"))
+    msgs = [line.msg for line in step.logs]
+    reading = next(i for i, m in enumerate(msgs) if m.startswith("Lendo"))
+    running = next(i for i, m in enumerate(msgs) if m.startswith("Executando"))
+    assert reading < running and "a.py" in msgs[reading]
+
+
+# ── imagens anexadas até o provedor ──
+class _RequestRecorder(Provider):
+    """Provedor gravador: guarda cada pedido e responde um JSON válido."""
+
+    kind = "claude_cli"
+
+    def __init__(self):
+        self.requests = []
+
+    async def run(self, request, on_activity=None):
+        self.requests.append(request)
+        return AgentResult('{"a": 1}', 1, 2)
+
+
+def test_call_agent_passa_so_as_imagens_anexadas_que_existem(monkeypatch, tmp_path):
+    recorder = _RequestRecorder()
+    monkeypatch.setitem(registry._PROVIDERS, "claude_cli", recorder)
+    ctx = make_ctx()
+    ctx.task_input = ctx.task_input.model_copy(
+        update={"attachments": ["tela.png", "nota.md", "falta.jpg"]})
+    workspace = tmp_path / "repo"
+    folder = workspace / ".esteira" / "attachments"
+    folder.mkdir(parents=True)
+    (folder / "tela.png").write_bytes(b"\x89PNG")
+    (folder / "nota.md").write_text("nota", encoding="utf-8")
+    (folder / "plantada.png").write_bytes(b"\x89PNG")     # veio do repositório, não é anexo
+    ctx.workspace = workspace
+    assert asyncio.run(prompting.call_agent(ctx, "s7", "coder", "p")) == {"a": 1}
+    (request,) = recorder.requests
+    assert request.images == (folder / "tela.png",)
+
+    ctx.workspace = None
+    assert asyncio.run(prompting.call_agent(ctx, "s7", "coder", "p")) == {"a": 1}
+    assert recorder.requests[-1].images == ()
 
 
 # ── JSON da resposta ──

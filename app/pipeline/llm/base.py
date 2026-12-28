@@ -48,7 +48,9 @@ class Activity:
       não informou);
     * ``text``: mensagem curta do agente, com espaços colapsados e truncada;
     * ``generating``: o agente começou a escrever a resposta final;
-    * ``file``: ``value`` = caminho de um arquivo que aparece na resposta.
+    * ``file``: ``value`` = caminho de um arquivo que aparece na resposta;
+    * ``command``: ``value`` = comando de shell executado pelo agente, já encurtado (só nos
+      provedores que executam comandos, ex.: ``codex_cli``).
     """
 
     kind: str
@@ -268,6 +270,11 @@ class AgentRequest:
     ``before_call`` (opcional, fora da comparação e do repr) é aguardado antes de cada
     chamada ao modelo. É a porta do teto de tokens: pode esperar a decisão do usuário ou
     lançar uma exceção (ex.: a tarefa foi parada), que sobe sem nenhuma nova chamada.
+
+    ``images`` (opcional, fora da comparação e do repr) traz os caminhos absolutos das imagens
+    anexadas pelo usuário, já copiadas para o workspace. A lista vem dos anexos da tarefa,
+    nunca de uma varredura do repositório clonado. Só os provedores que anexam imagem ao
+    pedido (ex.: ``codex_cli``) a usam; os demais a ignoram.
     """
 
     model: str
@@ -287,6 +294,7 @@ class AgentRequest:
         default=None, compare=False, repr=False)
     before_call: Optional[Callable[[], Awaitable[None]]] = field(
         default=None, compare=False, repr=False)
+    images: tuple[Path, ...] = field(default=(), compare=False, repr=False)
 
 
 # ──────────────────────────── conexões ────────────────────────────

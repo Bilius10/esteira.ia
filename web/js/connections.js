@@ -6,6 +6,9 @@
  *   sozinho, e um modo só é mostrado se houver tipo registrado para ele. Os campos do tipo
  *   (chave, endereço e tamanho do contexto) e os padrões (``default_base_url`` e
  *   ``default_num_ctx``) também vêm de lá, sem constantes fixas aqui.
+ * * A observação do programa CLI (``cli_note``, ex.: o Codex lê o repositório executando
+ *   comandos em um ambiente isolado) também vem de /kinds e entra só por ``textContent``,
+ *   entre os passos do CLI e a linha de teste.
  * * Modo Ollama (``uses_context``): cadastro sem chave, com endereço e "Tamanho do contexto
  *   (tokens)" preenchidos com os padrões; a nota diz que o código não sai da máquina. A lista
  *   mostra ``endereço · contexto de N`` e o teste ok mostra a mensagem do servidor.
@@ -116,6 +119,7 @@ export function initConnections(containerEl, { onChanged } = {}) {
               <p class="field-hint" id="cNumCtxHint">Quanto o modelo consegue ler de uma vez. Mais contexto usa mais memória; se ficar lento, diminua.</p>
             </div>
             <ol class="steps-cli" id="cSteps" hidden></ol>
+            <p class="note" id="cCliNote" hidden></p>
             <div class="test-row">
               <button type="button" class="action-btn" id="cTest">${TEST_LABEL}</button>
               <span class="conn-state" id="cState" role="status"></span>
@@ -311,6 +315,7 @@ function _fallbackMeta(conn) {
     uses_base_url: Boolean(conn.base_url),
     install_command: '',
     login_command: '',
+    cli_note: '',
     uses_context: Boolean(conn.num_ctx),
     default_base_url: '',
     default_num_ctx: null,
@@ -473,6 +478,8 @@ function _resetForm() {
   _el('cBaseUrlField').hidden = true;
   _el('cNumCtxField').hidden = true;
   _el('cSteps').hidden = true;
+  _el('cCliNote').textContent = '';
+  _el('cCliNote').hidden = true;
   _el('cNote').hidden = true;
   _el('cEditNote').hidden = true;
 }
@@ -536,12 +543,18 @@ function _stepItem(text, command) {
   return item;
 }
 
-/** Passos do CLI: instalar e entrar só aparecem quando o comando existe. */
+/**
+ * Passos do CLI: instalar e entrar só aparecem quando o comando existe. Depois dos passos vem
+ * a observação do programa (``cli_note``), sempre por ``textContent``, porque vem do servidor.
+ */
 function _renderCliSteps(meta) {
   const list = _el('cSteps');
+  const noteEl = _el('cCliNote');
   if (!meta || meta.mode !== 'cli') {
     list.replaceChildren();
     list.hidden = true;
+    noteEl.textContent = '';
+    noteEl.hidden = true;
     return;
   }
   const items = [];
@@ -557,6 +570,9 @@ function _renderCliSteps(meta) {
   items.push(_stepItem(`${n}. Volte aqui e teste a conexão.`, ''));
   list.replaceChildren(...items);
   list.hidden = false;
+  const note = meta && meta.mode === 'cli' ? (meta.cli_note || '') : '';
+  noteEl.textContent = note;
+  noteEl.hidden = !note;
 }
 
 async function _copy(text, codeEl) {

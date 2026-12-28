@@ -3,10 +3,12 @@
 ``CONNECTION_KINDS`` lista os tipos de conexão previstos, com o rótulo, o modo (``cli``,
 ``api`` ou ``local``), se usam chave (``uses_key``), se usam endereço (``uses_base_url``) e
 se usam tamanho de contexto (``uses_context``). Os tipos CLI trazem também os comandos de
-instalação e de login mostrados na tela; os que usam contexto trazem o endereço padrão
-(``default_base_url``) e o contexto padrão (``default_num_ctx``). Só os que têm provedor em
-``_PROVIDERS`` podem ser cadastrados (``available_kinds`` e ``is_available``); os disponíveis
-são ``claude_cli`` (o padrão), ``anthropic_api``, ``openai_api``, ``gemini_api`` e ``ollama``.
+instalação e de login mostrados na tela e, quando há, uma observação sobre o programa
+(``cli_note``, ex.: o Codex lê o repositório executando comandos num ambiente isolado); os
+que usam contexto trazem o endereço padrão (``default_base_url``) e o contexto padrão
+(``default_num_ctx``). Só os que têm provedor em ``_PROVIDERS`` podem ser cadastrados
+(``available_kinds`` e ``is_available``); os disponíveis são ``claude_cli`` (o padrão),
+``codex_cli``, ``anthropic_api``, ``openai_api``, ``gemini_api`` e ``ollama``.
 ``available_kinds`` devolve esses metadados para a interface montar os modos e o formulário
 sozinha: um provedor novo aparece sem mudar a tela. Um tipo desconhecido em ``get_provider``
 gera um erro definitivo (não repetido pelo retry) com a lista dos tipos disponíveis.
@@ -19,6 +21,7 @@ from __future__ import annotations
 from app.pipeline.llm.anthropic_api import AnthropicApiProvider
 from app.pipeline.llm.base import Provider
 from app.pipeline.llm.claude_cli import ClaudeCliProvider
+from app.pipeline.llm.codex_cli import CodexCliProvider
 from app.pipeline.llm.errors import PermanentError
 from app.pipeline.llm.gemini_api import GeminiApiProvider
 from app.pipeline.llm.ollama import DEFAULT_BASE_URL, DEFAULT_NUM_CTX, OllamaProvider
@@ -29,14 +32,18 @@ DEFAULT_CONNECTION = "claude_cli"
 # Tipos de conexão previstos. Os que ainda não têm provedor ficam só previstos.
 # mode: 'cli' (programa oficial com a assinatura), 'api' (chave paga por uso) ou 'local'.
 # O login do CLI usa 'claude auth login' (o CLI atual não tem 'claude login'), o mesmo comando
-# citado nas mensagens de claude_cli.py.
+# citado nas mensagens de claude_cli.py. O do Codex é 'codex login', o mesmo de codex_cli.py.
+# cli_note é a observação do programa CLI mostrada na tela, entre os passos e o teste.
 CONNECTION_KINDS: dict[str, dict] = {
     "claude_cli": {"label": "Claude (CLI)", "uses_base_url": False, "mode": "cli",
                    "uses_key": False,
                    "install_command": "npm install -g @anthropic-ai/claude-code",
                    "login_command": "claude auth login"},
     "codex_cli": {"label": "Codex (CLI)", "uses_base_url": False, "mode": "cli",
-                  "uses_key": False, "install_command": "", "login_command": ""},
+                  "uses_key": False, "install_command": "npm install -g @openai/codex",
+                  "login_command": "codex login",
+                  "cli_note": "O Codex lê o repositório executando comandos em um ambiente "
+                              "isolado, somente leitura."},
     "anthropic_api": {"label": "Anthropic (API)", "uses_base_url": False, "mode": "api",
                       "uses_key": True},
     "openai_api": {"label": "OpenAI (API)", "uses_base_url": False, "mode": "api",
@@ -55,6 +62,7 @@ TESTED_MODELS: frozenset[str] = frozenset()
 # Tipo de conexão -> provedor. Fica no nível do módulo para os testes trocarem a instância.
 _PROVIDERS: dict[str, Provider] = {
     "claude_cli": ClaudeCliProvider(),
+    "codex_cli": CodexCliProvider(),
     "anthropic_api": AnthropicApiProvider(),
     "openai_api": OpenAIApiProvider(),
     "gemini_api": GeminiApiProvider(),
@@ -81,9 +89,9 @@ def available_kinds() -> list[dict]:
     """Tipos que podem ser cadastrados, na ordem prevista.
 
     Cada item traz ``{kind, label, mode, uses_base_url, uses_key, install_command,
-    login_command, uses_context, default_base_url, default_num_ctx}``; os comandos e o
-    endereço padrão vêm como texto vazio e o contexto padrão como ``None`` quando não se
-    aplicam. Os tipos sem provedor não aparecem.
+    login_command, cli_note, uses_context, default_base_url, default_num_ctx}``; os comandos,
+    a observação do CLI (``cli_note``) e o endereço padrão vêm como texto vazio e o contexto
+    padrão como ``None`` quando não se aplicam. Os tipos sem provedor não aparecem.
     """
     return [
         {
@@ -94,6 +102,7 @@ def available_kinds() -> list[dict]:
             "uses_key": bool(meta.get("uses_key")),
             "install_command": meta.get("install_command", ""),
             "login_command": meta.get("login_command", ""),
+            "cli_note": meta.get("cli_note", ""),
             "uses_context": bool(meta.get("uses_context")),
             "default_base_url": meta.get("default_base_url", ""),
             "default_num_ctx": meta.get("default_num_ctx"),

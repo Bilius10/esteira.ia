@@ -19,7 +19,14 @@ from app.pipeline.llm import loop as loop_mod
 from app.pipeline.llm import ollama, registry, tools
 from app.pipeline.llm import transport as transport_mod
 from app.pipeline.llm.base import AgentRequest, ConnectionConfig, ConnectionTestResult, ModelInfo
-from app.pipeline.llm.errors import ContextFullError, PermanentError, RateLimitError, TransientError
+from app.pipeline.llm.errors import (
+    HINT_RATE_LIMIT,
+    HINT_TRANSIENT,
+    ContextFullError,
+    PermanentError,
+    RateLimitError,
+    TransientError,
+)
 from app.pipeline.llm.transport import HttpStatusError
 
 MODEL = 'llama-teste:latest'
@@ -356,7 +363,10 @@ def test_normaliza_o_endereco(url, expected):
 def test_mensagem_de_ollama_fora_do_ar():
     url = 'http://h:1'
     message = ollama.not_running_message(url)
-    assert message == 'O Ollama não está rodando em http://h:1. Inicie o Ollama e tente de novo.'
+    assert message == ('O Ollama não está rodando em http://h:1. Inicie o Ollama (ollama serve ou '
+                       'o aplicativo) e teste de novo; se ele roda em outro endereço, corrija o '
+                       'endereço da conexão.')
+    assert 'ollama serve' in message and 'corrija o endereço da conexão' in message
     err = ollama.OllamaNotRunningError(url)
     assert isinstance(err, TransientError) and err.retryable is True
     assert str(err) == message
@@ -383,6 +393,33 @@ def test_classifica_os_erros_http(status, headers, kind):
         assert MODEL in str(err) and 'não foi encontrado' in str(err)
 
 
+def test_404_com_modelo_pede_ollama_pull():
+    err = ollama.classify_http_error(
+        HttpStatusError(404, {}, '{"error": "model \'x\' not found"}'), model=MODEL,
+        url='http://h:1')
+    message = str(err)
+    assert message.startswith(f'o modelo {MODEL} não foi encontrado no Ollama em http://h:1')
+    assert message.endswith(f'Baixe com ollama pull {MODEL} ou escolha outro modelo da lista.')
+    assert '..' not in message
+
+
+@pytest.mark.parametrize('status, headers, hint', [
+    (429, {'retry-after': '2'}, HINT_RATE_LIMIT),
+    (500, {}, HINT_TRANSIENT),
+    (503, {}, HINT_TRANSIENT),
+    (400, {}, ollama._HINT_MODEL),
+    (404, {}, ollama._HINT_MODEL),
+])
+def test_erros_http_terminam_com_o_que_fazer(status, headers, hint):
+    model = MODEL if status != 404 else ''
+    err = ollama.classify_http_error(HttpStatusError(status, headers, '{"error": "falhou"}'),
+                                     model=model, url='http://h:1')
+    assert str(err).endswith(hint) and str(err).count(hint) == 1
+    assert 'falhou' in str(err)
+    if status == 429:
+        assert err.retry_after == 2.0
+
+
 def test_classifica_o_erro_no_meio_do_stream():
     permanent = ollama.classify_stream_error('model not found')
     assert isinstance(permanent, PermanentError)
@@ -390,6 +427,18 @@ def test_classifica_o_erro_no_meio_do_stream():
     assert isinstance(transient, TransientError)
     for err in (permanent, transient):
         assert 'no meio da resposta' in str(err)
+
+
+def test_erro_no_meio_do_stream_termina_com_o_que_fazer():
+    assert str(ollama.classify_stream_error('model not found')).endswith(ollama._HINT_MODEL)
+    assert str(ollama.classify_stream_error('erro interno')).endswith(HINT_TRANSIENT)
+
+
+def test_stream_cortado_avisa_que_a_esteira_repete():
+    with pytest.raises(TransientError) as raised:
+        ollama._StreamState().finish()
+    assert str(raised.value) == ollama._STREAM_CUT
+    assert 'tenta de novo sozinha' in str(raised.value)
 
 
 # ──────────────────────────── transporte ────────────────────────────
@@ -474,6 +523,7 @@ def test_ollama_fora_do_ar(ws, monkeypatch):
         run(make_request(ws, url))
     assert isinstance(raised.value, ollama.OllamaNotRunningError)
     assert url in str(raised.value)
+    assert 'ollama serve' in str(raised.value)
 
 
 # ──────────────────────────── execução ────────────────────────────
@@ -595,9 +645,10 @@ def test_erro_passageiro_no_meio_do_stream_repete(fake, ws):
 
 def test_erro_definitivo_no_meio_do_stream_nao_repete(fake, ws):
     fake.chats = [ndjson_response({'error': 'model not found'}), answer_response('pronto')]
-    with pytest.raises(PermanentError):
+    with pytest.raises(PermanentError) as raised:
         run(make_request(ws, fake.url))
     assert len(fake.posts(CHAT)) == 1
+    assert str(raised.value).endswith(ollama._HINT_MODEL)
 
 
 def test_stream_sem_fim_repete(fake, ws):
@@ -622,6 +673,7 @@ def test_modelo_nao_encontrado_no_chat_e_definitivo(fake, ws):
     with pytest.raises(PermanentError) as raised:
         run(make_request(ws, fake.url))
     assert MODEL in str(raised.value)
+    assert f'ollama pull {MODEL}' in str(raised.value)
     assert not isinstance(raised.value, ContextFullError)
     assert len(fake.posts(CHAT)) == 1
 
@@ -641,6 +693,7 @@ def test_modelo_nao_instalado_para_antes_do_chat(fake, ws):
     with pytest.raises(PermanentError) as raised:
         run(make_request(ws, fake.url))
     assert 'não está instalado' in str(raised.value) and MODEL in str(raised.value)
+    assert str(raised.value).endswith(f'Baixe com ollama pull {MODEL} ou escolha outro modelo.')
     assert fake.posts(CHAT) == []
 
 
@@ -665,6 +718,7 @@ def test_prompt_maior_que_o_contexto_para_antes_do_chat(fake, ws):
     assert 'contexto' in message
     assert f'cerca de {estimated} tokens' in message
     assert 'é de 2048 tokens' in message
+    assert 'Aumente o tamanho do contexto da conexão' in message
     assert fake.posts(CHAT) == []
 
 

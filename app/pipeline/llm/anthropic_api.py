@@ -15,7 +15,9 @@
   log do servidor e, por ``request.on_warning``, ao log da etapa, uma vez por execução;
 * ``classify_http_error``/``classify_stream_error``: traduzem as falhas da API para os tipos
   de ``errors.py``, com limite temporário (``RateLimitError``) e falta de saldo
-  (``NoCreditError``) sempre separados.
+  (``NoCreditError``) sempre separados. Cada mensagem termina com a dica de ação da classe
+  (``add_hint(default_hint(erro))``): colar a chave de novo, adicionar saldo, esperar o
+  limite, aguardar a nova tentativa ou trocar o modelo.
 
 A chave nunca vai para log nem para mensagem de erro: o transporte limpa os corpos.
 """
@@ -60,6 +62,7 @@ from app.pipeline.llm.errors import (
     ProviderError,
     RateLimitError,
     TransientError,
+    default_hint,
 )
 from app.pipeline.llm.loop import LoopProvider
 from app.pipeline.llm.transport import HttpStatusError, HttpTransport
@@ -90,7 +93,8 @@ _UNSUPPORTED_FILE_NOTE = "[arquivo não enviado: o modelo não aceita este tipo 
 _NO_KEY = "a conexão da tarefa não tem chave de API: cadastre a chave na conexão"
 _NO_KEY_CONNECTION = "a conexão não tem chave de API: cadastre a chave na conexão"
 _NO_KEY_TEST = "Informe a chave de API da conexão."
-_STREAM_CUT = "o stream do provedor terminou antes do fim da resposta"
+_STREAM_CUT = ("o stream do provedor terminou antes do fim da resposta; a esteira tenta de novo "
+               "sozinha")
 
 _TRANSIENT_STREAM_TYPES = ("overloaded_error", "api_error", "timeout_error")
 _AUTH_STREAM_TYPES = ("authentication_error", "permission_error")
@@ -300,6 +304,14 @@ def _describe(prefix: str, error_type: str, message: str) -> str:
     return text
 
 
+def _hinted(error: ProviderError) -> ProviderError:
+    """``error`` com a dica de ação da classe no fim da mensagem (``default_hint``).
+
+    Só troca o texto: ``retryable``, ``retry_after`` e os tokens ficam como estão.
+    """
+    return error.add_hint(default_hint(error))
+
+
 def classify_http_error(err: HttpStatusError) -> ProviderError:
     """Traduz uma resposta HTTP de erro da API para o tipo de ``errors.py``.
 
@@ -312,7 +324,10 @@ def classify_http_error(err: HttpStatusError) -> ProviderError:
     * os outros status: ``PermanentError``.
 
     Com ``x-should-retry: false``, a instância fica com ``retryable = False``. O corpo pode
-    não ser JSON (vira a mensagem, cortada) e já chega limpo pelo transporte.
+    não ser JSON (vira a mensagem, cortada) e já chega limpo pelo transporte. A mensagem
+    começa com ``a API da Anthropic respondeu HTTP N`` e termina com a dica de ação da
+    classe (``HINT_API_KEY``, ``HINT_NO_CREDIT``, ``HINT_RATE_LIMIT``, ``HINT_TRANSIENT`` ou
+    ``HINT_REQUEST``).
     """
     status = err.status
     body = err.body or ""
@@ -345,7 +360,7 @@ def classify_http_error(err: HttpStatusError) -> ProviderError:
         error = PermanentError(text)
     if (err.headers or {}).get("x-should-retry", "").strip().lower() == "false":
         error.retryable = False
-    return error
+    return _hinted(error)
 
 
 def classify_stream_error(payload: Any) -> ProviderError:
@@ -356,24 +371,28 @@ def classify_stream_error(payload: Any) -> ProviderError:
     billing_error: ``NoCreditError``; authentication_error/permission_error: ``AuthError``;
     invalid_request_error: ``PermanentError``, ou ``NoCreditError`` quando cita o limite de
     gasto ou a falta de saldo (``Your credit balance is too low...``); tipo desconhecido:
-    ``TransientError``.
+    ``TransientError``. A mensagem termina com a dica de ação da classe.
     """
     error_type, message, code = _error_parts(payload)
     text = _describe("a API da Anthropic falhou no meio da resposta", error_type, message)
+    error: ProviderError
     if error_type in _TRANSIENT_STREAM_TYPES:
-        return TransientError(text)
-    if error_type == "rate_limit_error":
+        error = TransientError(text)
+    elif error_type == "rate_limit_error":
         if code == _SPEND_LIMIT_CODE:
-            return NoCreditError(text)
-        return RateLimitError(text, retry_after=None)
-    if error_type == "billing_error":
-        return NoCreditError(text)
-    if error_type in _AUTH_STREAM_TYPES:
-        return AuthError(text)
-    if error_type == "invalid_request_error":
+            error = NoCreditError(text)
+        else:
+            error = RateLimitError(text, retry_after=None)
+    elif error_type == "billing_error":
+        error = NoCreditError(text)
+    elif error_type in _AUTH_STREAM_TYPES:
+        error = AuthError(text)
+    elif error_type == "invalid_request_error":
         no_credit = _mentions_spend_limit(message) or _mentions_no_credit(message)
-        return NoCreditError(text) if no_credit else PermanentError(text)
-    return TransientError(text)
+        error = NoCreditError(text) if no_credit else PermanentError(text)
+    else:
+        error = TransientError(text)
+    return _hinted(error)
 
 
 # ──────────────────────────── stream ────────────────────────────

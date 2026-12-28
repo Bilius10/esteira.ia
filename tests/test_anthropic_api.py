@@ -42,6 +42,11 @@ from app.pipeline.llm.base import (
     UserMessage,
 )
 from app.pipeline.llm.errors import (
+    HINT_API_KEY,
+    HINT_NO_CREDIT,
+    HINT_RATE_LIMIT,
+    HINT_REQUEST,
+    HINT_TRANSIENT,
     AuthError,
     ContextFullError,
     NoCreditError,
@@ -555,13 +560,15 @@ def test_chave_recusada_e_auth_error(api, ws, caplog, status, error_type):
     api.messages.append(api_error(status, error_type, f"invalid x-api-key: {KEY}"))
     err = run_error(make_request(ws), AuthError, caplog)
     assert str(status) in str(err) and error_type in str(err)
+    assert str(err).endswith(HINT_API_KEY)
     assert len(api.posts()) == 1
 
 
 def test_402_e_sem_saldo(api, ws, caplog):
     caplog.set_level(logging.DEBUG)
     api.messages.append(api_error(402, "billing_error", "Your credit balance is too low"))
-    run_error(make_request(ws), NoCreditError, caplog)
+    err = run_error(make_request(ws), NoCreditError, caplog)
+    assert str(err).endswith(HINT_NO_CREDIT)
     assert len(api.posts()) == 1
 
 
@@ -586,6 +593,7 @@ def test_sem_saldo_no_meio_do_stream_conta_os_tokens(api, ws, caplog):
     request = make_request(ws, on_retry=lambda a, m, w: retries.append((a, m, w)))
     err = run_error(request, NoCreditError, caplog)
     assert err.input_tokens >= 30
+    assert str(err).endswith(HINT_NO_CREDIT)
     assert retries == [] and len(api.posts()) == 1
 
 
@@ -622,6 +630,7 @@ def test_529_repete_ate_o_maximo(api, ws, caplog):
     request = make_request(ws, on_retry=lambda a, m, w: retries.append((a, m, w)))
     err = run_error(request, TransientError, caplog)
     assert err.retryable is True
+    assert str(err).endswith(HINT_TRANSIENT)
     assert retries == [(1, 3, 0), (2, 3, 0)] and len(api.posts()) == 3
 
 
@@ -642,6 +651,7 @@ def test_400_de_limite_de_gasto_e_outro_400(api, ws, caplog):
     api.messages.append(api_error(400, "invalid_request_error", "max_tokens: muito grande"))
     err = run_error(make_request(ws), PermanentError, caplog)
     assert not isinstance(err, NoCreditError)
+    assert str(err).endswith(HINT_REQUEST)
     assert len(api.posts()) == 2
 
 
@@ -684,7 +694,8 @@ def test_chave_editada_a_mao_nao_vaza_no_log_da_tarefa(api, ws, caplog):
     assert api.requests == []
 
     result = asyncio.run(connections.test(connection["id"]))
-    assert result["ok"] is False and result["message"] == "Chave inválida ou sem login."
+    assert result["ok"] is False and result["message"] == connections._REASON_AUTH_API
+    assert "cole a chave de novo" in result["message"]
     assert api.requests == []
     assert SECRET not in caplog.text
 
@@ -734,6 +745,8 @@ def test_stream_que_termina_sem_motivo_e_falha_passageira_com_os_tokens(api):
     with pytest.raises(TransientError) as err:
         collect_client(new_client())
     assert "terminou antes do fim" in str(err.value)
+    assert "a esteira tenta de novo sozinha" in str(err.value)
+    assert str(err.value) == anthropic_api._STREAM_CUT
     assert (err.value.input_tokens, err.value.output_tokens) == (7, 2)
 
 
@@ -806,7 +819,9 @@ def test_test_connection_com_chave_recusada(api, caplog):
     with pytest.raises(AuthError) as err:
         asyncio.run(anthropic_api.AnthropicApiProvider().test_connection(
             ConnectionConfig("anthropic_api", api_key=KEY)))
-    assert connections.reason_for(err.value) == "Chave inválida ou sem login."
+    assert connections.reason_for(err.value) == connections._REASON_AUTH
+    assert connections.reason_for(err.value, "anthropic_api") == connections._REASON_AUTH_API
+    assert str(err.value).endswith(HINT_API_KEY)
     assert_no_key(err.value, caplog)
     assert api.posts() == []
 
@@ -1107,6 +1122,7 @@ def test_retry_after_do_429(header, expected):
 def test_x_should_retry_false_vale_so_para_a_instancia():
     err = anthropic_api.classify_http_error(_status_error(503, headers={"x-should-retry": "false"}))
     assert isinstance(err, TransientError) and err.retryable is False
+    assert str(err).endswith(HINT_TRANSIENT)
     assert TransientError.retryable is True
     assert anthropic_api.classify_http_error(_status_error(503)).retryable is True
 
@@ -1115,7 +1131,8 @@ def test_corpo_que_nao_e_json_e_mensagem_longa():
     err = anthropic_api.classify_http_error(HttpStatusError(503, {}, "<html>fora do ar</html>"))
     assert isinstance(err, TransientError) and "fora do ar" in str(err)
     long_message = anthropic_api.classify_http_error(_status_error(400, message="x" * 5000))
-    assert len(str(long_message)) < 400
+    assert len(str(long_message)) < 400 + len(HINT_REQUEST) + 2
+    assert str(long_message).endswith(HINT_REQUEST)
 
 
 @pytest.mark.parametrize("error_type, message, code, kind", [
@@ -1142,6 +1159,61 @@ def test_classifica_o_erro_no_meio_do_stream(error_type, message, code, kind):
     if kind is RateLimitError:
         assert err.retry_after is None
     assert isinstance(anthropic_api.classify_stream_error(None), TransientError)
+
+
+# ── dica de ação no fim de cada erro ──
+@pytest.mark.parametrize("status, error_type, headers, kind, hint", [
+    (401, "authentication_error", {}, AuthError, HINT_API_KEY),
+    (402, "billing_error", {}, NoCreditError, HINT_NO_CREDIT),
+    (429, "rate_limit_error", {"retry-after": "7"}, RateLimitError, HINT_RATE_LIMIT),
+    (529, "overloaded_error", {}, TransientError, HINT_TRANSIENT),
+    (404, "not_found_error", {}, PermanentError, HINT_REQUEST),
+], ids=["401", "402", "429", "529", "404"])
+def test_erro_http_termina_com_a_dica_da_classe(status, error_type, headers, kind, hint):
+    body = json.dumps({"type": "error", "error": {"type": error_type,
+                                                  "message": f"falhou com a chave {KEY}"}})
+    clean = anthropic_api._transport(KEY).redact(body)
+    err = anthropic_api.classify_http_error(HttpStatusError(status, headers, clean))
+    message = str(err)
+    assert type(err) is kind
+    assert message.startswith(f"a API da Anthropic respondeu HTTP {status}")
+    assert message.endswith(hint) and message.count(hint) == 1
+    assert KEY not in message and SECRET not in message
+    if kind is RateLimitError:
+        assert err.retry_after == 7.0 and err.retryable is True
+
+
+@pytest.mark.parametrize("error_type, kind, hint", [
+    ("authentication_error", AuthError, HINT_API_KEY),
+    ("billing_error", NoCreditError, HINT_NO_CREDIT),
+    ("rate_limit_error", RateLimitError, HINT_RATE_LIMIT),
+    ("overloaded_error", TransientError, HINT_TRANSIENT),
+    ("invalid_request_error", PermanentError, HINT_REQUEST),
+])
+def test_erro_no_stream_termina_com_a_dica_da_classe(error_type, kind, hint):
+    data = json.dumps({"type": "error", "error": {"type": error_type,
+                                                  "message": f"falhou com a chave {KEY}"}})
+    clean = json.loads(anthropic_api._transport(KEY).redact(data))
+    err = anthropic_api.classify_stream_error(clean)
+    message = str(err)
+    assert type(err) is kind
+    assert message.startswith("a API da Anthropic falhou no meio da resposta")
+    assert message.endswith(hint) and message.count(hint) == 1
+    assert KEY not in message and SECRET not in message
+    if kind is RateLimitError:
+        assert err.retry_after is None and err.retryable is True
+
+
+def test_erro_no_meio_do_stream_pelo_servidor_tem_a_dica_e_os_tokens(api, caplog):
+    caplog.set_level(logging.DEBUG)
+    api.messages.append(stream_response(
+        sse_start(input_tokens=12, output_tokens=1),
+        sse_error("authentication_error", f"chave {KEY} recusada")))
+    with pytest.raises(AuthError) as err:
+        collect_client(new_client())
+    assert str(err.value).endswith(HINT_API_KEY)
+    assert err.value.input_tokens == 12
+    assert_no_key(err.value, caplog)
 
 
 # ── ponta a ponta pela API ──

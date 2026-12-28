@@ -34,13 +34,17 @@ transporte comum.
   O 429 usa o cabeçalho ``retry-after`` ou, sem ele, o ``RetryInfo.retryDelay`` do corpo
   (``"34s"``, ``"34.2s"``). Cota zero (``quotaValue`` ``"0"`` no ``QuotaFailure`` ou
   ``limit: 0`` na mensagem) é erro definitivo (``PermanentError``); teto de gasto
-  ("spending cap"/"spend cap") e ``code`` 402 no meio do stream são ``NoCreditError``;
+  ("spending cap"/"spend cap") e ``code`` 402 no meio do stream são ``NoCreditError``. Cada
+  mensagem termina com a dica de ação da classe (``add_hint(default_hint(erro))``), menos as
+  que já trazem a própria ação: o contexto cheio (texto montado a partir de
+  ``loop._BIGGER_MODEL``) e a cota zero (``_ZERO_QUOTA_MESSAGE``: outro modelo ou cobrança);
 * ``finishReason``: só ``STOP`` é fim normal e ``MAX_TOKENS`` leva à continuação. Bloqueios
   (``_BLOCK_REASONS``) e o ``promptFeedback.blockReason`` viram ``RefusalError``;
   ``MALFORMED_RESPONSE``, ``MALFORMED_FUNCTION_CALL`` e ``UNEXPECTED_TOOL_CALL`` viram
   ``TransientError``, que o retry do loop repete; ``MISSING_THOUGHT_SIGNATURE`` e
   ``TOO_MANY_TOOL_CALLS`` viram ``PermanentError``; ``OTHER`` e qualquer motivo desconhecido
-  viram ``TransientError`` com o motivo (repetidos pelo loop).
+  viram ``TransientError`` com o motivo (repetidos pelo loop). Essas mensagens já dizem a
+  ação (reformular a tarefa, outro modelo ou a nova tentativa automática).
 
 A chave nunca vai na URL, no log nem em mensagem de erro: ela só vai no cabeçalho
 ``x-goog-api-key`` e o transporte limpa os corpos.
@@ -58,6 +62,7 @@ import re
 from typing import Any, AsyncIterator, Callable, Optional, Sequence
 from urllib.parse import quote
 
+from app.pipeline.llm import loop as loop_mod
 from app.pipeline.llm import transport as transport_mod
 from app.pipeline.llm.base import (
     ActivityCallback,
@@ -89,6 +94,7 @@ from app.pipeline.llm.errors import (
     RateLimitError,
     RefusalError,
     TransientError,
+    default_hint,
 )
 from app.pipeline.llm.loop import LoopProvider
 from app.pipeline.llm.transport import HttpStatusError, HttpTransport
@@ -152,16 +158,17 @@ _ZERO_QUOTA_MESSAGE = ("este modelo não tem cota no plano da conta do Gemini; u
                        "ou ative a cobrança no Google AI Studio")
 # Prefixo do id local da chamada que veio sem ``functionCall.id``; nunca vai à API.
 _LOCAL_ID_PREFIX = "esteira-gemini-call-"
-# Cópia do texto do loop (``loop._context_full_message`` sem a janela conhecida).
-_CONTEXT_FULL_MESSAGE = ("o contexto do modelo encheu. Vale criar a tarefa com um modelo de "
-                         "contexto maior.")
+# Texto do contexto cheio, montado a partir do loop (``loop._context_full_message`` sem a
+# janela conhecida), para os dois não se desencontrarem.
+_CONTEXT_FULL_MESSAGE = "o contexto do modelo encheu. " + loop_mod._BIGGER_MODEL
 _MESSAGE_MAX = 300
 _UNSUPPORTED_FILE_NOTE = "[arquivo não enviado: o modelo não aceita este tipo de arquivo]"
 _FILE_LABELS = {"image": "de imagem", "pdf": "PDF"}
 _NO_KEY = "a conexão da tarefa não tem chave de API: cadastre a chave na conexão"
 _NO_KEY_CONNECTION = "a conexão não tem chave de API: cadastre a chave na conexão"
 _NO_KEY_TEST = "Informe a chave de API da conexão."
-_STREAM_CUT = "o stream do provedor terminou antes do fim da resposta"
+_STREAM_CUT = ("o stream do provedor terminou antes do fim da resposta; a esteira tenta de novo "
+               "sozinha")
 
 WarningCallback = Callable[[str], None]
 
@@ -377,19 +384,28 @@ def _spending_cap(message: str) -> bool:
     return any(marker in low for marker in _SPENDING_CAP_MARKERS)
 
 
+def _hinted(error: ProviderError) -> ProviderError:
+    """``error`` com a dica de ação da classe no fim da mensagem (``default_hint``).
+
+    Só troca o texto: ``retryable``, ``retry_after`` e os tokens ficam como estão.
+    """
+    return error.add_hint(default_hint(error))
+
+
 def _resource_exhausted(text: str, message: str, details: Sequence[dict],
                         retry_after: Optional[float]) -> ProviderError:
-    """Erro de um 429/``RESOURCE_EXHAUSTED``.
+    """Erro de um 429/``RESOURCE_EXHAUSTED``, já com a ação no texto.
 
-    Cota zero vira ``PermanentError`` com a mensagem clara; teto de gasto vira
-    ``NoCreditError``; o resto (inclusive a cota diária maior que zero) vira
-    ``RateLimitError`` com a espera informada.
+    Cota zero vira ``PermanentError`` com a mensagem clara (``_ZERO_QUOTA_MESSAGE``, que já
+    diz a ação: outro modelo ou cobrança) e sem dica genérica; teto de gasto vira
+    ``NoCreditError`` com ``HINT_NO_CREDIT``; o resto (inclusive a cota diária maior que zero)
+    vira ``RateLimitError`` com a espera informada e ``HINT_RATE_LIMIT``.
     """
     if _zero_quota(details, message):
         return PermanentError(f"{_ZERO_QUOTA_MESSAGE} ({text})")
     if _spending_cap(message):
-        return NoCreditError(text)
-    return RateLimitError(text, retry_after=retry_after)
+        return _hinted(NoCreditError(text))
+    return _hinted(RateLimitError(text, retry_after=retry_after))
 
 
 def _http_payload(err: HttpStatusError) -> Any:
@@ -454,15 +470,16 @@ def classify_http_error(err: HttpStatusError) -> ProviderError:
     * os demais (outros 400, 404 de modelo inexistente etc.): ``PermanentError``.
 
     O corpo pode não ser JSON (vira a mensagem, cortada por ``_short``) e já chega limpo pelo
-    transporte, então a chave não aparece.
+    transporte, então a chave não aparece. A mensagem termina com a dica de ação da classe,
+    menos no contexto cheio e na cota zero, que já trazem a própria ação.
     """
     status = err.status
     _code, api_status, message, reasons = _http_parts(err)
     text = _describe(f"a API do Gemini respondeu HTTP {status}", api_status, message)
     if status in (401, 403) or (status == 400 and _KEY_INVALID_REASON in reasons):
-        return AuthError(text)
+        return _hinted(AuthError(text))
     if status == 402:
-        return NoCreditError(text)
+        return _hinted(NoCreditError(text))
     if status == 429:
         details = _error_details(_http_payload(err))
         wait = _retry_after(err.headers)
@@ -470,10 +487,10 @@ def classify_http_error(err: HttpStatusError) -> ProviderError:
             wait = _retry_delay(details)
         return _resource_exhausted(text, message, details, wait)
     if 500 <= status <= 599:
-        return TransientError(text)
+        return _hinted(TransientError(text))
     if status == 400 and _is_context_full(message):
         return ContextFullError(_CONTEXT_FULL_MESSAGE)
-    return PermanentError(text)
+    return _hinted(PermanentError(text))
 
 
 def classify_stream_error(payload: Any) -> ProviderError:
@@ -485,22 +502,23 @@ def classify_stream_error(payload: Any) -> ProviderError:
     ``RetryInfo.retryDelay`` (ou ``None``); ``API_KEY_INVALID``, 401/403,
     ``PERMISSION_DENIED`` ou ``UNAUTHENTICATED``: ``AuthError``; ``INVALID_ARGUMENT`` ou
     ``code`` 400: ``PermanentError``; o resto (``INTERNAL``, ``UNAVAILABLE``, ausente):
-    ``TransientError``. O payload já chega limpo da chave.
+    ``TransientError``. O payload já chega limpo da chave. As mensagens terminam com a dica
+    de ação da classe, menos o contexto cheio e a cota zero.
     """
     code, status, message, reasons = _error_parts(payload)
     text = _describe("a API do Gemini falhou no meio da resposta", status, message)
     if _is_context_full(message):
         return ContextFullError(_CONTEXT_FULL_MESSAGE)
     if code == 402:
-        return NoCreditError(text)
+        return _hinted(NoCreditError(text))
     if code == 429 or status == "RESOURCE_EXHAUSTED":
         details = _error_details(payload)
         return _resource_exhausted(text, message, details, _retry_delay(details))
     if _KEY_INVALID_REASON in reasons or code in (401, 403) or status in _AUTH_STATUSES:
-        return AuthError(text)
+        return _hinted(AuthError(text))
     if status == "INVALID_ARGUMENT" or code == 400:
-        return PermanentError(text)
-    return TransientError(text)
+        return _hinted(PermanentError(text))
+    return _hinted(TransientError(text))
 
 
 # ── recusas que levam a uma nova tentativa ajustada ──

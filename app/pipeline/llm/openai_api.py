@@ -31,7 +31,11 @@
   ``billing_not_active``), pedido maior que o limite por minuto (429 "Request too large"
   (TPM), definitivo), bloqueio de política no stream (``RefusalError``) e contexto excedido
   (``ContextFullError``) sempre separados, tolerando corpo que não é JSON e campos ausentes
-  ou desconhecidos.
+  ou desconhecidos. Cada mensagem termina com a dica de ação da classe
+  (``add_hint(default_hint(erro))``). As que já trazem a própria ação não ganham a dica
+  genérica: o contexto cheio (texto montado a partir de ``loop._BIGGER_MODEL``), o pedido
+  maior que o limite por minuto e o bloqueio de política, que pede para revisar a descrição
+  da tarefa ou trocar o modelo (``_POLICY_HINT``).
 
 A chave nunca vai para log nem para mensagem de erro: ela só vai no cabeçalho
 ``Authorization`` e o transporte limpa os corpos.
@@ -47,6 +51,7 @@ import math
 import re
 from typing import Any, AsyncIterator, Callable, Optional, Sequence
 
+from app.pipeline.llm import loop as loop_mod
 from app.pipeline.llm import transport as transport_mod
 from app.pipeline.llm.base import (
     ActivityCallback,
@@ -78,6 +83,8 @@ from app.pipeline.llm.errors import (
     RateLimitError,
     RefusalError,
     TransientError,
+    default_hint,
+    with_hint,
 )
 from app.pipeline.llm.loop import LoopProvider
 from app.pipeline.llm.transport import HttpStatusError, HttpTransport
@@ -113,6 +120,8 @@ _NO_CREDIT_CODES = frozenset({"insufficient_quota", "credit_balance_exhausted",
 # Bloqueio de conteúdo pela política: repetir não adianta.
 _POLICY_CODES = frozenset({"invalid_prompt", "bio_policy", "misalignment_policy_violation",
                            "image_content_policy_violation"})
+# O que fazer quando a política bloqueia o pedido.
+_POLICY_HINT = "Revise a descrição da tarefa ou crie a tarefa com outro modelo."
 _RATE_LIMIT_CODES = frozenset({"rate_limit_exceeded", "slow_down"})
 _AUTH_CODES = frozenset({"invalid_api_key", "authentication_error", "permission_error"})
 # Pedido maior que o limite de tokens por minuto (TPM) da conta, comparado com a mensagem em
@@ -133,9 +142,9 @@ _ENCRYPTED_REFUSED_MARKER = "encrypted content is not supported"
 # Marcadores (minúsculos) das recusas de arquivo que levam a uma nova tentativa ajustada.
 _FILE_MARKERS = ("input_image", "input_file", "image", "file", "pdf")
 _MAX_OUTPUT_FIELD = "max_output_tokens"
-# Cópia do texto do loop (``loop._context_full_message`` sem a janela conhecida).
-_CONTEXT_FULL_MESSAGE = ("o contexto do modelo encheu. Vale criar a tarefa com um modelo de "
-                         "contexto maior.")
+# Texto do contexto cheio, montado a partir do loop (``loop._context_full_message`` sem a
+# janela conhecida), para os dois não se desencontrarem.
+_CONTEXT_FULL_MESSAGE = "o contexto do modelo encheu. " + loop_mod._BIGGER_MODEL
 _MESSAGE_MAX = 300
 _UNSUPPORTED_FILE_NOTE = "[arquivo não enviado: o modelo não aceita este tipo de arquivo]"
 _PDF_FILENAME = "arquivo.pdf"
@@ -143,7 +152,8 @@ _FILE_LABELS = {"image": "de imagem", "pdf": "PDF"}
 _NO_KEY = "a conexão da tarefa não tem chave de API: cadastre a chave na conexão"
 _NO_KEY_CONNECTION = "a conexão não tem chave de API: cadastre a chave na conexão"
 _NO_KEY_TEST = "Informe a chave de API da conexão."
-_STREAM_CUT = "o stream do provedor terminou antes do fim da resposta"
+_STREAM_CUT = ("o stream do provedor terminou antes do fim da resposta; a esteira tenta de novo "
+               "sozinha")
 
 # Evento final do stream -> estado da resposta.
 _FINAL_EVENTS = {
@@ -312,6 +322,14 @@ def _is_request_too_large(message: str) -> bool:
     return _REQUEST_TOO_LARGE_MARKER in (message or "").lower()
 
 
+def _hinted(error: ProviderError) -> ProviderError:
+    """``error`` com a dica de ação da classe no fim da mensagem (``default_hint``).
+
+    Só troca o texto: ``retryable``, ``retry_after`` e os tokens ficam como estão.
+    """
+    return error.add_hint(default_hint(error))
+
+
 def classify_http_error(err: HttpStatusError) -> ProviderError:
     """Traduz uma resposta HTTP de erro da API para o tipo de ``errors.py``.
 
@@ -321,7 +339,8 @@ def classify_http_error(err: HttpStatusError) -> ProviderError:
       ``api_key_spend_limit_exceeded``, ``organization_usage_limit_exceeded`` ou
       ``billing_not_active`` no type ou no code): ``NoCreditError``;
     * 429 "Request too large … (TPM)": o pedido sozinho passa do limite por minuto da conta,
-      então vira ``PermanentError`` com uma mensagem clara, sem repetir nem esperar;
+      então vira ``PermanentError`` com uma mensagem clara (que já diz a ação), sem repetir
+      nem esperar;
     * os demais 429 (inclusive o "Rate limit reached" comum): ``RateLimitError`` com o
       ``retry-after`` (ou ``None``);
     * 5xx: ``TransientError``;
@@ -329,25 +348,31 @@ def classify_http_error(err: HttpStatusError) -> ProviderError:
       (inclusive os de política de conteúdo): ``PermanentError``;
     * os outros status (4xx inclusive): ``PermanentError``.
 
-    O corpo pode não ser JSON (vira a mensagem, cortada) e já chega limpo pelo transporte.
+    O corpo pode não ser JSON (vira a mensagem, cortada) e já chega limpo pelo transporte. A
+    mensagem termina com a dica de ação da classe, menos no contexto cheio e no pedido maior
+    que o limite por minuto, que já trazem a própria ação.
     """
     status = err.status
     error_type, message, _param, code = _http_parts(err)
     text = _describe(f"a API da OpenAI respondeu HTTP {status}", error_type or code, message)
+    error: ProviderError
     if status in (401, 403):
-        return AuthError(text)
-    if status == 429:
+        error = AuthError(text)
+    elif status == 429:
         if _is_no_credit(error_type, code):
-            return NoCreditError(text)
-        if _is_request_too_large(message):
+            error = NoCreditError(text)
+        elif _is_request_too_large(message):
             return PermanentError(f"a API da OpenAI respondeu HTTP 429: "
                                   f"{_REQUEST_TOO_LARGE_MESSAGE}")
-        return RateLimitError(text, retry_after=_retry_after(err.headers))
-    if 500 <= status <= 599:
-        return TransientError(text)
-    if status == 400 and _is_context_full(code, message):
+        else:
+            error = RateLimitError(text, retry_after=_retry_after(err.headers))
+    elif 500 <= status <= 599:
+        error = TransientError(text)
+    elif status == 400 and _is_context_full(code, message):
         return ContextFullError(_CONTEXT_FULL_MESSAGE)
-    return PermanentError(text)
+    else:
+        error = PermanentError(text)
+    return _hinted(error)
 
 
 def classify_stream_error(payload: Any) -> ProviderError:
@@ -355,11 +380,13 @@ def classify_stream_error(payload: Any) -> ProviderError:
 
     Contexto excedido: ``ContextFullError``; bloqueio de política (``invalid_prompt``,
     ``bio_policy``, ``misalignment_policy_violation``, ``image_content_policy_violation``):
-    ``RefusalError``, sem repetir; saldo, gasto ou cobrança (os mesmos códigos do HTTP):
-    ``NoCreditError``; "Request too large" (TPM): ``PermanentError`` com a mensagem clara;
-    rate_limit_exceeded/slow_down comum: ``RateLimitError`` sem espera; invalid_api_key/
-    authentication_error/permission_error: ``AuthError``; invalid_request_error:
-    ``PermanentError``; tipo desconhecido ou ausente: ``TransientError``.
+    ``RefusalError``, sem repetir, com ``_POLICY_HINT``; saldo, gasto ou cobrança (os mesmos
+    códigos do HTTP): ``NoCreditError``; "Request too large" (TPM): ``PermanentError`` com a
+    mensagem clara; rate_limit_exceeded/slow_down comum: ``RateLimitError`` sem espera;
+    invalid_api_key/authentication_error/permission_error: ``AuthError``;
+    invalid_request_error: ``PermanentError``; tipo desconhecido ou ausente:
+    ``TransientError``. As mensagens terminam com a dica de ação da classe, menos as que já
+    trazem a própria ação (contexto cheio, política e pedido grande demais).
     """
     error_type, message, _param, code = _error_parts(payload)
     text = _describe("a API da OpenAI falhou no meio da resposta", error_type or code, message)
@@ -367,19 +394,22 @@ def classify_stream_error(payload: Any) -> ProviderError:
     if _is_context_full(code, message):
         return ContextFullError(_CONTEXT_FULL_MESSAGE)
     if markers & _POLICY_CODES:
-        return RefusalError(text)
-    if _is_no_credit(error_type, code):
-        return NoCreditError(text)
-    if _is_request_too_large(message):
+        return RefusalError(with_hint(text, _POLICY_HINT))
+    if _is_request_too_large(message) and not _is_no_credit(error_type, code):
         return PermanentError(f"a API da OpenAI falhou no meio da resposta: "
                               f"{_REQUEST_TOO_LARGE_MESSAGE}")
-    if markers & _RATE_LIMIT_CODES:
-        return RateLimitError(text, retry_after=None)
-    if markers & _AUTH_CODES:
-        return AuthError(text)
-    if error_type == "invalid_request_error":
-        return PermanentError(text)
-    return TransientError(text)
+    error: ProviderError
+    if _is_no_credit(error_type, code):
+        error = NoCreditError(text)
+    elif markers & _RATE_LIMIT_CODES:
+        error = RateLimitError(text, retry_after=None)
+    elif markers & _AUTH_CODES:
+        error = AuthError(text)
+    elif error_type == "invalid_request_error":
+        error = PermanentError(text)
+    else:
+        error = TransientError(text)
+    return _hinted(error)
 
 
 # ── recusas que levam a uma nova tentativa ajustada ──

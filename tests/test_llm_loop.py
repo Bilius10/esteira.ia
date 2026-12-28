@@ -36,6 +36,7 @@ from app.pipeline.llm.errors import (
     RateLimitError,
     RefusalError,
     TransientError,
+    default_hint,
 )
 from tests.conftest import make_ctx
 
@@ -646,6 +647,70 @@ def test_falha_no_meio_leva_os_tokens_ja_gastos(ws):
 def test_stream_sem_evento_final_e_falha_passageira(ws):
     _, error = fail_loop(FakeClient([TextDelta("x")]), ws, TransientError)
     assert "sem o evento final" in str(error)
+
+
+# ── as mensagens finais dizem o que fazer ──
+def test_recusa_diz_o_que_fazer(ws):
+    _, error = fail_loop(FakeClient([end(StopReason.REFUSAL)]), ws, RefusalError)
+    assert str(error) == loop_mod._REFUSAL_MESSAGE
+    assert "Revise a descrição da tarefa" in str(error) and "outro modelo" in str(error)
+
+
+def test_agente_preso_diz_o_que_fazer(ws, monkeypatch):
+    monkeypatch.setattr(loop_mod, "MAX_STALE_ROUNDS", 2)
+    _, error = fail_loop(_stuck_client(tool_round(read("c4"))), ws, AgentStuckError)
+    assert str(error) == loop_mod._STUCK_MESSAGE
+    assert "Tentar de novo" in str(error) and "outro modelo" in str(error)
+
+
+def test_agente_com_leituras_que_falham_diz_o_que_fazer(ws, monkeypatch):
+    monkeypatch.setattr(loop_mod, "MAX_STALE_ROUNDS", 2)
+    monkeypatch.setattr(loop_mod, "MAX_FAILED_CALLS", 3)
+    insist = FakeClient(*[tool_round(missing(f"m{n}", n)) for n in range(1, 5)])
+    _, error = fail_loop(insist, ws, AgentStuckError)
+    assert str(error) == loop_mod._FAILED_MESSAGE
+    assert "falharam" in str(error)
+    assert "Tentar de novo" in str(error) and "outro modelo" in str(error)
+
+
+def test_resposta_vazia_diz_o_que_fazer(ws):
+    _, error = fail_loop(FakeClient(answer(""), [end()]), ws, IncompleteResponseError)
+    assert str(error) == loop_mod._EMPTY_MESSAGE
+    assert str(error).startswith("o modelo devolveu uma resposta vazia")
+    assert "Tentar de novo" in str(error) and "outro modelo" in str(error)
+
+
+def test_cortes_alem_do_maximo_dizem_o_que_fazer(ws, monkeypatch):
+    monkeypatch.setattr(loop_mod, "MAX_CONTINUATIONS", 1)
+    client = FakeClient([TextDelta("a"), end(StopReason.MAX_TOKENS)],
+                        [TextDelta("b"), end(StopReason.MAX_TOKENS)])
+    _, error = fail_loop(client, ws, IncompleteResponseError)
+    assert "continuações (1)" in str(error)
+    assert str(error).endswith(loop_mod._CUT_HINT)
+    assert "outro modelo" in str(error) and "partes menores" in str(error)
+
+
+def test_formato_nao_entregue_diz_o_que_fazer(ws):
+    message = loop_mod.format_not_delivered_message("faltou o campo files")
+    assert message.endswith("Crie a tarefa com outro modelo.")
+    assert "Vale criar" not in message and "faltou o campo files" in message
+    long_error = loop_mod.format_not_delivered_message("e" * 2000)
+    assert "…" in long_error and long_error.endswith("Crie a tarefa com outro modelo.")
+
+
+def test_stream_sem_fim_avisa_que_a_esteira_repete(ws):
+    _, error = fail_loop(FakeClient([TextDelta("x")]), ws, TransientError)
+    assert str(error) == loop_mod._NO_END_MESSAGE
+    assert "tenta de novo sozinha" in str(error) and error.retryable
+
+
+def test_erros_do_loop_nao_ganham_dica_generica():
+    for error in (RefusalError(loop_mod._REFUSAL_MESSAGE),
+                  AgentStuckError(loop_mod._STUCK_MESSAGE),
+                  IncompleteResponseError(loop_mod._EMPTY_MESSAGE),
+                  FormatNotDeliveredError(loop_mod.format_not_delivered_message("x")),
+                  ContextFullError("o contexto do modelo encheu. " + loop_mod._BIGGER_MODEL)):
+        assert default_hint(error) == ""
 
 
 # ── item 5: retry só da chamada que falhou ──

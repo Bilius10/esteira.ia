@@ -23,7 +23,11 @@
   ``ConnectFailedError``, subclasse de ``TransientError`` com a mesma mensagem: assim quem
   precisa (ex.: o provedor ``ollama``) separa "servidor desligado" das outras falhas de rede
   sem depender do texto. ``redact`` troca o segredo e também as formas escapadas dele
-  (``repr``, bytes ``b'...'`` e JSON).
+  (``repr``, bytes ``b'...'`` e JSON);
+* mensagens com ação: a falha de rede termina com ``NETWORK_HINT`` (internet, proxy e, no
+  Ollama, o endereço da conexão) e a resposta que não é JSON vira ``INVALID_JSON_MESSAGE``,
+  que pede para conferir o endereço da conexão. O detalhe da falha passa por ``redact``
+  antes de entrar no texto, então a chave nunca aparece.
 
 Nada aqui registra em log corpo, cabeçalho ou chave.
 """
@@ -38,7 +42,7 @@ from typing import Any, AsyncIterator, Iterable, Optional
 
 import httpx
 
-from app.pipeline.llm.errors import AuthError, ProviderError, TransientError
+from app.pipeline.llm.errors import AuthError, ProviderError, TransientError, with_hint
 
 # ── Tempos em segundos (lidos a cada chamada; os testes trocam com monkeypatch) ──
 # Tempo máximo para conectar (e para pegar uma conexão do pool).
@@ -48,6 +52,12 @@ SHORT_TIMEOUT_S = 20.0
 
 # Mensagem fixa da chave com caracteres inválidos: nunca leva a chave nem um pedaço dela.
 INVALID_KEY_MESSAGE = "a chave da conexão tem caracteres inválidos: cadastre a chave de novo"
+# O que fazer numa falha de rede (vai no fim da mensagem, depois do detalhe já limpo).
+NETWORK_HINT = ("Confira a internet, o proxy (HTTP_PROXY/HTTPS_PROXY) e, no Ollama, o endereço "
+                "da conexão; a esteira tenta de novo sozinha")
+# Resposta que não é JSON: em geral o endereço não aponta para a API do provedor.
+INVALID_JSON_MESSAGE = ("a resposta do provedor não é um JSON válido. Confira se o endereço da "
+                        "conexão aponta para a API do provedor e teste de novo.")
 
 _MASK = "****"
 _NEWLINE = re.compile(r"\r\n|\r|\n")
@@ -315,11 +325,12 @@ class HttpTransport:
     def _network_error(self, exc: BaseException) -> TransientError:
         """Falha de rede como ``TransientError``, sem a exceção original e sem os segredos.
 
-        A conexão recusada ou o tempo de conexão esgotado (``httpx.ConnectError`` e
+        A mensagem é o detalhe já limpo por ``redact`` seguido de ``NETWORK_HINT`` (o que
+        conferir). A conexão recusada ou o tempo de conexão esgotado (``httpx.ConnectError`` e
         ``httpx.ConnectTimeout``) viram ``ConnectFailedError``, com a mesma mensagem.
         """
         detail = self.redact(str(exc) or type(exc).__name__)
-        message = f"falha de rede ao falar com o provedor: {detail}"
+        message = with_hint(f"falha de rede ao falar com o provedor: {detail}", NETWORK_HINT)
         if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
             return ConnectFailedError(message)
         return TransientError(message)
@@ -348,7 +359,8 @@ class HttpTransport:
     async def get_json(self, path: str, params: Optional[dict[str, Any]] = None) -> Any:
         """GET curto (``short_timeout``) que devolve o JSON da resposta.
 
-        Uma chave inválida vira ``AuthError`` antes de criar o client e de qualquer pedido.
+        Uma chave inválida vira ``AuthError`` antes de criar o client e de qualquer pedido. A
+        resposta que não é JSON vira ``TransientError(INVALID_JSON_MESSAGE)``.
         """
         self._check_secrets()
         client = self._client(short_timeout())
@@ -363,7 +375,7 @@ class HttpTransport:
             try:
                 return response.json()
             except ValueError:
-                raise TransientError("a resposta do provedor não é um JSON válido") from None
+                raise TransientError(INVALID_JSON_MESSAGE) from None
         finally:
             await client.aclose()
 
@@ -372,8 +384,8 @@ class HttpTransport:
 
         Igual a ``get_json``: uma chave inválida vira ``AuthError`` antes de criar o client,
         status fora de 2xx vira ``HttpStatusError``, falha de rede vira ``TransientError`` (ou
-        ``ConnectFailedError``) e a resposta que não é JSON vira ``TransientError``. O client
-        é fechado sempre.
+        ``ConnectFailedError``) e a resposta que não é JSON vira
+        ``TransientError(INVALID_JSON_MESSAGE)``. O client é fechado sempre.
         """
         self._check_secrets()
         client = self._client(short_timeout())
@@ -388,7 +400,7 @@ class HttpTransport:
             try:
                 return response.json()
             except ValueError:
-                raise TransientError("a resposta do provedor não é um JSON válido") from None
+                raise TransientError(INVALID_JSON_MESSAGE) from None
         finally:
             await client.aclose()
 

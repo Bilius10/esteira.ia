@@ -1,6 +1,7 @@
 """Transporte HTTP comum dos provedores de API: SSE e NDJSON em pedaços, limpeza da chave,
-proxy do sistema, tempo limite só para conectar, fechamento da conexão no cancelamento e
-chave com caracteres inválidos (``AuthError`` antes do pedido).
+proxy do sistema, tempo limite só para conectar, fechamento da conexão no cancelamento,
+chave com caracteres inválidos (``AuthError`` antes do pedido) e mensagens de falha que dizem
+o que fazer.
 
 Os testes de integração usam um servidor HTTP local da stdlib (127.0.0.1, porta livre, numa
 thread daemon): nada sai da máquina.
@@ -130,6 +131,16 @@ def send_json(request, status, payload, headers=None):
     request.send_header("Content-Length", str(len(data)))
     for name, value in (headers or {}).items():
         request.send_header(name, value)
+    request.send_header("Connection", "close")
+    request.end_headers()
+    request.wfile.write(data)
+
+
+def send_text(request, status, text):
+    data = text.encode("utf-8")
+    request.send_response(status)
+    request.send_header("Content-Type", "text/html")
+    request.send_header("Content-Length", str(len(data)))
     request.send_header("Connection", "close")
     request.end_headers()
     request.wfile.write(data)
@@ -269,6 +280,14 @@ def test_http_status_error_traz_so_o_status_no_texto():
     assert err.body == "corpo"
 
 
+def test_mensagens_de_acao_nao_citam_a_chave():
+    for message in (transport.NETWORK_HINT, transport.INVALID_JSON_MESSAGE,
+                    transport.INVALID_KEY_MESSAGE):
+        assert SECRET not in message and "api_key" not in message.lower()
+    assert "proxy" in transport.NETWORK_HINT and "endereço da conexão" in transport.NETWORK_HINT
+    assert "tenta de novo sozinha" in transport.NETWORK_HINT
+
+
 # ── integração com o servidor local ──
 def test_stream_sse_le_os_eventos_enviados_em_pedacos(serve):
     def handler(request):
@@ -329,6 +348,32 @@ def test_porta_fechada_vira_falha_passageira_sem_a_chave():
     with pytest.raises(TransientError) as err_get:
         asyncio.run(client.get_json("/v1/models"))
     assert SECRET not in str(err_get.value)
+
+
+def test_conexao_recusada_diz_o_que_fazer_sem_o_segredo():
+    client = HttpTransport(f"http://127.0.0.1:{_free_port()}", {"x-api-key": KEY}, [KEY])
+    with pytest.raises(transport.ConnectFailedError) as err:
+        asyncio.run(client.get_json(f"/v1/{KEY}"))
+    message = str(err.value)
+    assert message.startswith("falha de rede ao falar com o provedor")
+    assert message.endswith(transport.NETWORK_HINT)
+    assert message.count(transport.NETWORK_HINT) == 1 and ".." not in message
+    assert KEY not in message and SECRET not in message
+    assert isinstance(err.value, TransientError) and err.value.retryable is True
+
+
+def test_resposta_que_nao_e_json_pede_para_conferir_o_endereco(serve):
+    server = serve(lambda request: send_text(request, 200, "<html>outro site</html>"))
+    client = HttpTransport(server.url, {"x-api-key": KEY}, [KEY])
+    for call in (lambda: client.get_json("/v1/models"),
+                 lambda: client.post_json("/api/show", {"model": "m"})):
+        with pytest.raises(TransientError) as err:
+            asyncio.run(call())
+        assert str(err.value) == transport.INVALID_JSON_MESSAGE
+        assert str(err.value).startswith("a resposta do provedor não é um JSON válido")
+        assert "Confira se o endereço da conexão" in str(err.value)
+        assert SECRET not in str(err.value)
+    assert len(server.requests) == 2
 
 
 # ── chave com caracteres inválidos ──

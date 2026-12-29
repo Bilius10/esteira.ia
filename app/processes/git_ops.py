@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import shutil
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Sequence
 
 from app.processes.runner import run_cmd
 
@@ -101,12 +101,78 @@ def commits_ahead(repo: Path, base: str) -> int:
     return int(out.strip()) if code == 0 and out.strip().isdigit() else 0
 
 
+def _fork_point(repo: Path, base: str) -> str:
+    """Commit em que a branch saiu da base remota (merge-base); sem ele, a própria base."""
+    code, fork = _git(repo, "merge-base", f"origin/{base}", "HEAD")
+    return fork.strip() if code == 0 and fork.strip() else f"origin/{base}"
+
+
 def changed_files(repo: Path, base: str) -> list[str]:
     """Arquivos que a branch alterou desde que saiu da base remota."""
-    code, fork = _git(repo, "merge-base", f"origin/{base}", "HEAD")
-    since = fork.strip() if code == 0 else f"origin/{base}"
-    code, out = _git(repo, "diff", "--name-only", since)
+    code, out = _git(repo, "diff", "--name-only", _fork_point(repo, base))
     return [line for line in out.splitlines() if line.strip()] if code == 0 else []
+
+
+def _diff_path(block: str) -> str:
+    """Caminho do arquivo de um bloco do diff, lido na linha ``diff --git a/<x> b/<y>``."""
+    header = block.split("\n", 1)[0].rstrip()
+    if header.endswith('"') and ' "b/' in header:
+        return header[header.rfind(' "b/') + 4:-1]
+    if " b/" in header:
+        return header.rsplit(" b/", 1)[1]
+    return header[len("diff --git "):]
+
+
+def _split_diff(text: str) -> list[tuple[str, str]]:
+    """Separa a saída do ``git diff`` em (caminho, bloco), um bloco por arquivo.
+
+    O que vem antes do primeiro ``diff --git`` (ex.: avisos do git) é descartado.
+    """
+    blocks: list[list[str]] = []
+    for line in text.splitlines(keepends=True):
+        if line.startswith("diff --git ") or not blocks:
+            blocks.append([])
+        blocks[-1].append(line)
+    result: list[tuple[str, str]] = []
+    for lines in blocks:
+        block = "".join(lines)
+        if block.startswith("diff --git "):
+            result.append((_diff_path(block), block))
+    return result
+
+
+def delivery_diff(repo: Path, base: str, *, context_lines: int = 5,
+                  max_total_chars: int = 60000, max_file_chars: int = 20000,
+                  exclude_prefixes: Sequence[str] = ()) -> tuple[str, list[str]]:
+    """Diff da entrega inteira contra a base, com limite de tamanho.
+
+    Compara a árvore de trabalho com a merge-base de ``origin/<base>`` e HEAD (o mesmo ponto
+    de ``changed_files``). Por isso entram os commits ``wip`` das tentativas anteriores, os
+    commits das rodadas de PR e o que está preparado ou ainda não foi commitado.
+
+    A saída é separada por arquivo. Os caminhos que começam com algum de
+    ``exclude_prefixes`` ficam de fora. Os blocos entram inteiros, na ordem do git, até os
+    limites: um arquivo maior que ``max_file_chars``, ou que passaria de ``max_total_chars``,
+    vai inteiro para a lista de omitidos e nunca é cortado no meio.
+
+    Devolve (diff, omitidos). Em erro do git, devolve ``('', [])``.
+    """
+    code, out = _git(repo, "diff", "--no-color", "--no-ext-diff", f"-U{max(0, int(context_lines))}",
+                     _fork_point(repo, base))
+    if code != 0:
+        return "", []
+    kept: list[str] = []
+    omitted: list[str] = []
+    total = 0
+    for path, block in _split_diff(out):
+        if any(path.startswith(prefix) for prefix in exclude_prefixes):
+            continue
+        if len(block) > max_file_chars or total + len(block) > max_total_chars:
+            omitted.append(path)
+            continue
+        kept.append(block)
+        total += len(block)
+    return "".join(kept), omitted
 
 
 # ──────────────────────────── remoto ────────────────────────────
@@ -212,6 +278,34 @@ def _read_text(path: Path) -> Optional[str]:
     except OSError:
         return None
     return None if b"\0" in data[:8000] else data.decode("utf-8", errors="replace")
+
+
+def _is_line_number(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def read_lines(repo: Path, raw: str, start: int, end: int) -> Optional[list[str]]:
+    """Linhas ``start`` a ``end`` (contadas a partir de 1, as duas inclusas) de um arquivo de
+    texto do repositório, sem o fim de linha.
+
+    Usa as mesmas proteções de caminho do resto (``safe_path``). Devolve ``None`` quando o
+    caminho é inválido ou fica fora do repositório, quando o arquivo não existe ou é binário,
+    e quando o intervalo é inválido: ``start < 1``, ``start > end`` ou ``end`` além do total
+    de linhas.
+    """
+    if not _is_line_number(start) or not _is_line_number(end):
+        return None
+    try:
+        path = safe_path(repo, raw)
+    except (UnsafePathError, OSError, TypeError):
+        return None
+    content = _read_text(path) if path.is_file() else None
+    if content is None:
+        return None
+    lines = content.splitlines()
+    if start < 1 or start > end or end > len(lines):
+        return None
+    return lines[start - 1:end]
 
 
 def read_key_files(repo: Path, max_total_chars: int = 15000, max_file_chars: int = 3000) -> str:

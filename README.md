@@ -210,6 +210,7 @@ Uma tarefa também pode nascer de uma issue do GitHub e terminar com a issue fec
 | Uma etapa falha | A tarefa para nela, com uma mensagem que diz o que fazer. **Tentar de novo** continua dali. |
 | O Reviewer esgota as tentativas | **Tentar de novo** devolve os problemas ao Coder, com uma nova série de tentativas. |
 | O Reviewer não responde | A etapa para com erro. Nada é enviado sem revisão. |
+| Os testes falham ou o build quebra | A revisão do modelo é pulada: os erros dos testes viram os problemas a corrigir e voltam ao Coder, com a saída dos testes. |
 | O servidor é reiniciado | O que estava em andamento para com erro, e **Tentar de novo** continua. Nada recomeça sozinho. |
 | Alguém comita na branch do PR | Os commits entram na entrega. Em conflito, a esteira para sem sobrescrever ninguém. |
 | O CI falha | Comente no PR o que ajustar e clique em **Tentar de novo**. |
@@ -264,9 +265,11 @@ Uma tarefa também pode nascer de uma issue do GitHub e terminar com a issue fec
 
 - **Modelos pequenos** (comuns no Ollama) podem não seguir o formato JSON pedido nem usar
   bem as ferramentas. A esteira pede a correção até 2 vezes e depois para, pedindo outro
-  modelo. Eles também podem não dar conta de **entregar arquivos inteiros**: o Coder precisa
-  devolver o conteúdo completo de cada arquivo, e uma resposta cortada pelo limite de saída
-  do modelo é emendada em até 3 continuações (`MAX_CONTINUATIONS`, em
+  modelo. Eles também podem não dar conta de **respostas longas**. O Coder devolve o
+  conteúdo completo só de arquivo novo ou reescrito por inteiro (`files`); nos arquivos
+  existentes, manda só os trechos alterados (`edits`: caminho, trecho exato e
+  substituição), que a esteira confere e aplica antes de gravar. Uma resposta cortada pelo
+  limite de saída do modelo é emendada em até 3 continuações (`MAX_CONTINUATIONS`, em
   `app/pipeline/llm/loop.py`). Passado esse número, a etapa para pedindo outro modelo ou a
   tarefa dividida em partes menores.
 - **Ollama**: gera uma resposta por vez por endereço (as outras esperam na fila). Um
@@ -373,10 +376,14 @@ atividade e o estado (`lendo o projeto`, `gerando a resposta` — no Coder, `ger
 código` — ou `sem atividade`). Os logs de cada agente seguem a mesma ordem: início,
 atividade (leituras agrupadas, buscas e mensagens curtas do agente; a linha `Gerado:` com
 os arquivos já gerados aparece só no Coder), conclusões da etapa e um resumo final. O
-resumo traz duração, leituras, buscas, tokens e o resultado principal: complexidade e
+resumo traz duração, leituras, buscas, os tokens (o total e, dentro dele, entrada, gravação
+no cache, leitura do cache e saída) e o resultado principal: complexidade e
 arquivos afetados no Analyst, número de passos no Planner, arquivos entregues no Coder e
 requisitos atendidos/pendentes no Reviewer. Linhas longas aparecem resumidas em uma linha
-e expandem com **mostrar tudo** (também pelo teclado e no celular). Falha, interrupção,
+e expandem com **mostrar tudo** (também pelo teclado e no celular). Os mesmos quatro valores
+ficam, por execução de agente, no artefato `token_usage.json` da tarefa (etapa, agente,
+execução e tentativa), para comparar o consumo entre tarefas; o total da tarefa e o teto de
+tokens continuam contando como antes. Falha, interrupção,
 **Tentar de novo** e as rodadas do Reviewer mantêm os logs das execuções anteriores,
 separados por uma linha `Nova execução do <agente>`. O aviso de inatividade
 (`ESTEIRA_AGENT_IDLE_WARN_S`) só informa: a execução continua.
@@ -398,8 +405,18 @@ separados por uma linha `Nova execução do <agente>`. O aviso de inatividade
 
 O **checkpoint** pausa a esteira para você aprovar ou ajustar o plano antes de
 qualquer código ser escrito. Em caso de gaps ou testes vermelhos, o Reviewer
-relança o Coder em uma nova sessão (até o limite de tentativas) com um
-`delta_task.json` apontando apenas o que corrigir.
+relança o Coder (até o limite de tentativas) com um
+`delta_task.json` apontando apenas o que corrigir. No CLI do Claude, essa correção continua a
+conversa anterior do Coder e leva só os problemas e a saída dos testes, em vez de repetir o
+prompt inteiro; ela começa uma sessão nova, com um aviso no log e sem gastar tentativa,
+quando não há sessão guardada, quando ela não existe mais, quando passou de 55 minutos ou
+quando o contexto encheu. Ajuste pedido no PR, replanejamento, escalonamento e novo clone
+sempre começam sessão nova. Com os testes em `fail` ou
+`build_error`, a revisão do modelo é pulada: a entrega nunca seria aprovada, então os
+erros dos testes viram os gaps e o Coder recebe também a saída dos testes. Quando a
+revisão acontece, o Reviewer recebe o diff da entrega inteira contra a base (tentativas
+anteriores, rodadas de PR e o que ainda não foi commitado), com a lista dos arquivos que
+não couberam, e abre o arquivo completo só quando o diff não basta.
 
 Quando você pede um **ajuste no PR** (review ou comentário), a esteira volta ao
 **Analyst**. Valem reviews, comentários e comentários em linhas do código, feitos por

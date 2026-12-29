@@ -133,6 +133,63 @@ def test_arquivos_alterados_ignoram_o_que_entrou_na_base(repo, person):
     assert git_ops.changed_files(repo, "main") == ["app/a.py"]
 
 
+# ── diff da entrega ──
+def test_diff_da_entrega_inclui_commit_wip_preparado_e_nao_commitado(repo):
+    (repo / "b.py").write_text("b = 1\n")
+    assert git_ops.stage(repo, ["b.py"]) == []
+    assert git_ops.commit_staged(repo, "wip: tentativa anterior")[0]
+    (repo / "c.py").write_text("c = 1\n")
+    assert git_ops.stage(repo, ["c.py"]) == []                      # novo e só preparado
+    (repo / "app/a.py").write_text("a = 2\n")                        # alterado e não commitado
+
+    diff, omitted = git_ops.delivery_diff(repo, "main")
+
+    assert omitted == []
+    for path in ("app/a.py", "b.py", "c.py"):
+        assert f"diff --git a/{path} b/{path}" in diff
+    assert "+a = 2" in diff and "+b = 1" in diff and "+c = 1" in diff
+    assert "a = 1" not in diff                                       # contra a base: o arquivo é novo
+
+
+def test_diff_da_entrega_ignora_o_que_entrou_na_base(repo, person):
+    person("outro.py", "x\n", branch="main")
+    pushed = git_ops.head_sha(repo)
+    assert git_ops.sync_with_remote(repo, BRANCH, "main", pushed)[0]
+    git(repo, "merge", "-q", "--no-edit", "origin/main")
+    diff, _ = git_ops.delivery_diff(repo, "main")
+    assert "app/a.py" in diff and "outro.py" not in diff
+
+
+def test_diff_da_entrega_omite_arquivos_inteiros_que_nao_cabem(repo):
+    (repo / "grande.py").write_text("g = 1\n" * 200)
+    (repo / "m1.py").write_text("m = 1\n" * 20)
+    (repo / "m2.py").write_text("n = 1\n" * 20)
+    assert git_ops.stage(repo, ["grande.py", "m1.py", "m2.py"]) == []
+
+    diff, omitted = git_ops.delivery_diff(repo, "main", max_file_chars=600, max_total_chars=500)
+
+    assert omitted == ["grande.py", "m2.py"]
+    assert diff.count("diff --git ") == 2
+    assert "diff --git a/app/a.py b/app/a.py" in diff and "diff --git a/m1.py b/m1.py" in diff
+    assert diff.count("+m = 1") == 20                                # o bloco entra inteiro
+    assert "g = 1" not in diff and "n = 1" not in diff               # nada cortado no meio
+
+
+def test_diff_da_entrega_ignora_prefixos_excluidos(repo):
+    (repo / ".esteira" / "attachments").mkdir(parents=True)
+    (repo / ".esteira" / "attachments" / "n.txt").write_text("nota\n")
+    git(repo, "add", ".esteira/attachments/n.txt")
+    diff, omitted = git_ops.delivery_diff(repo, "main", exclude_prefixes=(".esteira/",))
+    assert ".esteira" not in diff and omitted == []
+    assert "diff --git a/app/a.py b/app/a.py" in diff
+
+
+def test_diff_da_entrega_sem_repositorio_devolve_vazio(tmp_path):
+    folder = tmp_path / "sem_git"
+    folder.mkdir()
+    assert git_ops.delivery_diff(folder, "main") == ("", [])
+
+
 # ── leitura para os prompts ──
 def test_read_files_nao_corta_arquivo_grande(tmp_path):
     (tmp_path / "grande.py").write_text("x" * 500)
@@ -143,3 +200,28 @@ def test_read_files_nao_corta_arquivo_grande(tmp_path):
     assert "ok" in text and "xxx" not in text
     assert "abra com Read" in text and "- grande.py" in text
     assert "binario" not in text and "fora" not in text
+
+
+def test_read_lines_devolve_o_intervalo_sem_fim_de_linha(tmp_path):
+    (tmp_path / "m.py").write_bytes(b"um\r\ndois\ntres\n")
+    assert git_ops.read_lines(tmp_path, "m.py", 2, 3) == ["dois", "tres"]
+    assert git_ops.read_lines(tmp_path, "m.py", 1, 1) == ["um"]
+    assert git_ops.read_lines(tmp_path, f"{tmp_path}/m.py", 1, 3) == ["um", "dois", "tres"]
+
+
+@pytest.mark.parametrize("raw, start, end", [
+    ("m.py", 0, 1),                # começa antes da primeira linha
+    ("m.py", 3, 2),                # início depois do fim
+    ("m.py", 1, 4),                # passa do total de linhas
+    ("m.py", "1", 2),              # não é número
+    ("m.py", True, 2),             # booleano não conta como linha
+    ("../fora.py", 1, 1),          # fora do repositório
+    (".git/config", 1, 1),         # interno do git
+    ("nao_existe.py", 1, 1),
+    ("binario", 1, 1),
+])
+def test_read_lines_recusa(tmp_path, raw, start, end):
+    (tmp_path / "m.py").write_text("um\ndois\ntres\n")
+    (tmp_path / "binario").write_bytes(b"\0\1\n")
+    (tmp_path.parent / "fora.py").write_text("segredo\n")
+    assert git_ops.read_lines(tmp_path, raw, start, end) is None

@@ -17,8 +17,13 @@ from app.pipeline.agents import base
 from app.pipeline.engine import RunContext
 from app.pipeline.llm import loop as harness_loop
 from app.pipeline.llm import registry
-from app.pipeline.llm.base import Activity, AgentRequest, AgentResult, FormatRejected
-from app.pipeline.llm.errors import FormatNotDeliveredError, ProviderError
+from app.pipeline.llm.base import Activity, AgentRequest, AgentResult, FormatRejected, Usage
+from app.pipeline.llm.errors import (
+    ContextFullError,
+    FormatNotDeliveredError,
+    ProviderError,
+    SessionUnavailableError,
+)
 from app.pipeline.retry import retry_agent_call
 from app.processes import attachments, connections, git_ops
 from app.processes.git_ops import read_key_files, workspace_tree
@@ -56,6 +61,135 @@ def _fence(text: str) -> str:
     """Cerca de crases maior que qualquer sequência de crases do conteúdo."""
     longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
     return "`" * max(3, longest + 1)
+
+
+# ──────────────────────────── trechos indicados entre agentes ────────────────────────────
+# Limites do que é colado no prompt. Trecho acima do limite, ou o que passar do total, vai só
+# como caminho e linhas, para o agente abrir com Read se precisar.
+EXCERPTS_MAX_ITEMS = 20
+EXCERPT_MAX_LINES = 150
+EXCERPTS_MAX_CHARS = 30000
+
+# Marca da run: os trechos indicados pelo Planner já não correspondem ao disco (o Coder
+# gravou). A partir daí vale o conteúdo atual dos arquivos.
+PLAN_EXCERPTS_STALE = "_plan_excerpts_stale"
+
+
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _safe_relative(workspace: Optional[Path], raw: Any) -> str:
+    """Caminho relativo ao workspace, ou vazio quando ele não serve."""
+    if workspace is None or not isinstance(raw, str):
+        return ""
+    try:
+        return git_ops.relative_path(workspace, raw)
+    except Exception:
+        return ""
+
+
+def resolve_excerpts(workspace: Optional[Path],
+                     raw: Any) -> tuple[list[dict[str, Any]], list[str]]:
+    """Valida os trechos indicados por um agente contra o disco do workspace.
+
+    Aceita só itens com ``file`` texto e ``start``/``end`` inteiros, confere cada um com
+    ``git_ops.read_lines`` e junta, por arquivo, os intervalos que se sobrepõem ou se tocam
+    (os motivos vão unidos com '; '). Devolve os trechos válidos e as mensagens de descarte,
+    já escapadas para o log. Nunca lança: trecho ruim é descartado com aviso.
+    """
+    if not raw or not isinstance(raw, list) or workspace is None:
+        return [], []
+    valid: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            warnings.append("Trecho descartado: formato inesperado")
+            continue
+        file = item.get("file")
+        start, end = item.get("start"), item.get("end")
+        if not isinstance(file, str) or not file.strip() or not _is_int(start) or not _is_int(end):
+            warnings.append(f"Trecho descartado: {file_span(file)} (caminho ou linhas inválidos)")
+            continue
+        path = _safe_relative(workspace, file)
+        if not path:
+            warnings.append(f"Trecho descartado: {file_span(file)} (caminho fora do repositório)")
+            continue
+        if git_ops.read_lines(workspace, path, start, end) is None:
+            warnings.append(f"Trecho descartado: {file_span(path)} linhas {start}–{end} "
+                            "(arquivo ou linhas fora do repositório)")
+            continue
+        why = item.get("why")
+        valid.append({"file": path, "start": start, "end": end,
+                      "why": why.strip() if isinstance(why, str) else ""})
+    return _merge_excerpts(valid), warnings
+
+
+def _merge_excerpts(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Junta, por arquivo, os intervalos sobrepostos ou adjacentes, na ordem das linhas."""
+    merged: list[dict[str, Any]] = []
+    for path in dict.fromkeys(item["file"] for item in items):
+        current: Optional[dict[str, Any]] = None
+        for item in sorted((i for i in items if i["file"] == path),
+                           key=lambda i: (i["start"], i["end"])):
+            if current is not None and item["start"] <= current["end"] + 1:
+                current["end"] = max(current["end"], item["end"])
+                reasons = [r for r in (current["why"], item["why"]) if r]
+                current["why"] = "; ".join(dict.fromkeys(reasons))
+                continue
+            if current is not None:
+                merged.append(current)
+            current = dict(item)
+        if current is not None:
+            merged.append(current)
+    return merged
+
+
+def excerpts_section(ctx: RunContext, title: str, excerpts: Any,
+                     skip_files: Iterable[str] = ()) -> tuple[str, list[str]]:
+    """Trecho do prompt com o código das linhas indicadas, colado sem número de linha.
+
+    As linhas são relidas no disco na hora de montar o prompt. Cada trecho vai com o caminho,
+    o intervalo e o motivo, cercado. O que passar de ``EXCERPT_MAX_LINES``,
+    ``EXCERPTS_MAX_CHARS`` ou ``EXCERPTS_MAX_ITEMS`` não é cortado: aparece só como caminho e
+    linhas, na lista do que o agente pode abrir com Read. ``skip_files`` deixa de fora os
+    arquivos que já vão inteiros no prompt. Devolve (trecho do prompt, avisos para o log).
+    """
+    resolved, warnings = resolve_excerpts(ctx.workspace, excerpts)
+    skip = {path for path in (_safe_relative(ctx.workspace, raw) for raw in skip_files) if path}
+    blocks: list[str] = []
+    omitted: list[str] = []
+    used_chars = 0
+    for item in resolved:
+        if item["file"] in skip:
+            continue
+        label = f'{item["file"]} (linhas {item["start"]}–{item["end"]})'
+        lines = git_ops.read_lines(ctx.workspace, item["file"], item["start"], item["end"])
+        if lines is None:
+            warnings.append(f"Trecho descartado: {file_span(item['file'])} linhas "
+                            f"{item['start']}–{item['end']} (não pôde ser lido agora)")
+            continue
+        body = "\n".join(lines)
+        header = f'### {label}' + (f' — {item["why"]}' if item["why"] else "")
+        fence = _fence(body)
+        block = f"{header}\n{fence}\n{body}\n{fence}"
+        if (len(lines) > EXCERPT_MAX_LINES or len(blocks) >= EXCERPTS_MAX_ITEMS
+                or used_chars + len(block) > EXCERPTS_MAX_CHARS):
+            omitted.append(label)
+            continue
+        blocks.append(block)
+        used_chars += len(block)
+    if not blocks and not omitted:
+        return "", warnings
+    parts = [f"\n\n## {title}",
+             "O código abaixo já é o conteúdo atual destes arquivos: use-o como está, sem "
+             "copiá-lo na resposta."]
+    if blocks:
+        parts.append("\n".join(blocks))
+    if omitted:
+        parts.append("Não incluídos pelo limite — abra com Read:\n"
+                     + "\n".join(f"- {label}" for label in omitted))
+    return "\n\n".join(parts), warnings
 
 
 def _size_kb(task_id: str, name: str) -> int:
@@ -255,6 +389,12 @@ class ActivityReporter:
         self.searches = 0
         self.suppressed = 0
         self.tokens = 0
+        # As quatro partes do total, somadas por call_agent: entrada normal, gravação no
+        # cache, leitura do cache e saída.
+        self.input_tokens = 0
+        self.cache_write_tokens = 0
+        self.cache_read_tokens = 0
+        self.output_tokens = 0
         # estado
         self.seen_reads: set[str] = set()
         self.seen_files: set[str] = set()
@@ -432,6 +572,14 @@ class ActivityReporter:
                     else f"{files_delivered} arquivo(s) entregue(s)")
         return NO_RESULT
 
+    def _tokens_part(self) -> str:
+        """Os tokens do resumo: o total e, dentro dele, as quatro partes."""
+        if not self.tokens:
+            return "— tokens"
+        return (f"{self.tokens} tokens (entrada {self.input_tokens} · gravação no cache "
+                f"{self.cache_write_tokens} · leitura do cache {self.cache_read_tokens} · "
+                f"saída {self.output_tokens})")
+
     def _summary(self, files_delivered: Optional[int], result: Optional[str] = None) -> str:
         now = self.clock()
         start = self.started_at if self.started_at is not None else now
@@ -439,7 +587,7 @@ class ActivityReporter:
             f"duração {_format_duration(now - start)}",
             f"{self.reads} leituras ({self.repeated_reads} repetidas)",
             f"{self.searches} buscas",
-            f"{self.tokens if self.tokens else '—'} tokens",
+            self._tokens_part(),
             self._main_result(files_delivered, result),
         ]
         if self.suppressed:
@@ -515,9 +663,70 @@ def _correction_prompt(prompt: str, previous: str, error: str, n: int) -> str:
     )
 
 
+@dataclasses.dataclass
+class ResumeRequest:
+    """Pedido de retomada: a sessão anterior e o texto novo a enviar nela."""
+
+    session_id: str
+    prompt: str
+
+
+def provider_supports_resume(ctx: RunContext) -> bool:
+    """O provedor da tarefa sabe continuar uma conversa anterior?"""
+    kind = ctx.task_input.connection_kind or registry.DEFAULT_CONNECTION
+    return bool(getattr(registry.get_provider(kind), "supports_resume", False))
+
+
+def _resume_correction_prompt(error: str, n: int) -> str:
+    """Prompt da correção de formato na mesma conversa: só o erro, sem o prompt original."""
+    error_fence = _fence(error)
+    return (
+        f"## Correção de formato (tentativa {n} de {harness_loop.MAX_FORMAT_CORRECTIONS})\n"
+        "A sua resposta anterior não pôde ser usada. Erro exato:\n"
+        f"{error_fence}\n{error}\n{error_fence}\n\n"
+        "Entregue a resposta inteira de novo, somente no formato JSON pedido na sua base "
+        "cognitiva, sem texto fora do JSON."
+    )
+
+
+def _take(value: int, excess: int) -> tuple[int, int]:
+    """Tira de ``value`` o que der do ``excess`` e devolve (valor, excesso que sobrou)."""
+    cut = min(value, excess)
+    return value - cut, excess - cut
+
+
+def _usage_rest(result: Usage, counted: Usage) -> Usage:
+    """O que ainda não foi contado: o ``Usage`` do resultado menos o já somado por ``on_usage``.
+
+    O total do resto é o mesmo de sempre (total do resultado menos o total contado). Cada
+    parte é a diferença da parte; se a soma das partes passar do total, o excesso sai, nesta
+    ordem, da entrada normal, da saída, da gravação e da leitura do cache.
+    """
+    total = max(0, result.total - counted.total)
+    normal = max(0, result.input_tokens - counted.input_tokens)
+    output = max(0, result.output_tokens - counted.output_tokens)
+    write = max(0, result.cache_write_tokens - counted.cache_write_tokens)
+    read = max(0, result.cache_read_tokens - counted.cache_read_tokens)
+    excess = normal + output + write + read - total
+    if excess > 0:
+        normal, excess = _take(normal, excess)
+        output, excess = _take(output, excess)
+        write, excess = _take(write, excess)
+        read, excess = _take(read, excess)
+    return Usage(normal, output, read, write)
+
+
+def _error_usage(exc: ProviderError) -> Usage:
+    """Os tokens já gastos num erro de provedor, como ``Usage``."""
+    normal, write, read, output = exc.usage_detail
+    return Usage(normal, output, read, write)
+
+
 async def call_agent(ctx: RunContext, step_id: str, agent: str, prompt: str, *,
                      activity: Optional[ActivityReporter] = None,
-                     validate: Optional[Callable[[dict], Any]] = None) -> dict:
+                     validate: Optional[Callable[[dict], Any]] = None,
+                     resume: Optional[ResumeRequest] = None,
+                     on_session: Optional[Callable[[str], None]] = None) -> dict:
     """Chama o agente (esperando a quota, se preciso) e devolve o JSON da resposta.
 
     Provedor: vem do tipo da conexão da tarefa (``task_input.connection_kind``, a cópia
@@ -547,8 +756,16 @@ async def call_agent(ctx: RunContext, step_id: str, agent: str, prompt: str, *,
     ``loop.MAX_FORMAT_CORRECTIONS`` vezes, com o erro exato. Quando o provedor declara
     ``handles_format_correction``, a correção acontece na mesma conversa (dentro de uma
     chamada); senão (os provedores de CLI), é uma chamada nova com o prompt original, a
-    resposta anterior e o erro. Cada correção vai para o log da etapa como aviso, com
-    escape.
+    resposta anterior e o erro — ou, nos provedores com ``supports_resume``, a mesma conversa
+    retomada só com o erro. Cada correção vai para o log da etapa como aviso, com escape.
+
+    Retomada: com ``resume``, a primeira chamada continua aquela sessão e envia só o texto
+    novo (``ResumeRequest.prompt``); o provedor precisa declarar ``supports_resume``. Se a
+    sessão não existe mais (``SessionUnavailableError``) ou o contexto dela encheu
+    (``ContextFullError``), a chamada é refeita em sessão nova com o prompt completo, com um
+    aviso no log e sem gastar tentativa de ``retry_agent_call``. ``on_session`` recebe o id da
+    conversa da resposta aceita, quando o provedor informa um; o id nunca entra em prompt nem
+    em log.
 
     Retry: quando o provedor declara ``handles_retries``, a repetição acontece por chamada ao
     modelo, dentro do provedor, com a mesma política (``max_retries``, ``retry_wait_s`` e
@@ -564,7 +781,11 @@ async def call_agent(ctx: RunContext, step_id: str, agent: str, prompt: str, *,
     retry e chamadas que falharam no meio (``ProviderError.input_tokens``/``output_tokens``).
     Os provedores que informam cada chamada (``request.on_usage``) têm os tokens somados na
     hora; no fim, só entra a diferença entre o total do resultado (ou do erro) e o que já foi
-    contado, sem contar nada duas vezes.
+    contado, sem contar nada duas vezes. Além do total (``ctx.add_tokens``, que o teto usa),
+    as quatro partes (entrada normal, gravação no cache, leitura do cache e saída) são
+    somadas por execução e gravadas uma única vez por chamada de ``call_agent`` em
+    ``token_usage.json`` (``RunContext.record_token_usage``), inclusive quando a chamada
+    termina em erro.
 
     Teto de tokens: antes de cada chamada ao modelo (``gate``, também passado como
     ``request.before_call`` para os provedores que fazem várias chamadas numa conversa), se o
@@ -580,18 +801,25 @@ async def call_agent(ctx: RunContext, step_id: str, agent: str, prompt: str, *,
     provider = registry.get_provider(ctx.task_input.connection_kind or registry.DEFAULT_CONNECTION)
     on_activity = activity.on_activity if activity is not None else None
     handles_retries = bool(getattr(provider, "handles_retries", False))
+    supports_resume = bool(getattr(provider, "supports_resume", False))
+    # Gasto desta chamada de call_agent, detalhado nas quatro partes (vai para token_usage.json).
+    spent = Usage()
 
-    def add_tokens(input_tokens: int, output_tokens: int) -> int:
-        total = max(0, int(input_tokens or 0)) + max(0, int(output_tokens or 0))
+    def add_tokens(usage: Usage) -> None:
+        total = usage.total
+        nonlocal spent
+        spent = spent + usage
         ctx.add_tokens(total)
         if activity is not None:
             activity.tokens += total
-        return total
+            activity.input_tokens += max(0, usage.input_tokens)
+            activity.cache_write_tokens += max(0, usage.cache_write_tokens)
+            activity.cache_read_tokens += max(0, usage.cache_read_tokens)
+            activity.output_tokens += max(0, usage.output_tokens)
 
-    def account_rest(input_tokens: int, output_tokens: int, counted: int) -> None:
+    def account_rest(result: Usage, counted: Usage) -> None:
         """Conta o que ainda não veio por ``on_usage``: o total menos o já contado."""
-        total = max(0, int(input_tokens or 0)) + max(0, int(output_tokens or 0))
-        add_tokens(max(0, total - counted), 0)
+        add_tokens(_usage_rest(result, counted))
 
     async def gate() -> None:
         """Antes de cada chamada ao modelo: no teto, pausa até o usuário decidir."""
@@ -630,21 +858,26 @@ async def call_agent(ctx: RunContext, step_id: str, agent: str, prompt: str, *,
     def log_warning(msg: str) -> None:
         ctx.log(step_id, LogLevel.WARN, esc(msg))
 
-    async def attempt(req: AgentRequest) -> AgentResult:
-        counted = 0
+    def keep_session(result: AgentResult) -> None:
+        if on_session is not None and result.session_id:
+            _quietly(lambda: on_session(result.session_id))
 
-        def on_usage(input_tokens: int, output_tokens: int) -> None:
+    async def attempt(req: AgentRequest) -> AgentResult:
+        counted = Usage()
+
+        def on_usage(usage: Usage) -> None:
             nonlocal counted
-            counted += add_tokens(input_tokens, output_tokens)
+            counted = counted + usage
+            add_tokens(usage)
 
         await gate()
         live = dataclasses.replace(req, on_usage=on_usage, before_call=gate)
         try:
             result = await provider.run(live, on_activity=on_activity)
         except ProviderError as exc:
-            account_rest(exc.input_tokens, exc.output_tokens, counted)
+            account_rest(_error_usage(exc), counted)
             raise
-        account_rest(result.input_tokens, result.output_tokens, counted)
+        account_rest(result.usage, counted)
         return result
 
     async def call(req: AgentRequest) -> AgentResult:
@@ -659,50 +892,105 @@ async def call_agent(ctx: RunContext, step_id: str, agent: str, prompt: str, *,
             on_retry=log_retry,
         )
 
-    # A conexão da tarefa (com a chave lida do keystore) vai até o provedor. A leitura do
-    # banco e do keystore roda fora do event loop. Nada sobre a chave é registrado.
-    connection_id = ctx.task_input.connection_id
-    connection = (await offload(connections.connection_config, connection_id)
-                  if connection_id else None)
+    async def call_resumable(resumed: AgentRequest, fresh: AgentRequest) -> AgentResult:
+        """Tenta na sessão anterior e, se ela não servir, refaz em sessão nova.
 
-    request = AgentRequest(
-        model=ctx.task_input.model,
-        system_prompt=base.resolve_system_prompt(agent, ctx.task_input.agent_prompts),
-        user_message=prompt,
-        effort=ctx.task_input.effort,
-        workspace=ctx.workspace,
-        on_warning=log_warning,
-        connection=connection,
-        images=_image_attachments(ctx),
-    )
-    retry_fields = {"on_retry": log_retry} if handles_retries else {}
-
-    if getattr(provider, "handles_format_correction", False):
-        # Correção na mesma conversa, dentro da chamada do provedor.
-        result = await call(dataclasses.replace(
-            request, format_check=check, on_format_correction=on_correction, **retry_fields))
+        A volta para a sessão nova fica fora de ``retry_agent_call``: não gasta tentativa da
+        chamada nem mexe em ``ctx.attempt``.
+        """
         try:
-            return check(result.text)
-        except FormatRejected as err:
-            raise FormatNotDeliveredError(
-                harness_loop.format_not_delivered_message(str(err))) from err
+            return await call(resumed)
+        except SessionUnavailableError:
+            ctx.log(step_id, LogLevel.WARN,
+                    "A sessão anterior do agente não existe mais — seguindo em sessão nova "
+                    "com o prompt completo")
+        except ContextFullError:
+            ctx.log(step_id, LogLevel.WARN,
+                    "O contexto da sessão anterior encheu — seguindo em sessão nova com o "
+                    "prompt completo")
+        return await call(fresh)
 
-    if retry_fields:
-        request = dataclasses.replace(request, **retry_fields)
+    async def run_calls() -> dict:
+        # A conexão da tarefa (com a chave lida do keystore) vai até o provedor. A leitura do
+        # banco e do keystore roda fora do event loop. Nada sobre a chave é registrado.
+        connection_id = ctx.task_input.connection_id
+        connection = (await offload(connections.connection_config, connection_id)
+                      if connection_id else None)
 
-    # Correção com chamada nova (provedores de CLI).
-    current = request
-    corrections = 0
-    while True:
-        result = await call(current)
-        try:
-            return check(result.text)
-        except FormatRejected as err:
-            error = str(err)
-            if corrections >= harness_loop.MAX_FORMAT_CORRECTIONS:
+        request = AgentRequest(
+            model=ctx.task_input.model,
+            system_prompt=base.resolve_system_prompt(agent, ctx.task_input.agent_prompts),
+            user_message=prompt,
+            effort=ctx.task_input.effort,
+            workspace=ctx.workspace,
+            on_warning=log_warning,
+            connection=connection,
+            images=_image_attachments(ctx),
+        )
+        retry_fields = {"on_retry": log_retry} if handles_retries else {}
+
+        if getattr(provider, "handles_format_correction", False):
+            # Correção na mesma conversa, dentro da chamada do provedor.
+            result = await call(dataclasses.replace(
+                request, format_check=check, on_format_correction=on_correction, **retry_fields))
+            try:
+                data = check(result.text)
+            except FormatRejected as err:
                 raise FormatNotDeliveredError(
-                    harness_loop.format_not_delivered_message(error)) from err
-            corrections += 1
-            on_correction(corrections, error)
-            current = dataclasses.replace(
-                request, user_message=_correction_prompt(prompt, result.text, error, corrections))
+                    harness_loop.format_not_delivered_message(str(err))) from err
+            keep_session(result)
+            return data
+
+        if retry_fields:
+            request = dataclasses.replace(request, **retry_fields)
+
+        # Correção com chamada nova (provedores de CLI). ``pending`` é a chamada a fazer: a
+        # principal e, quando ela é uma retomada, a de sessão nova que a substitui.
+        if resume is not None and supports_resume:
+            pending: tuple[AgentRequest, Optional[AgentRequest]] = (
+                dataclasses.replace(request, user_message=resume.prompt,
+                                    resume_session=resume.session_id),
+                request,
+            )
+        else:
+            pending = (request, None)
+        corrections = 0
+        while True:
+            primary, fresh = pending
+            result = (await call_resumable(primary, fresh) if fresh is not None
+                      else await call(primary))
+            try:
+                data = check(result.text)
+            except FormatRejected as err:
+                error = str(err)
+                if corrections >= harness_loop.MAX_FORMAT_CORRECTIONS:
+                    raise FormatNotDeliveredError(
+                        harness_loop.format_not_delivered_message(error)) from err
+                corrections += 1
+                on_correction(corrections, error)
+                full = dataclasses.replace(
+                    request,
+                    user_message=_correction_prompt(prompt, result.text, error, corrections))
+                if supports_resume and result.session_id:
+                    # A correção continua a mesma conversa e leva só o erro.
+                    pending = (dataclasses.replace(
+                        request, user_message=_resume_correction_prompt(error, corrections),
+                        resume_session=result.session_id), full)
+                else:
+                    pending = (full, None)
+                continue
+            keep_session(result)
+            return data
+
+    execution = 1
+    try:
+        execution = int(ctx.run.step(step_id).extra.get("executions", 1) or 1)
+    except Exception:
+        execution = 1
+    try:
+        return await run_calls()
+    finally:
+        _quietly(lambda: ctx.record_token_usage(
+            step_id, agent, execution, ctx.attempt,
+            spent.input_tokens, spent.cache_write_tokens, spent.cache_read_tokens,
+            spent.output_tokens))

@@ -11,6 +11,9 @@ Você recebe além do `analyst_context.md`:
 - **Estrutura do repositório** — árvore de pastas e arquivos reais.
 - **Conteúdo dos arquivos-chave** — README, configs, entry points, rotas.
 - **Ferramentas de leitura do repositório** (ler arquivo, buscar conteúdo e buscar arquivos por nome) — para abrir os arquivos que o plano vai alterar.
+- **Trechos indicados pelo Analyst** — quando houver, o código já vem colado no prompt, com o
+  caminho, o intervalo de linhas e o motivo. Confie nesses trechos e abra outros arquivos só
+  quando faltar algo; a leitura livre continua permitida.
 Use esses dados para planejar com base no **código real**, não em suposições.
 
 ## Seu objetivo
@@ -45,6 +48,14 @@ Responda **somente** com um objeto JSON válido:
   "pr_description": "<markdown>",
   "approved_by": "",
   "cognitive_base": "agents/planner/CLAUDE.md",
-  "task_ref": "<task_id>"
+  "task_ref": "<task_id>",
+  "excerpts": [
+    { "file": "path/relativo", "start": 120, "end": 168, "why": "o que o Coder vai editar" }
+  ]
 }
 ```
+
+`excerpts` é opcional e indica ao Coder as linhas que ele vai editar (contadas a partir de 1,
+as duas inclusas). A esteira lê essas linhas no disco e cola o código no prompt dele, que usa
+o texto colado como `find` das edições: não copie código na sua resposta. Prefira poucos
+trechos curtos; um trecho com linhas que não existem é descartado com aviso.

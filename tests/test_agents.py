@@ -17,7 +17,9 @@ from app.pipeline.llm import activity as llm_activity
 from app.pipeline.llm import claude_cli
 from app.pipeline.llm import registry
 from app.pipeline.llm.base import Activity, AgentResult, Provider
-from app.pipeline.llm.errors import PermanentError, RateLimitError
+from app.pipeline.llm.errors import (
+    ContextFullError, PermanentError, RateLimitError, SessionUnavailableError,
+)
 from app.pipeline.steps import step06_coder
 from tests.conftest import coder_answer, make_ctx, planner_answer, reviewer_answer
 
@@ -763,3 +765,102 @@ def test_agente_sem_base_cognitiva_para_com_erro(monkeypatch, tmp_path):
     with pytest.raises(RuntimeError, match="base cognitiva não encontrada"):
         agent_base.resolve_system_prompt("coder")
     assert agent_base.resolve_system_prompt("coder", {"coder": "skill da tarefa"}) == "skill da tarefa"
+
+
+# ── retomada da sessão em call_agent ──
+class _ResumeProvider(Provider):
+    """Provedor dublado que sabe retomar: guarda os pedidos e segue um roteiro de respostas."""
+
+    kind = "claude_cli"
+    supports_resume = True
+
+    def __init__(self, *script):
+        self.script = list(script)
+        self.requests = []
+
+    async def run(self, request, on_activity=None):
+        self.requests.append(request)
+        item = self.script.pop(0) if self.script else AgentResult('{"ok": 1}', 1, 1)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+
+class _NoResumeProvider(_ResumeProvider):
+    """O mesmo dublê, sem declarar a retomada."""
+
+    supports_resume = False
+
+
+def _messages(ctx, step_id="s7"):
+    return [line.msg for line in ctx.run.step(step_id).logs]
+
+
+def _call(ctx, provider, monkeypatch, **kwargs):
+    monkeypatch.setitem(registry._PROVIDERS, "claude_cli", provider)
+    return asyncio.run(prompting.call_agent(ctx, "s7", "coder", "PROMPT ORIGINAL", **kwargs))
+
+
+def test_correcao_de_formato_retoma_a_sessao_e_leva_so_o_erro(monkeypatch):
+    provider = _ResumeProvider(AgentResult("sem json", 1, 1, session_id="s1"),
+                              AgentResult('{"ok": 1}', 1, 1, session_id="s1"))
+    ctx = make_ctx()
+    assert _call(ctx, provider, monkeypatch) == {"ok": 1}
+    first, second = provider.requests
+    assert first.resume_session is None and first.user_message == "PROMPT ORIGINAL"
+    assert second.resume_session == "s1"
+    assert "PROMPT ORIGINAL" not in second.user_message
+    assert "Correção de formato" in second.user_message
+
+
+def test_provedor_sem_retomada_manda_o_prompt_inteiro_na_correcao(monkeypatch):
+    provider = _NoResumeProvider(AgentResult("sem json", 1, 1, session_id="s1"),
+                                AgentResult('{"ok": 1}', 1, 1))
+    assert _call(make_ctx(), provider, monkeypatch) == {"ok": 1}
+    _, second = provider.requests
+    assert second.resume_session is None and "PROMPT ORIGINAL" in second.user_message
+
+
+@pytest.mark.parametrize("erro, aviso", [
+    (SessionUnavailableError("sumiu"), "não existe mais"),
+    (ContextFullError("cheio"), "encheu"),
+])
+def test_sessao_que_nao_serve_volta_para_a_sessao_nova(monkeypatch, erro, aviso):
+    provider = _ResumeProvider(erro, AgentResult('{"ok": 1}', 1, 1))
+    ctx = make_ctx()
+    resume = prompting.ResumeRequest("s1", "só os gaps")
+    assert _call(ctx, provider, monkeypatch, resume=resume) == {"ok": 1}
+    first, second = provider.requests
+    assert first.resume_session == "s1" and first.user_message == "só os gaps"
+    assert second.resume_session is None and second.user_message == "PROMPT ORIGINAL"
+    assert any(aviso in msg and "sessão nova" in msg for msg in _messages(ctx))
+    # A volta não é uma nova tentativa da chamada: não há aviso de retry.
+    assert not any(msg.startswith("Limite temporário") for msg in _messages(ctx))
+
+
+def test_on_session_recebe_o_id_da_resposta_aceita_e_ele_nao_vaza(monkeypatch):
+    provider = _ResumeProvider(AgentResult("sem json", 1, 1, session_id="s1"),
+                              AgentResult('{"ok": 1}', 1, 1, session_id="s2"))
+    ctx = make_ctx()
+    vistos = []
+    assert _call(ctx, provider, monkeypatch, on_session=vistos.append) == {"ok": 1}
+    assert vistos == ["s2"]
+    assert not any("s2" in msg for msg in _messages(ctx))
+    assert all("s2" not in request.user_message for request in provider.requests)
+
+
+def test_retomada_so_vale_quando_o_provedor_declara(monkeypatch):
+    provider = _NoResumeProvider()
+    ctx = make_ctx()
+    resume = prompting.ResumeRequest("s1", "só os gaps")
+    assert _call(ctx, provider, monkeypatch, resume=resume) == {"ok": 1}
+    (request,) = provider.requests
+    assert request.resume_session is None and request.user_message == "PROMPT ORIGINAL"
+
+
+def test_provider_supports_resume_le_o_provedor_da_tarefa(monkeypatch):
+    ctx = make_ctx()
+    monkeypatch.setitem(registry._PROVIDERS, "claude_cli", _ResumeProvider())
+    assert prompting.provider_supports_resume(ctx) is True
+    monkeypatch.setitem(registry._PROVIDERS, "claude_cli", _NoResumeProvider())
+    assert prompting.provider_supports_resume(ctx) is False

@@ -30,7 +30,9 @@ from app import database
 from app.config import settings
 from app.models import CiResult, LogLevel, StepStatus
 from app.pipeline import pr_feedback
-from app.pipeline.engine import CONTINUE, GOTO_PREFIX, STOP, RunContext, register
+from app.pipeline.engine import (
+    CODER_SESSION_KEY, CONTINUE, GOTO_PREFIX, STOP, RunContext, register,
+)
 from app.pipeline.retry import retry_git
 from app.processes import git_ops, github
 from app.processes.runner import offload
@@ -130,6 +132,8 @@ async def _start_round(ctx: RunContext, pr: dict, request: str, info: dict) -> s
     pr_feedback.register_round(ctx, request, pr_feedback.seen_ids(info))
     ctx.save_output("delta_task.json", {
         "task_id": ctx.run.task_id, "attempt": 1, "gaps": [request], "source": "pr_review"})
+    # Ajuste pedido no PR começa sessão nova do Coder.
+    ctx.set_output(CODER_SESSION_KEY, None)
     for step_id in REWORK_STEPS:
         ctx.reset_step(step_id)
     return GOTO_PREFIX + "s2"

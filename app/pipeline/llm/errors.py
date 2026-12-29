@@ -13,6 +13,13 @@ quem lança poder escrever ``raise erro.add_usage(entrada, saida)``. Assim ``cal
 conta também o que foi gasto numa chamada que falhou no meio, sem mudar o ``__init__`` de
 nenhuma classe.
 
+A entrada (``input_tokens``) é sempre a total. Os tokens lidos do cache
+(``cache_read_tokens``) e os gravados no cache (``cache_write_tokens``) são partes dela,
+informadas por ``add_usage(..., cache_read=, cache_write=)`` ou por ``add_usage_of`` (que
+recebe um ``Usage``). Provedor que só informa o total põe tudo em entrada normal.
+``usage_detail`` devolve as quatro partes (normal, gravação no cache, leitura do cache e
+saída), sempre coerentes: o cache nunca passa da entrada total.
+
 Toda mensagem que chega ao usuário diz o que fazer. As dicas comuns (``HINT_*``) são as
 mesmas em todos os provedores: ``with_hint`` junta um texto e uma dica,
 ``ProviderError.add_hint`` põe a dica no fim de um erro (no mesmo estilo de ``add_usage``) e
@@ -69,19 +76,55 @@ class ProviderError(RuntimeError):
     """Base dos erros de provedor. Por padrão não é repetido.
 
     ``input_tokens`` e ``output_tokens`` são os tokens já gastos quando a falha aconteceu
-    (zero até alguém chamar ``add_usage``).
+    (zero até alguém chamar ``add_usage``). ``cache_read_tokens`` e ``cache_write_tokens``
+    são as partes da entrada lidas e gravadas no cache.
     """
 
     retryable: bool = False
     input_tokens: int = 0
     output_tokens: int = 0
+    cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
 
-    def add_usage(self, input_tokens: int, output_tokens: int) -> "ProviderError":
+    def add_usage(self, input_tokens: int, output_tokens: int, *, cache_read: int = 0,
+                  cache_write: int = 0) -> "ProviderError":
         """Soma os tokens gastos neste erro (valores negativos contam como zero) e devolve o
-        próprio erro."""
+        próprio erro.
+
+        ``input_tokens`` é a entrada total; ``cache_read`` e ``cache_write`` são as partes
+        dela lidas e gravadas no cache.
+        """
         self.input_tokens = self.input_tokens + _count(input_tokens)
         self.output_tokens = self.output_tokens + _count(output_tokens)
+        self.cache_read_tokens = self.cache_read_tokens + _count(cache_read)
+        self.cache_write_tokens = self.cache_write_tokens + _count(cache_write)
         return self
+
+    def add_usage_of(self, usage: Any) -> "ProviderError":
+        """Soma um ``Usage`` (entrada normal, saída e as partes do cache) e devolve o erro.
+
+        Aceita qualquer objeto com os mesmos atributos; o que faltar conta como zero.
+        """
+        total = getattr(usage, "input_total", None)
+        if total is None:
+            total = getattr(usage, "input_tokens", 0)
+        return self.add_usage(
+            total, getattr(usage, "output_tokens", 0),
+            cache_read=getattr(usage, "cache_read_tokens", 0),
+            cache_write=getattr(usage, "cache_write_tokens", 0),
+        )
+
+    @property
+    def usage_detail(self) -> tuple[int, int, int, int]:
+        """(entrada normal, gravação no cache, leitura do cache, saída) já gastos.
+
+        O cache nunca passa da entrada total: a leitura é limitada a ela e a gravação ao que
+        sobra. A entrada normal é o restante.
+        """
+        total = _count(self.input_tokens)
+        read = min(_count(self.cache_read_tokens), total)
+        write = min(_count(self.cache_write_tokens), total - read)
+        return total - read - write, write, read, _count(self.output_tokens)
 
     def add_hint(self, hint: str) -> "ProviderError":
         """Põe a dica ``hint`` no fim da mensagem (``with_hint``) e devolve o próprio erro.
@@ -136,6 +179,16 @@ class PermanentError(ProviderError):
 
 class ContextFullError(PermanentError):
     """O contexto do modelo encheu: a conversa não cabe mais na janela do modelo."""
+
+    retryable = False
+
+
+class SessionUnavailableError(PermanentError):
+    """A sessão que se tentou retomar não existe mais no provedor.
+
+    Quem pediu a retomada trata este erro refazendo a chamada em sessão nova, com o prompt
+    completo; por isso ele nunca chega ao usuário como falha da etapa.
+    """
 
     retryable = False
 

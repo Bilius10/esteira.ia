@@ -43,6 +43,7 @@ from app.pipeline.llm.errors import (
     ProviderError,
     RateLimitError,
     RefusalError,
+    SessionUnavailableError,
     TransientError,
     default_hint,
     with_hint,
@@ -402,7 +403,8 @@ def test_tested_models_comeca_vazia():
 def test_provedor_do_claude_repassa_o_pedido(monkeypatch, tmp_path):
     seen = {}
 
-    async def fake_run(model, system_prompt, user_message, effort, workspace, on_activity):
+    async def fake_run(model, system_prompt, user_message, effort, workspace, on_activity,
+                       resume_session=None):
         seen.update(model=model, system=system_prompt, user=user_message, effort=effort,
                     workspace=workspace, on_activity=on_activity)
         return llm_base.AgentResult("pronto", 4, 5)
@@ -529,7 +531,8 @@ def test_claude_cli_continua_com_o_retry_do_call_agent(monkeypatch, tmp_path):
     outcomes = [RateLimitError("limite").add_usage(1, 1), llm_base.AgentResult('{"a": 1}', 4, 5)]
     requests = []
 
-    async def fake_run(model, system_prompt, user_message, effort, workspace, on_activity):
+    async def fake_run(model, system_prompt, user_message, effort, workspace, on_activity,
+                       resume_session=None):
         requests.append(user_message)
         item = outcomes.pop(0)
         if isinstance(item, BaseException):
@@ -607,7 +610,8 @@ def _cli_answers(monkeypatch, *texts):
     queue = list(texts)
     seen = []
 
-    async def fake_run(model, system_prompt, user_message, effort, workspace, on_activity):
+    async def fake_run(model, system_prompt, user_message, effort, workspace, on_activity,
+                       resume_session=None):
         seen.append(user_message)
         text = queue.pop(0) if len(queue) > 1 else queue[0]
         return llm_base.AgentResult(text, 4, 5)
@@ -1153,3 +1157,50 @@ def test_connection_config_com_falha_no_keystore_vira_auth_error(monkeypatch):
         connections.connection_config(connection["id"])
     assert str(err.value) == "não foi possível ler a chave da conexão"
     assert err.value.__cause__ is None
+
+
+# ── retomada da sessão no CLI do Claude ──
+def test_retomada_mantem_isolamento_system_prompt_modelo_e_esforco(monkeypatch):
+    monkeypatch.setattr(claude_cli, "claude_cli_path", lambda: "/bin/claude")
+    args, _ = claude_cli._build_agent_args("opus", "sistema", "high", resume="sess-1")
+    assert args[:4] == ["/bin/claude", "-p", "--resume", "sess-1"]
+    for flag in claude_cli._ISOLATION:
+        assert flag in args
+    assert args[args.index("--system-prompt") + 1].startswith("sistema")
+    assert args[args.index("--model") + 1] == "opus"
+    assert args[args.index("--effort") + 1] == "high"
+
+
+def test_sem_retomada_nao_entra_o_resume(monkeypatch):
+    monkeypatch.setattr(claude_cli, "claude_cli_path", lambda: "/bin/claude")
+    args, _ = claude_cli._build_agent_args("opus", "sistema", "high")
+    assert "--resume" not in args
+
+
+def test_provedor_passa_a_sessao_pedida(monkeypatch, tmp_path):
+    seen = {}
+
+    async def fake_run(model, system_prompt, user_message, effort, workspace, on_activity,
+                       resume_session=None):
+        seen["resume"] = resume_session
+        return llm_base.AgentResult("pronto", 1, 1)
+    monkeypatch.setattr(claude_cli, "run_agent_async", fake_run)
+    request = llm_base.AgentRequest(model="opus", system_prompt="s", user_message="u",
+                                    workspace=tmp_path, resume_session="sess-9")
+    asyncio.run(claude_cli.ClaudeCliProvider().run(request))
+    assert seen["resume"] == "sess-9"
+
+
+@pytest.mark.parametrize("detail, kind", [
+    ("No conversation found with session ID 1a2b", SessionUnavailableError),
+    ("Error: Prompt is too long", ContextFullError),
+    ("context window exceeded", ContextFullError),
+])
+def test_textos_da_retomada_sao_classificados(detail, kind):
+    assert isinstance(claude_cli.classify_cli_error("falhou", detail), kind)
+
+
+def test_so_o_claude_cli_declara_a_retomada():
+    assert claude_cli.ClaudeCliProvider().supports_resume is True
+    assert codex_cli.CodexCliProvider().supports_resume is False
+    assert llm_loop.LoopProvider.supports_resume is False

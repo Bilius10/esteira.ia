@@ -16,7 +16,9 @@ from app import database
 from app.events import global_bus
 from app.models import IssueInfo, RunStatus, StepStatus, TaskInput, TaskInputRequest, TaskSettings
 from app.pipeline import lifecycle
-from app.pipeline.engine import RUNS
+from app.models import AnalystOutput, PlanOutput
+from app.pipeline.agents.prompting import PLAN_EXCERPTS_STALE
+from app.pipeline.engine import CODER_SESSION_KEY, RUNS, PipelineEngine
 from app.pipeline.llm.base import ConnectionTestResult
 from app.processes import connections
 from tests.conftest import (
@@ -768,3 +770,62 @@ def test_update_sem_conexao_mantem_a_atual_e_a_copia():
         lifecycle.update(ctx, TaskInputRequest(**body, connection_id=str(uuid.uuid4())))
     assert err.value.status_code == 422
     assert ctx.task_input.connection_id == other["id"]
+
+
+# ── sessão do Coder: quando ela não vale mais ──
+SESSAO = {"id": "s1", "saved_at": time.time(), "attempt": 1}
+
+
+def test_escalonamento_comeca_sessao_nova_do_coder():
+    ctx = make_ctx()
+    ctx.set_output(CODER_SESSION_KEY, SESSAO)
+    ctx.run.step("s9").extra["escalation"] = {"gaps": ["faltou o teste"]}
+    ctx.begin("s9")
+    assert ctx.run.outputs[CODER_SESSION_KEY] is None
+    assert ctx.delta["source"] == "escalation"
+
+
+def test_replanejar_e_clonar_de_novo_comecam_sessao_nova(agents):
+    ctx = make_ctx()
+    ctx.set_output(CODER_SESSION_KEY, SESSAO)
+    asyncio.run(PipelineEngine().run(ctx))
+    assert ctx.run.status == RunStatus.DONE
+    assert ctx.run.outputs[CODER_SESSION_KEY] is None
+
+
+def test_ajuste_pedido_no_pr_comeca_sessao_nova(agents, monkeypatch):
+    import app.processes.git_ops as git_ops_mod
+    from app.pipeline.steps import step11_ci
+
+    ctx = make_ctx()
+    asyncio.run(PipelineEngine().run(ctx))
+    ctx.set_output(CODER_SESSION_KEY, SESSAO)
+    monkeypatch.setattr(git_ops_mod, "sync_with_remote", lambda *a, **k: (True, ""))
+
+    pr = {"branch_name": ctx.branch_name, "commit_sha": "abc123"}
+    destino = asyncio.run(step11_ci._start_round(ctx, pr, "mude isto", pr_info()))
+    assert destino.endswith("s2")
+    assert ctx.run.outputs[CODER_SESSION_KEY] is None
+    assert ctx.delta["source"] == "pr_review"
+
+
+def test_tarefa_antiga_sem_os_campos_novos_abre_depois_do_reinicio(agents):
+    ctx = make_ctx()
+    asyncio.run(PipelineEngine().run(ctx))
+    task_id = ctx.run.task_id
+
+    # Como era antes desta entrega: sem token_usage.json, sem sessão guardada e sem excerpts.
+    outputs = dict(ctx.run.outputs)
+    for key in ("token_usage.json", CODER_SESSION_KEY, PLAN_EXCERPTS_STALE):
+        outputs.pop(key, None)
+    for name in ("analyst_output.json", "plan_output.json"):
+        outputs[name] = {k: v for k, v in outputs[name].items() if k != "excerpts"}
+    database.update_run_outputs(task_id, outputs)
+
+    restart()
+    restaurada = database.get_run_full(task_id)["outputs"]
+    assert "excerpts" not in restaurada["plan_output.json"]
+    assert AnalystOutput(**restaurada["analyst_output.json"]).excerpts == []
+    assert PlanOutput(**restaurada["plan_output.json"]).excerpts == []
+    assert restaurada.get(CODER_SESSION_KEY) is None
+    assert restaurada.get("token_usage.json") is None

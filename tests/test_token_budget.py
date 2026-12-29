@@ -24,7 +24,9 @@ from app.pipeline import lifecycle
 from app.pipeline.agents import prompting
 from app.pipeline.engine import RUNS, TokenBudgetStopped, get_run
 from app.pipeline.llm import loop as loop_mod
-from app.pipeline.llm.base import AgentResult, FormatRejected, Provider, StopReason, TextDelta
+from app.pipeline.llm.base import (
+    AgentResult, FormatRejected, Provider, StopReason, TextDelta, Usage,
+)
 from app.pipeline.llm.errors import TransientError
 from app.pipeline.retry import retry_agent_call
 from app.processes import issue_sync, repos
@@ -308,7 +310,7 @@ class TwoCalls(Provider):
         for _ in range(2):
             await request.before_call()
             self.calls += 1
-            request.on_usage(40, 20)
+            request.on_usage(Usage(input_tokens=40, output_tokens=20))
         return AgentResult('{"ok": 1}', input_tokens=80, output_tokens=40)
 
 
@@ -388,7 +390,8 @@ def test_loop_informa_o_uso_de_cada_chamada(ws, monkeypatch):
                                               output_tokens=2)],
                         answer("im", input_tokens=23, output_tokens=7))
     seen = []
-    harness = make_loop(client, ws, on_usage=lambda i, o: seen.append((i, o)))
+    harness = make_loop(client, ws,
+                        on_usage=lambda u: seen.append((u.input_total, u.output_tokens)))
     result = asyncio.run(harness.run())
     assert seen == [(110, 5), (1, 2), (23, 7)]
     assert (result.text, result.input_tokens, result.output_tokens) == ("ruim", 134, 14)
@@ -399,7 +402,7 @@ def test_loop_informa_o_uso_das_tentativas_que_falharam(ws):
                         answer("ok", input_tokens=1, output_tokens=1))
     seen = []
     harness = make_loop(client, ws, max_attempts=2, retry_wait_s=0,
-                        on_usage=lambda i, o: seen.append((i, o)))
+                        on_usage=lambda u: seen.append((u.input_total, u.output_tokens)))
     result = asyncio.run(harness.run())
     assert seen == [(3, 4), (1, 1)]
     assert (result.input_tokens, result.output_tokens) == (4, 5)
@@ -409,7 +412,7 @@ def test_loop_esgotado_informa_cada_falha_e_soma_no_erro(ws):
     client = FakeClient(TransientError("a").add_usage(1, 1), TransientError("b").add_usage(2, 2))
     seen = []
     harness = make_loop(client, ws, max_attempts=2, retry_wait_s=0,
-                        on_usage=lambda i, o: seen.append((i, o)))
+                        on_usage=lambda u: seen.append((u.input_total, u.output_tokens)))
     with pytest.raises(TransientError) as err:
         asyncio.run(harness.run())
     assert seen == [(1, 1), (2, 2)]

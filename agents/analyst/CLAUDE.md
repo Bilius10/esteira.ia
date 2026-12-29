@@ -55,6 +55,14 @@ Responda **somente** com um objeto JSON válido, sem comentários:
   "constraints": ["<restrições e incertezas>"],
   "complexity": "baixa|média|alta",
   "cognitive_base": "agents/analyst/CLAUDE.md",
-  "task_ref": "<task_id>"
+  "task_ref": "<task_id>",
+  "excerpts": [
+    { "file": "path/relativo", "start": 120, "end": 168, "why": "o que importa aqui" }
+  ]
 }
 ```
+
+`excerpts` é opcional e indica as linhas que o Planner e o Coder vão precisar ler ou alterar
+(contadas a partir de 1, as duas inclusas). A esteira lê essas linhas no disco e cola o código
+no prompt do próximo agente: não copie código na sua resposta. Prefira poucos trechos curtos,
+só o que realmente importa; um trecho com linhas que não existem é descartado com aviso.

@@ -82,6 +82,14 @@ WAIT_MARKS = ("checkpoint", "awaiting_review", "agent_live", "budget")
 # Ao tentar de novo, os logs anteriores ficam e a nova execução aparece depois deles.
 KEEP_LOGS_STEPS = frozenset({"s2", "s4", "s7", "s9"})
 
+# Artefato com o gasto de tokens por execução de agente (detalhamento; o total da tarefa
+# continua em ``run.tokens``).
+TOKEN_USAGE = "token_usage.json"
+
+# Marca da sessão guardada do Coder, para a correção continuar a mesma conversa. Fica aqui
+# (e não em step06_coder) porque as etapas que a invalidam não importam o Coder.
+CODER_SESSION_KEY = "_coder_session"
+
 # Decisões aceitas na pausa do teto de tokens.
 BUDGET_CONTINUE = "continue"
 BUDGET_UNLIMITED = "unlimited"
@@ -451,6 +459,35 @@ class RunContext:
         (run_dir / name).write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
         self.set_output(name, data)
 
+    def record_token_usage(self, step_id: str, agent: str, execution: int, attempt: int,
+                           input_tokens: int, cache_write_tokens: int, cache_read_tokens: int,
+                           output_tokens: int) -> None:
+        """Acrescenta um registro de gasto ao artefato ``token_usage.json``.
+
+        É só um detalhamento por execução de agente: o total da tarefa e o teto de tokens
+        continuam vindo de ``add_tokens``, que este método não toca. Uma tarefa antiga, sem o
+        artefato, começa uma lista nova.
+        """
+        data = self.run.outputs.get(TOKEN_USAGE)
+        if not isinstance(data, dict) or not isinstance(data.get("executions"), list):
+            data = {"task_id": self.run.task_id, "executions": []}
+        entrada = max(0, int(input_tokens))
+        gravacao = max(0, int(cache_write_tokens))
+        leitura = max(0, int(cache_read_tokens))
+        saida = max(0, int(output_tokens))
+        data["executions"].append({
+            "step": step_id,
+            "agent": agent,
+            "execution": max(1, int(execution)),
+            "attempt": max(1, int(attempt)),
+            "input_tokens": entrada,
+            "cache_write_tokens": gravacao,
+            "cache_read_tokens": leitura,
+            "output_tokens": saida,
+            "total_tokens": entrada + gravacao + leitura + saida,
+        })
+        self.save_output(TOKEN_USAGE, data)
+
     # ---- início e fim ----
     def begin(self, start_at: Optional[str] = None) -> int:
         """Marca a run como em execução e devolve o índice da primeira etapa a rodar."""
@@ -464,6 +501,8 @@ class RunContext:
                     "task_id": self.run.task_id, "attempt": 1,
                     "gaps": escalation.get("gaps", []), "source": "escalation",
                 })
+                # Série nova do Coder: a conversa anterior não vale mais.
+                self.set_output(CODER_SESSION_KEY, None)
                 first = ORDER.index("s7")
             for step_id in ORDER[first:]:
                 # As etapas de agente mantêm os logs das execuções anteriores; as outras recomeçam.

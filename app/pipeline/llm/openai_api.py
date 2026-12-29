@@ -964,11 +964,10 @@ class OpenAIClient(ModelClient):
                 yield event
         except HttpStatusError as exc:
             usage = state.usage
-            raise classify_http_error(exc).add_usage(usage.input_total,
-                                                     usage.output_tokens) from None
+            raise classify_http_error(exc).add_usage_of(usage) from None
         except ProviderError as exc:
             usage = state.usage
-            exc.add_usage(usage.input_total, usage.output_tokens)
+            exc.add_usage_of(usage)
             raise
 
 

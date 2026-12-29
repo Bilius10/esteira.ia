@@ -23,10 +23,18 @@ comum ``cli_process`` (``app/pipeline/llm/cli_process.py``), a mesma usada pelo
 leitura) continuam importáveis daqui e são os mesmos objetos da peça comum.
 
 A chamada devolve um ``AgentResult`` com o texto final e os tokens (os de entrada incluem
-os lidos e os gravados no cache); as falhas saem como subclasses de ``ProviderError``
-(``classify_cli_error``), com os tokens gastos (``add_usage``). A correção de formato do CLI
-é uma chamada nova, feita por ``call_agent`` (``handles_format_correction = False``), e quem
-repete as falhas repetíveis também é ``call_agent`` (``handles_retries = False``).
+os lidos e os gravados no cache, que também vêm separados em ``cache_read_tokens`` e
+``cache_write_tokens``); as falhas saem como subclasses de ``ProviderError``
+(``classify_cli_error``), com os tokens gastos e as mesmas partes do cache (``add_usage``).
+A correção de formato do CLI é uma chamada nova, feita por ``call_agent``
+(``handles_format_correction = False``), e quem repete as falhas repetíveis também é
+``call_agent`` (``handles_retries = False``).
+
+Retomada (``supports_resume = True``): o resultado traz o ``session_id`` da conversa, e um
+pedido com ``resume_session`` continua aquela sessão (``--resume <id>``), com os mesmos
+argumentos de isolamento, system prompt, modelo e esforço, enviando só o texto novo. A sessão
+que não existe mais sai como ``SessionUnavailableError`` e o contexto cheio como
+``ContextFullError``: quem pediu a retomada refaz a chamada em sessão nova.
 
 Mensagens: toda falha diz o que fazer. O programa ausente (``_NOT_INSTALLED``) pede para
 instalar com ``npm install -g @anthropic-ai/claude-code`` e rodar ``claude auth login``; a falta
@@ -90,10 +98,12 @@ from app.pipeline.llm.cli_process import (
 from app.pipeline.llm.errors import (
     HINT_TRANSIENT,
     AuthError,
+    ContextFullError,
     NoCreditError,
     PermanentError,
     ProviderError,
     RateLimitError,
+    SessionUnavailableError,
     TransientError,
 )
 
@@ -125,8 +135,9 @@ def _str(value: Any) -> str:
     return value if isinstance(value, str) else ""
 
 
-# Resposta recomeçada do zero: abre o objeto pela chave ``files``.
-_RESTART_RE = re.compile(r'\s*(?:```(?:json)?\s*)?\{\s*"files"\s*:')
+# Resposta recomeçada do zero: abre o objeto pela chave ``files`` ou ``edits`` (a entrega do
+# Coder pode trazer só os trechos editados).
+_RESTART_RE = re.compile(r'\s*(?:```(?:json)?\s*)?\{\s*"(?:files|edits)"\s*:')
 
 
 class StreamParser:
@@ -157,7 +168,8 @@ class StreamParser:
         Um texto sem ferramenta encerra o turno do agente. Se outra mensagem vem logo
         depois, é a continuação de uma resposta cortada pelo limite de tokens. O agente pode
         reler arquivos antes de continuar: o começo da resposta fica guardado em ``_cut``. Se
-        ele recomeça a resposta do zero, o começo guardado não vale mais.
+        ele recomeça a resposta do zero (pela chave ``files`` ou ``edits``), o começo
+        guardado não vale mais.
         """
         text = "".join(text for _, text in self._parts)
         if self._cut and not _RESTART_RE.match(text):
@@ -289,6 +301,12 @@ _CREDIT_PATTERNS = ("credit balance is too low",)
 _AUTH_PATTERNS = ("not logged in", "invalid api key", "authentication_error", "/login")
 _RATE_LIMIT_PATTERNS = ("rate_limit_error", "too many requests", "quota", "rate limit", "usage limit")
 _TRANSIENT_PATTERNS = ("overloaded_error", "overloaded", "529")
+# Sessão pedida em ``--resume`` que não existe mais: quem pediu a retomada refaz a chamada em
+# sessão nova, com o prompt completo.
+_SESSION_MISSING_PATTERNS = ("no conversation found with session id",)
+# Contexto cheio na conversa retomada. O texto exato do CLI pode variar entre versões: as
+# três formas conhecidas ficam aqui, em um lugar só.
+_CONTEXT_FULL_PATTERNS = ("prompt is too long", "context window", "context length")
 
 # ── Mensagens ao usuário: cada uma diz o que fazer ──
 # Programa ausente: o mesmo texto no teste da conexão e na execução do agente. O login é
@@ -307,6 +325,8 @@ _HINT_RATE_LIMIT = ("Limite da assinatura atingido: a esteira tenta de novo sozi
 _HINT_TRANSIENT = HINT_TRANSIENT
 _HINT_PERMANENT = ("Confira o modelo escolhido (default, opus, sonnet ou haiku) e clique em "
                    "Tentar de novo.")
+_HINT_CONTEXT_FULL = ("O contexto do modelo encheu: divida a tarefa ou crie-a com um modelo de "
+                      "contexto maior.")
 
 
 def _matches(text: str, patterns: tuple[str, ...]) -> bool:
@@ -315,6 +335,12 @@ def _matches(text: str, patterns: tuple[str, ...]) -> bool:
 
 def _cli_error_kind(low: str) -> tuple[type[ProviderError], str]:
     """Classe do erro e a dica de ação para o texto de erro do CLI (já em minúsculas)."""
+    # Os dois casos da retomada vêm antes: quem pediu `--resume` trata cada um seguindo em
+    # sessão nova, em vez de falhar a etapa.
+    if _matches(low, _SESSION_MISSING_PATTERNS):
+        return SessionUnavailableError, _HINT_PERMANENT
+    if _matches(low, _CONTEXT_FULL_PATTERNS):
+        return ContextFullError, _HINT_CONTEXT_FULL
     if _matches(low, _CREDIT_PATTERNS):
         return NoCreditError, _HINT_NO_CREDIT
     if _matches(low, _AUTH_PATTERNS):
@@ -329,10 +355,10 @@ def _cli_error_kind(low: str) -> tuple[type[ProviderError], str]:
 def classify_cli_error(message: str, detail: str) -> ProviderError:
     """Traduz o texto de erro do CLI (``detail``) no erro tipado com ``message``.
 
-    Ordem: sem saldo, autenticação, limite temporário, sobrecarga e, no resto, erro
-    definitivo. O CLI não tem campo estruturado com a espera sugerida, por isso o limite
-    temporário sai sem ``retry_after``. A mensagem termina com a dica de ação da classe
-    (``_HINT_*``, por ``add_hint``).
+    Ordem: sessão retomada que não existe mais, contexto cheio, sem saldo, autenticação,
+    limite temporário, sobrecarga e, no resto, erro definitivo. O CLI não tem campo
+    estruturado com a espera sugerida, por isso o limite temporário sai sem ``retry_after``.
+    A mensagem termina com a dica de ação da classe (``_HINT_*``, por ``add_hint``).
     """
     kind, hint = _cli_error_kind((detail or "").lower())
     return kind(message).add_hint(hint)
@@ -355,11 +381,20 @@ def claude_cli_path() -> Optional[str]:
 
 
 def _build_agent_args(model: str, system_prompt: str, effort: str,
-                      partial: bool = False) -> tuple[list[str], dict[str, str]]:
+                      partial: bool = False,
+                      resume: Optional[str] = None) -> tuple[list[str], dict[str, str]]:
+    """Argumentos e ambiente da chamada ao CLI.
+
+    Com ``resume``, a chamada continua a sessão daquele id (``--resume``) e mantém os mesmos
+    argumentos de isolamento, system prompt, modelo e esforço.
+    """
     claude = claude_cli_path()
     if not claude:
         raise PermanentError(_NOT_INSTALLED)
-    args = [claude, "-p", *_ISOLATION, "--output-format", "stream-json", "--verbose"]
+    args = [claude, "-p"]
+    if resume:
+        args += ["--resume", resume]
+    args += [*_ISOLATION, "--output-format", "stream-json", "--verbose"]
     if partial:
         args.append("--include-partial-messages")
     args += ["--system-prompt", system_prompt + _REPOSITORY_ACCESS]
@@ -410,13 +445,18 @@ def _result_from_stream(result: Optional[dict], stderr_head: str, stdout_head: s
 
     A entrada soma os tokens normais (``input_tokens``), os lidos do cache
     (``cache_read_input_tokens``) e os gravados no cache (``cache_creation_input_tokens``),
-    também nos caminhos de erro.
+    também nos caminhos de erro. As duas partes do cache vão separadas no resultado
+    (``cache_read_tokens`` e ``cache_write_tokens``) e no erro. Sem o evento final (caminho de
+    erro sem ``usage``), os quatro valores ficam zerados.
+
+    ``session_id`` é o id da conversa informado pelo evento final, quando há: é o que permite
+    retomar a sessão na chamada seguinte. Ele nunca entra em prompt nem em log.
     """
     usage = result.get("usage") if isinstance(result, dict) else None
     usage = usage if isinstance(usage, dict) else {}
-    input_tokens = (_int(usage.get("input_tokens"))
-                    + _int(usage.get("cache_read_input_tokens"))
-                    + _int(usage.get("cache_creation_input_tokens")))
+    cache_read = _int(usage.get("cache_read_input_tokens"))
+    cache_write = _int(usage.get("cache_creation_input_tokens"))
+    input_tokens = _int(usage.get("input_tokens")) + cache_read + cache_write
     output_tokens = _int(usage.get("output_tokens"))
     if returncode != 0:
         # Sem stderr, o texto do evento final costuma explicar a falha (ex.: quota): a
@@ -424,18 +464,21 @@ def _result_from_stream(result: Optional[dict], stderr_head: str, stdout_head: s
         final_text = str(result.get("result") or "") if isinstance(result, dict) else ""
         err = (stderr_head or final_text or stdout_head or "").strip()[:300]
         raise classify_cli_error(f"CLI do Claude falhou (rc={returncode}): {err}", err).add_usage(
-            input_tokens, output_tokens)
+            input_tokens, output_tokens, cache_read=cache_read, cache_write=cache_write)
     if not isinstance(result, dict):
         raise PermanentError(_INVALID_JSON)
     if result.get("is_error") or result.get("subtype") not in (None, "success"):
         detail = str(result.get("result", ""))
         raise classify_cli_error(f"CLI do Claude retornou erro: {detail[:200]}", detail).add_usage(
-            input_tokens, output_tokens)
+            input_tokens, output_tokens, cache_read=cache_read, cache_write=cache_write)
     text = answer or result.get("result", "") or ""
     return AgentResult(
         text=text if isinstance(text, str) else str(text),
         input_tokens=input_tokens,
         output_tokens=output_tokens,
+        cache_read_tokens=cache_read,
+        cache_write_tokens=cache_write,
+        session_id=_str(result.get("session_id")) or None,
     )
 
 
@@ -446,12 +489,16 @@ async def run_agent_async(
     effort: str = "medium",
     workspace: Optional[Path] = None,
     on_activity: Optional[ActivityCallback] = None,
+    resume_session: Optional[str] = None,
 ) -> AgentResult:
     """Invoca um agente dentro de ``workspace`` e lê o stream-json do CLI em tempo real.
 
     ``on_activity`` (opcional) recebe cada ``Activity`` assim que ela acontece; um erro no
     callback é ignorado e nunca derruba o agente. Cancelar a tarefa encerra o CLI
     (terminate, 5 s, kill), pela execução comum ``cli_process.run_process``.
+
+    ``resume_session`` (opcional) continua a sessão daquele id, e aí ``user_message`` é só o
+    texto novo da conversa. Sem ele, a chamada é uma sessão nova, como sempre.
     """
     if workspace is None or not workspace.is_dir():
         raise PermanentError("o repositório clonado desta tarefa não existe mais")
@@ -459,7 +506,8 @@ async def run_agent_async(
     if not claude:
         raise PermanentError(_NOT_INSTALLED)
     partial = await _partial_messages_supported(claude)
-    args, env = _build_agent_args(model, system_prompt, effort, partial=partial)
+    args, env = _build_agent_args(model, system_prompt, effort, partial=partial,
+                                  resume=resume_session)
     parser = StreamParser()
 
     def handle_line(raw: bytes) -> None:
@@ -652,7 +700,11 @@ async def check_cli_connection() -> ConnectionTestResult:
 
 # ──────────────────────────── provedor ────────────────────────────
 class ClaudeCliProvider(Provider):
-    """Provedor que roda cada agente numa sessão nova do CLI do Claude."""
+    """Provedor que roda cada agente numa sessão nova do CLI do Claude.
+
+    A sessão nova continua sendo o padrão: a retomada (``--resume``) só acontece quando o
+    pedido traz ``resume_session``, e aí ``user_message`` é só o texto novo da conversa.
+    """
 
     kind = "claude_cli"
     # Cada chamada do CLI é uma sessão nova: a correção de formato é uma chamada nova,
@@ -661,12 +713,16 @@ class ClaudeCliProvider(Provider):
     # No CLI, quem repete as falhas repetíveis é call_agent (retry_agent_call em volta de
     # provider.run): cada tentativa é uma sessão nova do CLI.
     handles_retries = False
+    # O CLI sabe continuar uma conversa anterior por id (``--resume``), lendo o contexto do
+    # cache em vez de reenviar o prompt inteiro.
+    supports_resume = True
 
     async def run(self, request: AgentRequest,
                   on_activity: Optional[ActivityCallback] = None) -> AgentResult:
         return await run_agent_async(
             request.model, request.system_prompt, request.user_message,
             request.effort, request.workspace, on_activity,
+            resume_session=request.resume_session,
         )
 
     async def test_connection(self, config: ConnectionConfig) -> ConnectionTestResult:

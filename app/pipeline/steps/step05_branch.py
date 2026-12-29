@@ -12,7 +12,7 @@ from typing import Optional
 from app import config
 from app.config import settings
 from app.models import LogLevel, StepStatus
-from app.pipeline.engine import CONTINUE, STOP, RunContext, register
+from app.pipeline.engine import CODER_SESSION_KEY, CONTINUE, STOP, RunContext, register
 from app.pipeline.retry import retry_git
 from app.processes import attachments, git_ops
 from app.processes.runner import offload
@@ -29,6 +29,8 @@ def _slug(text: str) -> str:
 async def criar_branch(ctx: RunContext) -> Optional[str]:
     ctx.set_status("s6", StepStatus.RUNNING)
     ctx.workspace = None
+    # Clone novo: o disco não corresponde mais à conversa guardada do Coder.
+    ctx.set_output(CODER_SESSION_KEY, None)
     dest = config.WORKSPACES_DIR / ctx.run.task_id
     base = ctx.task_input.base_branch
     ctx.log("s6", LogLevel.INFO, f"$ git clone {ctx.task_input.repo_url} (branch: {base})")

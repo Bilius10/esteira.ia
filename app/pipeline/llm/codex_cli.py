@@ -349,6 +349,8 @@ class CodexEventParser:
     * ``input_tokens`` e ``output_tokens``: soma de todos os ``turn.completed.usage``. A
       entrada já inclui os tokens em cache (``cached_input_tokens``) e a saída já inclui os de
       raciocínio (``reasoning_output_tokens``): somá-los de novo contaria em dobro;
+    * ``cache_read_tokens``: a parte da entrada lida do cache (``cached_input_tokens``),
+      separada do total sem recontagem, para o detalhamento por agente;
     * ``failure``: mensagem do último ``turn.failed`` ou ``error``; ``turn_failed`` diz se
       houve ``turn.failed``. Um ``error`` sozinho não decide a falha: o CLI pode se recuperar
       e responder.
@@ -362,6 +364,7 @@ class CodexEventParser:
         self.last_message: Optional[str] = None
         self.input_tokens = 0
         self.output_tokens = 0
+        self.cache_read_tokens = 0
         self.failure = ""
         self.turn_failed = False
         self._seen_commands: set[str] = set()
@@ -421,8 +424,12 @@ class CodexEventParser:
     def _add_usage(self, usage: Any) -> None:
         if not isinstance(usage, dict):
             return
-        self.input_tokens += to_int(usage.get("input_tokens"))
+        entrada = to_int(usage.get("input_tokens"))
+        self.input_tokens += entrada
         self.output_tokens += to_int(usage.get("output_tokens"))
+        # ``cached_input_tokens`` já está dentro de ``input_tokens``: separar a parte lida do
+        # cache sem nunca passar da entrada do evento mantém a soma igual ao total.
+        self.cache_read_tokens += min(to_int(usage.get("cached_input_tokens")), entrada)
 
 
 # ──────────────────────────── erros ────────────────────────────
@@ -472,11 +479,14 @@ def _result(parser: CodexEventParser, out: ProcessOutput, model: str) -> AgentRe
         detail = detail[:_DETAIL_MAX] or f"código de saída {out.returncode}"
         context = f"{parser.failure}\n{out.stderr_head}"
         raise classify_codex_error(detail, model, context).add_usage(
-            parser.input_tokens, parser.output_tokens)
+            parser.input_tokens, parser.output_tokens,
+            cache_read=parser.cache_read_tokens)
     if parser.last_message is None:
-        raise PermanentError(_NO_RESPONSE).add_usage(parser.input_tokens, parser.output_tokens)
+        raise PermanentError(_NO_RESPONSE).add_usage(
+            parser.input_tokens, parser.output_tokens, cache_read=parser.cache_read_tokens)
     return AgentResult(text=parser.last_message, input_tokens=parser.input_tokens,
-                       output_tokens=parser.output_tokens)
+                       output_tokens=parser.output_tokens,
+                       cache_read_tokens=parser.cache_read_tokens)
 
 
 # ──────────────────────────── chamada ao CLI ────────────────────────────

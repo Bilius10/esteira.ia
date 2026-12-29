@@ -13,7 +13,7 @@ export function initPlanModal(onDecision) {
     <div class="plan-box" role="dialog" aria-modal="true" aria-labelledby="planTitle">
       <div class="plan-header">
         <div>
-          <div class="plan-title" id="planTitle">Aprovação do plano</div>
+          <h2 class="plan-title" id="planTitle">Confira o plano</h2>
           <div class="plan-sub" id="planBranch"></div>
         </div>
         <button class="detail-close" id="planClose" title="Fechar (Esc)">\u2715</button>
@@ -22,8 +22,8 @@ export function initPlanModal(onDecision) {
       <div class="plan-footer">
         <textarea id="planFeedback" rows="3" aria-label="Ajuste no plano" placeholder="Para pedir um ajuste, descreva o que deve mudar no plano..."></textarea>
         <div class="plan-buttons">
-          <button class="action-btn secondary" id="planReject">Pedir ajuste</button>
-          <button class="action-btn primary" id="planApprove">Aprovar plano</button>
+          <button type="button" class="action-btn secondary" id="planReject">Pedir ajuste</button>
+          <button type="button" class="action-btn gold" id="planApprove">Aprovar</button>
         </div>
       </div>
     </div>`;
@@ -65,7 +65,10 @@ export function openPlanModal(taskId, { steps = [], branch_name: branch = '' }) 
   field.value = _drafts.get(taskId) || '';
   field.classList.remove('invalid');
   _overlay.classList.add('open');
-  overlayOpened(hidePlanModal);
+  overlayOpened(hidePlanModal, {
+    root: _overlay.querySelector('.plan-box'),
+    initialFocus: _overlay.querySelector('#planApprove'),
+  });
 }
 
 export function closePlanModal() {

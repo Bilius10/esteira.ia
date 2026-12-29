@@ -462,26 +462,68 @@ app/
     keystore.py        chaves das conexões (ESTEIRA_KEYS_DIR, 0700/0600)
 agents/<agente>/CLAUDE.md   bases cognitivas isoladas (mesmo nome para todos os provedores)
 web/
-  index.html           página principal (Kanban board)
-  styles.css           design tokens + layout global + Kanban
-  detail.css           estilos da tela de detalhe e do popup do plano
-  form.css             estilos do formulário nova tarefa e do painel de repositórios
-  mobile.css           ajustes para celular (até 700px)
-  js/app.js            bootstrap, init, event listeners globais
+  index.html           topo fixo + a tela da rota atual
+  styles.css           tema, tipografia, botões, campos e as janelas
+  topbar.css           topo fixo (navegação, sino e Nova tarefa)
+  board.css            quadro de 5 colunas, cards e primeiro uso
+  notifications.css    tela de Notificações
+  task.css             detalhe da tarefa e 'Tarefa criada'
+  form.css             formulários de tarefa, repositório e conexão
+  repos-connections.css  listas de Repositórios e de Conexões
+  js/app.js            bootstrap: topo, rotas e fluxo ao vivo
+  js/router.js         roteador por hash (uma URL por tela)
   js/api.js            funções fetch para a API REST
-  js/sse.js            gerenciamento de conexões SSE (global + per-run)
-  js/board.js          lógica do Kanban (colunas, cards, movimentação)
-  js/drawer.js         tela de detalhe (etapas, logs, diff, artefatos)
-  js/plan-modal.js     popup de aprovação do plano
-  js/confirm-modal.js  confirmação antes de excluir
-  js/overlay.js        Voltar e Esc fecham a tela aberta
-  js/form.js           lógica do formulário de nova tarefa
-  js/repo-form.js      painel de cadastro, edição e remoção de repositórios
-  js/connections.js    tela de Conexões (cadastro, teste e modelos)
+  js/sse.js            conexões SSE (quadro compartilhado + por tarefa)
+  js/attention.js      quem espera por você (sino e Notificações)
+  js/phases.js         as 5 colunas, as 3 fases e os textos de situação
+  js/topbar.js         topo fixo
+  js/card.js           card do quadro e linha das Concluídas
+  js/first-use.js      primeiro uso em 3 passos
+  js/screen-board.js   tela Quadro
+  js/screen-notifications.js  tela Notificações
+  js/screen-task.js    detalhe da tarefa
+  js/task-steps.js     aba Etapas (3 fases, 14 etapas)
+  js/task-changes.js   aba Alterações
+  js/task-logs.js      aba Logs e a formatação das linhas
+  js/task-about.js     bloco 'Sobre a tarefa'
+  js/screen-task-form.js      criar e editar tarefa
+  js/task-config.js    seção 'Configuração' do formulário de tarefa
+  js/screen-task-created.js   tela 'Tarefa criada'
+  js/screen-repos.js          lista de repositórios
+  js/screen-repo-form.js      cadastro e edição de repositório
+  js/screen-connections.js    lista de conexões
+  js/screen-connection-form.js  cadastro e edição de conexão
+  js/connection-meta.js       textos e dados dos tipos de conexão
+  js/plan-modal.js     janela de aprovação do plano
+  js/budget-modal.js   janela do teto de tokens
+  js/confirm-modal.js  confirmação antes de uma ação sem volta
+  js/overlay.js        Voltar e Esc fecham só a janela de cima
   js/model-combo.js    campo de modelo com a lista da conexão
-  js/utils.js          helpers (formatação de tempo, truncar texto)
+  js/utils.js          helpers (tempo, tokens, campos, atualização por chave)
 tests/                 suíte offline (pytest)
 ```
+
+### Telas da interface
+
+Cada tela tem a sua URL (`#/`), então recarregar mantém a tela e o Voltar do
+navegador volta uma tela; as janelas (plano, teto de tokens e confirmação) ficam
+no histórico e o Voltar fecha só a janela.
+
+| Rota | Tela |
+| --- | --- |
+| `#/` | Quadro: A fazer, Planejando, Construindo, Entregando e Concluídas |
+| `#/notificacoes` | Tudo que espera por você, da espera mais antiga para a mais nova |
+| `#/tarefas/nova`, `#/tarefas/<id>/editar` | Formulário da tarefa |
+| `#/tarefas/<id>` | Detalhe: situação, etapas, alterações, logs e 'Sobre a tarefa' |
+| `#/tarefas/<id>/criada` | Confirmação da criação |
+| `#/repositorios`, `#/repositorios/novo`, `#/repositorios/<id>/editar` | Repositórios |
+| `#/conexoes`, `#/conexoes/nova`, `#/conexoes/<id>/editar` | Conexões |
+
+Uma tarefa espera pelo usuário em quatro casos (`RunContext.attention`): plano
+esperando aprovação, teto de tokens atingido, Pull Request esperando revisão e
+tarefa parada com erro. É a mesma regra para a borda do card, para
+`GET /api/notifications`, para o número do sino e para o `awaiting` do resumo: o
+aviso some sozinho quando a tarefa deixa de esperar, sem 'marcar como lida'.
 
 ### Contratos de handoff
 

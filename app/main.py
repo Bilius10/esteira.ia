@@ -30,12 +30,25 @@ from app.models import (
     TaskInputRequest,
 )
 from app.pipeline import lifecycle, steps  # noqa: F401  (steps registra os handlers)
-from app.pipeline.engine import RUNS, RunContext, create_run, get_run, init_semaphore
+from app.pipeline.engine import (
+    RUNS,
+    RunContext,
+    create_run,
+    get_run,
+    init_semaphore,
+    pending_attention,
+)
 from app.processes import attachments, connections, issue_sync, repos
 from app.processes.runner import offload
 
 _CONNECTIONS_PATH = "/api/connections"
 _NOT_BUDGET_PAUSED = "esta tarefa não está pausada pelo teto de tokens"
+
+# Campos do resumo da tarefa que vão em cada notificação (além de ``attention``).
+_NOTIFICATION_KEYS = (
+    "task_id", "title", "repo_id", "repo_url", "status", "phase", "pr_url",
+    "failed_step", "model", "connection_name",
+)
 
 
 @asynccontextmanager
@@ -116,11 +129,15 @@ async def _on_connections_error(_: Request, exc: connections.ConnectionsError) -
     """Erro de conexão: ``{detail}`` e, quando a falha é de um campo, também ``field``.
 
     Vale para as rotas de conexão e para as de tarefas e repositórios que validam o
-    ``connection_id`` (``field = 'connection_id'``). O status continua o do erro.
+    ``connection_id`` (``field = 'connection_id'``). O status continua o do erro. Os dados
+    a mais do erro (``exc.extra``, ex.: ``repos`` no 409 da remoção de conexão em uso) entram
+    no corpo, sem trocar o ``detail``.
     """
     content: dict[str, Any] = {"detail": str(exc)}
     if exc.field:
         content["field"] = exc.field
+    if exc.extra:
+        content.update({key: value for key, value in exc.extra.items() if key != "detail"})
     return JSONResponse(content, status_code=exc.status_code)
 
 
@@ -186,12 +203,17 @@ async def list_runs_endpoint(
     limit: int = 50,
     offset: int = 0,
 ) -> JSONResponse:
-    """Runs do quadro; com ``repo_id``, só as do repositório. ``total`` é sempre global."""
+    """Runs do quadro; com ``repo_id``, só as do repositório. ``total`` é sempre global.
+
+    Cada linha traz ``attention`` (ver ``RunContext.attention``); as linhas só do banco
+    (tarefas concluídas) vêm com ``attention`` nulo.
+    """
     rows = database.list_runs(
         status=status, phase=phase, repo_id=repo_id, limit=limit, offset=offset,
     )
     for row in rows:
         ctx = get_run(row["id"])
+        row["attention"] = None
         if ctx:
             row.update(ctx.card())
     return JSONResponse({
@@ -203,12 +225,31 @@ async def list_runs_endpoint(
 
 @app.get("/api/runs/summary")
 async def runs_summary_endpoint() -> JSONResponse:
+    """Contadores do topo. ``awaiting`` usa a mesma regra das notificações
+    (``pending_attention``)."""
     by_status = database.count_by_status()
     return JSONResponse({
         "active": by_status.get("running", 0) + by_status.get("waiting", 0),
-        "awaiting": by_status.get("waiting", 0),
+        "awaiting": len(pending_attention()),
         "total": sum(by_status.values()),
     })
+
+
+@app.get("/api/notifications")
+async def notifications_endpoint() -> JSONResponse:
+    """Tarefas que esperam pelo usuário: plano, teto de tokens, revisão do PR ou erro.
+
+    Todas as tarefas em memória, de todos os repositórios, sem limite, da espera mais antiga
+    para a mais nova (``attention.since`` crescente). Não existe "marcar como lida": a
+    notificação some quando a tarefa deixa de esperar. ``last_event_id`` permite seguir o SSE
+    do quadro a partir desta leitura.
+    """
+    items = []
+    for ctx, attention in pending_attention():
+        summary = ctx.summary()
+        items.append({**{key: summary[key] for key in _NOTIFICATION_KEYS},
+                      "attention": attention})
+    return JSONResponse({"notifications": items, "last_event_id": global_bus.last_id})
 
 
 @app.get("/api/board/events")
@@ -329,7 +370,8 @@ async def create_run_endpoint(req: TaskInputRequest) -> JSONResponse:
 async def get_run_endpoint(task_id: str) -> JSONResponse:
     """Detalhe da run. Fora da memória (tarefa concluída), lido do banco com a issue, a
     marca de incompleta, o fechamento da issue e a conexão (``connection_id``,
-    ``connection_name`` e ``connection_kind``), no mesmo formato das runs vivas."""
+    ``connection_name`` e ``connection_kind``), no mesmo formato das runs vivas, com
+    ``attention`` nulo."""
     ctx = get_run(task_id)
     if ctx:
         data = json.loads(ctx.run.model_dump_json())
@@ -340,6 +382,7 @@ async def get_run_endpoint(task_id: str) -> JSONResponse:
     task_input = row.get("task_input") or {}
     row["issue"] = task_input.get("issue")
     row["needs_completion"] = bool(task_input.get("needs_completion"))
+    row["attention"] = None
     row.update(database.issue_close_fields(row.get("outputs")))
     row.update(database.run_connection_fields(row.get("task_input")))
     return JSONResponse(row)

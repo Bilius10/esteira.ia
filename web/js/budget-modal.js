@@ -43,9 +43,10 @@ export function initBudgetModal(onDecision) {
         <div class="error-msg budget-error" id="budgetError" role="alert" hidden></div>
       </div>
       <div class="plan-footer">
+        <p class="small" id="budgetStopHint">A etapa atual fica com erro e Tentar de novo continua dali.</p>
         <div class="plan-buttons budget-buttons">
-          <button type="button" class="action-btn danger" id="budgetStop">Parar tarefa</button>
-          <button type="button" class="action-btn primary" id="budgetGo">Continuar</button>
+          <button type="button" class="action-btn danger" id="budgetStop" aria-describedby="budgetStopHint">Parar tarefa</button>
+          <button type="button" class="action-btn gold" id="budgetGo">Continuar</button>
         </div>
       </div>
     </div>`;
@@ -92,8 +93,10 @@ export function openBudgetModal(taskId, { used = 0, limit = 0, step = '' } = {})
   $('#budgetContinue').checked = true;
   if (wasOpen) return;
   _overlay.classList.add('open');
-  overlayOpened(hideBudgetModal);
-  $('#budgetContinue').focus();
+  overlayOpened(hideBudgetModal, {
+    root: _overlay.querySelector('.budget-box'),
+    initialFocus: $('#budgetContinue'),
+  });
 }
 
 export function closeBudgetModal() {

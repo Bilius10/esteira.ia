@@ -1,0 +1,21 @@
+/* ── Repositórios e Conexões (screen-repos.js, screen-connections.js) ────────
+   Listas em linhas com nome, dados, situação (ícone e texto) e as ações, que
+   quebram de linha em 390 px. 'Usada por' aparece quando o servidor recusa a
+   remoção de uma conexão em uso (409).                                         */
+.in-use {
+  flex: 1 1 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 12px 14px;
+  border: 1px solid var(--warn-line);
+  border-radius: 10px;
+  background: #20121f;
+}
+.in-use ul { display: flex; flex-wrap: wrap; gap: 8px 16px; }
+.in-use a { min-height: 44px; display: inline-flex; align-items: center; }
+
+@media (max-width: 700px) {
+  .in-use { margin-top: 4px; }
+}

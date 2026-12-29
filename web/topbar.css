@@ -1,0 +1,81 @@
+/* ── Topo fixo (topbar.js) ──────────────────────────────────────────────────
+   Logo, navegação com a tela atual destacada (sublinhado além da cor), sino com
+   o número de tarefas esperando e o botão 'Nova tarefa'. Em 390 px a navegação
+   quebra para a linha de baixo e o sino fica só com o ícone e o número.        */
+.top {
+  position: sticky;
+  top: 0;
+  z-index: 40;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 28px;
+  padding: 12px 32px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border-soft);
+}
+.top .logo {
+  font: 700 17px/1.2 var(--font-display);
+  color: var(--text);
+  text-decoration: none;
+}
+.nav { display: flex; flex-wrap: wrap; gap: 4px; }
+.nav a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 0 14px;
+  border-radius: 8px;
+  color: var(--muted);
+  text-decoration: none;
+}
+.nav a:hover { background: var(--panel2); }
+.nav a[aria-current] {
+  background: #1c1f47;
+  color: #fff;
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+.acts { display: flex; align-items: center; gap: 12px; margin-left: auto; }
+.bell {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 12px;
+  border-radius: 8px;
+  color: var(--muted);
+  text-decoration: none;
+}
+.bell:hover { background: var(--panel2); }
+.bell[aria-current] {
+  background: #1c1f47;
+  color: #fff;
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+.num-av {
+  min-width: 22px;
+  padding: 0 6px;
+  border-radius: 11px;
+  background: var(--yellow);
+  color: #1a1500;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 22px;
+  text-align: center;
+}
+.num-av[hidden] { display: none; }
+
+@media (max-width: 700px) {
+  .top { padding: 10px 16px; gap: 6px 12px; }
+  .top .nav { order: 3; width: 100%; }
+  .nav a { flex: 1; justify-content: center; padding: 0 6px; }
+  .acts { gap: 6px; }
+  .bell .lbl { display: none; }
+  .acts .btn.main { padding: 0 14px; }
+}

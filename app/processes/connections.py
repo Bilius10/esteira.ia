@@ -28,7 +28,8 @@ as tarefas e migração inicial.
   tamanho (``size_bytes``) e a marca de ferramentas (``supports_tools``) só aparecem quando
   o provedor os informa. Uma falha responde 502 com o mesmo texto de ``reason_for``.
 * A remoção é recusada (409) enquanto uma tarefa não concluída ou um repositório usa a
-  conexão; a mensagem cita as tarefas pelo título e os repositórios pelo nome. Ao remover, o
+  conexão; a mensagem cita as tarefas pelo título e os repositórios pelo nome. O erro traz
+  também ``extra['repos']`` ([{id, name}] dos repositórios que a usam). Ao remover, o
   arquivo de chave dela é apagado antes da linha do banco: se ele não puder ser apagado, a
   remoção responde erro (500) e a conexão é mantida.
 * ``snapshot`` devolve a cópia do nome e do tipo gravada na tarefa.
@@ -116,12 +117,18 @@ class ConnectionsError(Exception):
     ``field`` diz qual campo causou a falha (``kind``, ``name``, ``base_url``, ``api_key``,
     ``num_ctx`` ou ``connection_id``), para a interface mostrar a mensagem junto dele. Fica
     ``None`` quando a falha não é de um campo (404, 409, 500 e 502).
+
+    ``extra`` traz dados a mais para o corpo da resposta (padrão ``{}``). Na remoção recusada
+    (409), ``{'repos': [{id, name}]}``: os repositórios que usam a conexão. Nunca leva nada
+    da chave.
     """
 
-    def __init__(self, status_code: int, message: str, field: Optional[str] = None) -> None:
+    def __init__(self, status_code: int, message: str, field: Optional[str] = None,
+                 extra: Optional[dict[str, Any]] = None) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.field = field
+        self.extra: dict[str, Any] = dict(extra or {})
 
 
 # ──────────────────────────── leitura ────────────────────────────
@@ -350,9 +357,10 @@ def remove(connection_id: str) -> None:
     """Remove a conexão; recusa (409) enquanto tarefas não concluídas ou repositórios a usam.
 
     A mensagem do 409 cita as tarefas só pelo título (sem o id interno) e os repositórios pelo
-    nome completo. O arquivo de chave é apagado antes da linha do banco. Se ele não puder ser
-    apagado, responde 500 e a conexão é mantida, sem deixar uma chave órfã em disco. Nada da
-    chave é registrado em log.
+    nome completo. O erro leva também ``extra['repos']`` ([{id, name}], vazia quando só
+    tarefas usam a conexão), para a interface mostrar links para eles. O arquivo de chave é
+    apagado antes da linha do banco. Se ele não puder ser apagado, responde 500 e a conexão é
+    mantida, sem deixar uma chave órfã em disco. Nada da chave é registrado em log.
     """
     row = _get_row(connection_id)
     usage = database.connection_usage(connection_id)
@@ -367,6 +375,8 @@ def remove(connection_id: str) -> None:
             409,
             f"A conexão {row['name']} está em uso e não pode ser removida "
             f"({'; '.join(parts)}). Troque a conexão delas antes de remover.",
+            extra={"repos": [{"id": repo["id"], "name": repo["full_name"]}
+                             for repo in usage["repos"]]},
         )
     try:
         keystore.delete(connection_id)

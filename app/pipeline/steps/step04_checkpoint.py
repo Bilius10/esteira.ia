@@ -5,13 +5,16 @@ Sem LLM. A esteira pausa e aguarda a decisão do usuário, sem ocupar vaga de ex
 * **Aprovar** → ``approved_by = "user"`` e segue para a implementação.
 * **Rejeitar** → guarda o feedback e retorna ao Planner (GOTO s4).
 * Checkpoint desativado → etapa ``skipped`` e ``approved_by = "auto"``.
+
+Enquanto espera, a etapa guarda a hora do início da espera (``wait_since``), usada pelas
+notificações; ela some junto com a marca ``checkpoint``.
 """
 from __future__ import annotations
 
 from typing import Optional
 
 from app.models import LogLevel, RunStatus, StepStatus
-from app.pipeline.engine import CONTINUE, GOTO_PREFIX, RunContext, register
+from app.pipeline.engine import CONTINUE, GOTO_PREFIX, WAIT_SINCE, RunContext, register
 from app.pipeline.steps.step03_planner import PLAN_FEEDBACK
 
 
@@ -30,7 +33,7 @@ async def checkpoint(ctx: RunContext) -> Optional[str]:
         return CONTINUE
 
     ctx.set_status("s5", StepStatus.WAITING)
-    ctx.set_extra("s5", {"checkpoint": {
+    ctx.mark_waiting("s5", {"checkpoint": {
         "steps": plan.get("steps", []),
         "branch_name": plan.get("branch_name", ""),
     }})
@@ -43,7 +46,7 @@ async def checkpoint(ctx: RunContext) -> Optional[str]:
 
     # A etapa volta a RUNNING antes de disputar a vaga: se a run for parada na fila,
     # é ela que fica em erro e pode ser retomada.
-    ctx.clear_extra("s5", "checkpoint")
+    ctx.clear_extra("s5", "checkpoint", WAIT_SINCE)
     ctx.set_status("s5", StepStatus.RUNNING)
     ctx.run.status = RunStatus.RUNNING
     ctx.emit_run()

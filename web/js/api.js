@@ -37,6 +37,7 @@ function _buildError(status, body) {
     error.field = null;
   }
   error.status = status;
+  if (body && Array.isArray(body.repos)) error.repos = body.repos;
   return error;
 }
 
@@ -70,6 +71,11 @@ export async function fetchRunDetail(taskId) {
 
 export async function fetchSummary() {
   return _fetch('/runs/summary');
+}
+
+/** Tarefas que esperam pelo usuário: ``{ notifications, last_event_id }``. */
+export async function fetchNotifications() {
+  return _fetch('/notifications');
 }
 
 export async function fetchContextFiles(taskId) {

@@ -1,6 +1,7 @@
 """Rotas da API: erros claros e dados do quadro."""
 import asyncio
 import json
+import time
 import uuid
 from types import SimpleNamespace
 
@@ -12,7 +13,7 @@ from pydantic import ValidationError
 import app.config as app_config
 from app import database
 from app.main import app
-from app.models import IssueInfo, RunState, RunStatus, TaskInput, TaskInputRequest
+from app.models import IssueInfo, RunState, RunStatus, StepStatus, TaskInput, TaskInputRequest
 from app.pipeline import lifecycle
 from app.pipeline.engine import RUNS, RunContext, get_run, publish_run
 from app.pipeline.llm.base import ConnectionTestResult
@@ -59,7 +60,12 @@ def test_resumo_conta_so_o_que_esta_ativo(client):
     for status in (RunStatus.IDLE, RunStatus.RUNNING, RunStatus.WAITING, RunStatus.ERROR):
         ctx = make_ctx()
         ctx.run.status = status
+        if status == RunStatus.ERROR:
+            failed = ctx.run.step("s8")
+            failed.status = StepStatus.ERROR
+            failed.ended_at = time.time()
         ctx.emit_run()
+    # awaiting agora conta a tarefa com erro (regra attention) e não a WAITING sem marca.
     assert client.get("/api/runs/summary").json() == {"active": 2, "awaiting": 1, "total": 4}
 
 

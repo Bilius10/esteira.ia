@@ -11,6 +11,10 @@ na UI. O orquestrador lê esse .md e injeta o conteúdo no prompt do próximo ag
 Teto de tokens: com ``settings.token_budget``, a tarefa pausa antes da próxima chamada ao
 modelo quando o gasto chega ao teto (``RunContext.budget_pause``) e espera o usuário decidir:
 continuar com um novo teto, continuar sem limite ou parar.
+
+Tarefa esperando pelo usuário: ``RunContext.attention`` é a regra única (plano esperando
+aprovação, teto de tokens, Pull Request esperando revisão e tarefa parada com erro), usada
+pelo card, pelas notificações e pelo contador do topo (``pending_attention``).
 """
 from __future__ import annotations
 
@@ -73,10 +77,15 @@ CONTINUE = "continue"
 STOP = "stop"
 GOTO_PREFIX = "goto:"
 
+# Hora (epoch) em que a etapa começou a esperar pelo usuário (plano, teto ou revisão do PR).
+# Fica numa chave separada da marca, gravada por ``RunContext.mark_waiting``.
+WAIT_SINCE = "wait_since"
+
 # Marcas em ``step.extra`` que só valem enquanto a etapa está ativa (esperando alguém ou o
 # estado ao vivo do agente): somem ao sair de RUNNING/WAITING e ao restaurar a run.
-# ``budget`` é a pausa do teto de tokens: {used, limit, step}.
-WAIT_MARKS = ("checkpoint", "awaiting_review", "agent_live", "budget")
+# ``budget`` é a pausa do teto de tokens: {used, limit, step}. ``wait_since`` é a hora do
+# início da espera pelo usuário e some junto com as outras marcas.
+WAIT_MARKS = ("checkpoint", "awaiting_review", "agent_live", "budget", WAIT_SINCE)
 
 # Etapas de agente (Analyst, Planner, Coder e Reviewer): guardam o histórico das execuções.
 # Ao tentar de novo, os logs anteriores ficam e a nova execução aparece depois deles.
@@ -263,6 +272,8 @@ class RunContext:
             # Teto de tokens (None = sem limite) e a pausa esperando a decisão do usuário.
             "token_budget": self.token_budget,
             "budget_paused": self.budget_waiting,
+            # A tarefa espera pelo usuário? None ou {kind, since, step} (ver attention()).
+            "attention": self.attention(),
             **database.issue_close_fields(r.outputs),
         }
 
@@ -270,6 +281,58 @@ class RunContext:
         """Etapa em que a run parou: a última a dar erro, de onde ela é retomada."""
         failed = [s for s in reversed(self.run.steps) if s.status == StepStatus.ERROR]
         return max(failed, key=lambda s: s.ended_at or 0, default=None)
+
+    # ---- quem espera pelo usuário ----
+    def mark_waiting(self, step_id: str, marks: dict[str, Any]) -> None:
+        """Grava a marca de espera da etapa junto com a hora em que a espera começou.
+
+        A hora fica em ``step.extra.wait_since``. Uma chamada repetida durante a mesma espera
+        mantém a hora já gravada.
+        """
+        step = self.run.step(step_id)
+        if step is None:
+            return
+        since = step.extra.get(WAIT_SINCE) or time.time()
+        self.set_extra(step_id, {**marks, WAIT_SINCE: since})
+
+    def attention(self) -> Optional[dict[str, Any]]:
+        """A tarefa espera pelo usuário? ``None`` ou ``{kind, since, step}``.
+
+        Ordem: na fila ou concluída, nada espera; ``budget`` (pausada no teto de tokens);
+        ``plan`` (plano esperando aprovação); ``review`` (Pull Request esperando revisão);
+        ``error`` (parada com erro, esperando Tentar de novo ou Excluir; vale também para a
+        tarefa parada pelo usuário). A tarefa parada no backlog, inclusive com dados a
+        completar, não espera. ``since`` é a hora do início da espera (no erro, o fim da etapa
+        que falhou) e ``step`` o id da etapa.
+        """
+        if self.queued:
+            return None
+        run = self.run
+        if run.status == RunStatus.DONE:
+            return None
+        budget_step = next((s for s in run.steps if "budget" in s.extra), None)
+        if self.budget_waiting or budget_step is not None:
+            step = budget_step or next(
+                (s for s in run.steps if s.status == StepStatus.WAITING), None)
+            return self._waiting("budget", step)
+        plan = run.step("s5")
+        if plan is not None and "checkpoint" in plan.extra:
+            return self._waiting("plan", plan)
+        review = run.step("s12")
+        if review is not None and "awaiting_review" in review.extra:
+            return self._waiting("review", review)
+        if run.status == RunStatus.ERROR:
+            failed = self.failed_step()
+            if failed is not None:
+                return {"kind": "error", "since": failed.ended_at or run.ended_at,
+                        "step": failed.id}
+        return None
+
+    def _waiting(self, kind: str, step: Optional[StepState]) -> dict[str, Any]:
+        """Espera de ``kind`` na etapa. Dados antigos, sem ``wait_since``, usam o início."""
+        since = (step.extra.get(WAIT_SINCE) or step.started_at) if step is not None else None
+        return {"kind": kind, "since": since or self.run.started_at,
+                "step": step.id if step is not None else None}
 
     def log(self, step_id: str, level: LogLevel | str, msg: str) -> None:
         step = self.run.step(step_id)
@@ -403,9 +466,10 @@ class RunContext:
     async def budget_pause(self, step_id: str) -> None:
         """Pausa a tarefa no teto de tokens, antes da próxima chamada ao modelo.
 
-        A etapa e a run ficam em WAITING com ``step.extra.budget`` ({used, limit, step}), a
-        vaga de execução é devolvida e nada é enviado ao modelo até a decisão (sem timeout).
-        Depois dela, a etapa volta a RUNNING e:
+        A etapa e a run ficam em WAITING com ``step.extra.budget`` ({used, limit, step}) e a
+        hora do início da pausa (``step.extra.wait_since``), a vaga de execução é devolvida e
+        nada é enviado ao modelo até a decisão (sem timeout). Depois dela, a etapa volta a
+        RUNNING e:
 
         * ``continue``: grava o novo teto (``decision['token_budget']``) e segue;
         * ``unlimited``: remove o teto e segue;
@@ -417,7 +481,7 @@ class RunContext:
         step = self.run.step(step_id)
         self._budget = asyncio.get_running_loop().create_future()
         self.set_status(step_id, StepStatus.WAITING)
-        self.set_extra(step_id, {"budget": {
+        self.mark_waiting(step_id, {"budget": {
             "used": used, "limit": limit, "step": step.title if step else step_id,
         }})
         self.run.status = RunStatus.WAITING
@@ -430,7 +494,7 @@ class RunContext:
             decision = await self._budget
         finally:
             self._budget = None
-        self.clear_extra(step_id, "budget")
+        self.clear_extra(step_id, "budget", WAIT_SINCE)
         self.set_status(step_id, StepStatus.RUNNING)
         self.run.status = RunStatus.RUNNING
         self.emit_run()
@@ -583,3 +647,19 @@ def create_run(task_input: TaskInput) -> RunContext:
 
 def get_run(task_id: str) -> Optional[RunContext]:
     return RUNS.get(task_id)
+
+
+def pending_attention() -> list[tuple[RunContext, dict[str, Any]]]:
+    """Tarefas em memória que esperam pelo usuário, da espera mais antiga para a mais nova.
+
+    É a única regra usada pelo card (``attention``), pelas notificações
+    (``GET /api/notifications``) e pelo contador do topo (``awaiting`` de
+    ``/api/runs/summary``). Todos os repositórios, sem limite; empate na hora: ``task_id``.
+    """
+    pending: list[tuple[RunContext, dict[str, Any]]] = []
+    for ctx in list(RUNS.values()):
+        attention = ctx.attention()
+        if attention is not None:
+            pending.append((ctx, attention))
+    pending.sort(key=lambda item: (item[1]["since"] or 0, item[0].run.task_id))
+    return pending

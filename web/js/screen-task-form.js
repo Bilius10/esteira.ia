@@ -41,7 +41,7 @@ function _formatSize(bytes) {
 function _state() {
   return JSON.stringify({
     repo: _nodes.repo.value,
-    title: _nodes.title.value.trim(),
+    title: _nodes.titleInput.value.trim(),
     description: _nodes.desc.value.trim(),
     config: _config.read(),
     files: _pending.map((file) => `${file.name}:${file.size}`),
@@ -147,7 +147,7 @@ function _validate() {
     setFieldError(_root, 'fRepo', 'Escolha um repositório');
     bad.push('fRepo');
   }
-  if (!_nodes.title.value.trim()) {
+  if (!_nodes.titleInput.value.trim()) {
     setFieldError(_root, 'fTitle', 'O título é obrigatório');
     bad.push('fTitle');
   }
@@ -178,7 +178,7 @@ function _collect() {
   const repoValue = _nodes.repo.value;
   const config = _config.read();
   return {
-    title: _nodes.title.value.trim(),
+    title: _nodes.titleInput.value.trim(),
     description: _nodes.desc.value.trim(),
     repo_id: Number(repoValue),
     repo_url: (_repoById(repoValue) || {}).url || '',
@@ -312,7 +312,7 @@ function _build(root, { editing }) {
     clearFieldError(root, 'fFiles');
   });
 
-  _nodes = { title, issueHint, repo, repoNew, titleInput, desc, fileList, submit, errorTotal };
+  _nodes = { heading: title, issueHint, repo, repoNew, titleInput, desc, fileList, submit, errorTotal };
   _config = createTaskConfig(configBox);
 }
 
@@ -345,8 +345,8 @@ async function _loadTask(taskId) {
   }
   _issue = input.issue || null;
   _completing = Boolean(input.issue && input.needs_completion);
-  _nodes.title.textContent = _completing ? 'Completar os dados da tarefa' : 'Editar tarefa';
-  document.title = `${_nodes.title.textContent} · Esteira Agêntica`;
+  _nodes.heading.textContent = _completing ? 'Completar os dados da tarefa' : 'Editar tarefa';
+  document.title = `${_nodes.heading.textContent} · Esteira Agêntica`;
   _nodes.submit.textContent = _completing ? 'Salvar' : 'Salvar';
   if (_issue) {
     _nodes.issueHint.textContent = `Título e descrição vieram da issue #${Number(_issue.number)}.`

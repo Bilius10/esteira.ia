@@ -6,7 +6,9 @@ import logging
 import os
 import re
 import uuid
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -131,6 +133,11 @@ def test_dicas_dizem_a_acao_sem_citar_variavel_de_ambiente():
     ("Too Many Requests", RateLimitError, True),
     ("quota exceeded", RateLimitError, True),
     ("Claude AI usage limit reached", RateLimitError, True),
+    # Textos reais da assinatura: nenhum traz "rate limit", "quota" ou "usage limit".
+    ("You've hit your 5-hour limit", RateLimitError, True),
+    ("You've hit your session limit", RateLimitError, True),
+    ("You've hit your weekly limit", RateLimitError, True),
+    ("You've hit your Opus weekly limit", RateLimitError, True),
     ('API Error: 529 {"type":"overloaded_error"}', TransientError, True),
     ("Overloaded", TransientError, True),
     ("Invalid API key · Please run /login", AuthError, False),
@@ -148,6 +155,62 @@ def test_classifica_o_erro_do_cli_pelo_tipo(detail, kind, retryable):
     assert isinstance(err, RuntimeError) and isinstance(err, ProviderError)
     if kind is RateLimitError:
         assert err.retry_after is None
+
+
+# ── horário de volta do limite da assinatura ──
+# O CLI não tem campo com a espera: escreve o horário no texto ("resets 4:40am"). Um
+# ``now`` fixo mantém o teste estável; o fuso vem do próprio texto.
+_SP = ZoneInfo("America/Sao_Paulo")
+
+
+@pytest.mark.parametrize("detail, esperado", [
+    # 01:00 -> 04:40 do mesmo dia: 3h40 mais o minuto de folga.
+    ("You've hit your 5-hour limit · resets 4:40am (America/Sao_Paulo)", 3 * 3600 + 40 * 60 + 60),
+    ("You've hit your limit · resets at 4am (America/Sao_Paulo)", 3 * 3600 + 60),
+    ("resets 6:30am (America/Sao_Paulo)", 5 * 3600 + 30 * 60 + 60),
+    # Fuso que o sistema não conhece: cai na hora local, sem falhar.
+    ("resets 4:40am (Nao/Existe)", None),
+    # Horário já passado hoje: amanhã, o que estoura o teto de 6 h.
+    ("resets 12:30am (America/Sao_Paulo)", None),
+    ("You've hit your weekly limit", None),             # sem horário
+    ("resets 99:99am (America/Sao_Paulo)", None),       # horário impossível
+    ("resets 4:40 (America/Sao_Paulo)", None),          # sem am/pm
+])
+def test_espera_ate_o_horario_de_volta_do_limite(detail, esperado):
+    agora = datetime(2026, 12, 29, 1, 0, tzinfo=_SP)
+    resultado = claude_cli._reset_wait_s(detail, agora)
+    if esperado is None and "Nao/Existe" in detail:
+        # Fuso desconhecido: o valor depende do fuso da máquina, só não pode explodir.
+        assert resultado is None or 0 < resultado <= claude_cli._RESET_MAX_WAIT_S
+    else:
+        assert resultado == esperado
+
+
+def test_a_tarde_e_lida_como_pm():
+    agora = datetime(2026, 12, 29, 20, 0, tzinfo=_SP)
+    assert claude_cli._reset_wait_s("resets 11pm (America/Sao_Paulo)", agora) == 3 * 3600 + 60
+
+
+def test_horario_sem_fuso_vale_a_hora_local_do_servidor():
+    agora = datetime(2026, 12, 29, 1, 0).astimezone()   # 01:00 no fuso da máquina
+    assert claude_cli._reset_wait_s("resets 4am", agora) == 3 * 3600 + 60
+
+
+def test_limite_da_assinatura_leva_o_horario_de_volta_para_o_retry(monkeypatch):
+    """``classify_cli_error`` põe a espera em ``retry_after``, que é o que o retry usa."""
+    monkeypatch.setattr(claude_cli, "_reset_wait_s", lambda detail, now=None: 13260.0)
+    err = claude_cli.classify_cli_error(
+        "CLI do Claude falhou (rc=1)",
+        "You've hit your 5-hour limit · resets 4:40am (America/Sao_Paulo)")
+    assert isinstance(err, RateLimitError) and err.retryable
+    assert err.retry_after == 13260.0
+    assert str(err).endswith(claude_cli._HINT_RATE_LIMIT)
+
+
+def test_sem_horario_legivel_o_limite_fica_com_a_espera_padrao():
+    err = claude_cli.classify_cli_error("falhou", "You've hit your weekly limit")
+    assert isinstance(err, RateLimitError) and err.retry_after is None
+    assert claude_cli._RESET_MAX_WAIT_S == 6 * 60 * 60
 
 
 @pytest.mark.parametrize("detail, kind", [

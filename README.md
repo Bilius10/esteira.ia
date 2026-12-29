@@ -226,6 +226,7 @@ Uma tarefa também pode nascer de uma issue do GitHub e terminar com a issue fec
 | O gh falha ao fechar a issue | A tarefa conclui mesmo assim, com aviso no log da etapa e no detalhe da tarefa. |
 | Tarefa criada à mão | Nada muda: o PR não cita issue e nada é fechado. |
 | O provedor informa limite de uso ou falha passageira | A esteira tenta de novo sozinha (veja `ESTEIRA_MAX_RETRIES`). Sem saldo, sem login ou chave recusada param na hora, com o que fazer. |
+| O limite da assinatura é atingido no modo CLI | É tratado como limite temporário, não como erro. Quando o programa diz a que horas o limite volta ("resets 4:40am"), a esteira espera até lá, com um minuto de folga e um teto de 6 h; sem horário legível, vale `ESTEIRA_RETRY_WAIT_S`. |
 | Você inicia uma tarefa com Claude (CLI) sem o programa instalado | O início é recusado com a instrução de instalar (`npm install -g @anthropic-ai/claude-code`) e logar (`claude auth login`). A tarefa continua no backlog. |
 
 ---

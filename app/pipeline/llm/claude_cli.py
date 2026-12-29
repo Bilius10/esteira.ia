@@ -57,7 +57,9 @@ import json
 import re
 import os
 import shutil
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from typing import Any, Optional
 
 from app.pipeline.llm.activity import _PATH_RE  # noqa: F401  (nome antigo, reexportado)
@@ -300,6 +302,10 @@ _PARTIAL_CACHE: dict[str, bool] = {}
 _CREDIT_PATTERNS = ("credit balance is too low",)
 _AUTH_PATTERNS = ("not logged in", "invalid api key", "authentication_error", "/login")
 _RATE_LIMIT_PATTERNS = ("rate_limit_error", "too many requests", "quota", "rate limit", "usage limit")
+# Os textos da assinatura não trazem nenhum dos trechos acima: "You've hit your 5-hour limit",
+# "...your session limit", "...your weekly limit" (e as variantes por modelo). Todos são
+# limite temporário, não erro definitivo: o que muda entre eles é só o meio da frase.
+_RATE_LIMIT_RE = re.compile(r"hit your [^.\n]{0,40}?limit")
 _TRANSIENT_PATTERNS = ("overloaded_error", "overloaded", "529")
 # Sessão pedida em ``--resume`` que não existe mais: quem pediu a retomada refaz a chamada em
 # sessão nova, com o prompt completo.
@@ -333,6 +339,46 @@ def _matches(text: str, patterns: tuple[str, ...]) -> bool:
     return any(pattern in text for pattern in patterns)
 
 
+# Horário de volta no texto do limite: "resets 4:40am (America/Sao_Paulo)", "resets at 10pm".
+# Casa no texto original (não no minúsculo), porque o nome do fuso diferencia maiúsculas.
+_RESET_RE = re.compile(
+    r"resets?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*([ap]m)\s*(?:\(([^)]{1,40})\))?",
+    re.IGNORECASE)
+_RESET_CUSHION_S = 60.0          # espera um minuto a mais, para não bater no limite de novo
+_RESET_MAX_WAIT_S = 6 * 60 * 60  # teto de segurança, caso o horário saia mal interpretado
+
+
+def _reset_wait_s(detail: str, now: Optional[datetime] = None) -> Optional[float]:
+    """Segundos até o horário de volta informado pelo CLI; ``None`` sem horário legível.
+
+    O CLI não tem campo estruturado com a espera: ele escreve o horário no texto do erro.
+    Sem o fuso, ou com um fuso que o sistema não conhece, vale a hora local do servidor —
+    é a mesma máquina que rodou o CLI. O resultado é limitado a ``_RESET_MAX_WAIT_S``;
+    fora disso vale a espera padrão do retry.
+    """
+    match = _RESET_RE.search(detail or "")
+    if not match:
+        return None
+    hour_text, minute_text, meridiem, zone_name = match.groups()
+    hour, minute = int(hour_text), int(minute_text or 0)
+    if not 1 <= hour <= 12 or minute > 59:
+        return None
+    hour = hour % 12 + (12 if meridiem.lower() == "pm" else 0)
+    zone = None
+    if zone_name:
+        try:
+            zone = ZoneInfo(zone_name.strip())
+        except (ZoneInfoNotFoundError, ValueError, OSError):
+            zone = None
+    current = now or datetime.now(timezone.utc)
+    current = current.astimezone(zone) if zone else current.astimezone()
+    target = current.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if target <= current:
+        target += timedelta(days=1)
+    wait = (target - current).total_seconds() + _RESET_CUSHION_S
+    return wait if 0 < wait <= _RESET_MAX_WAIT_S else None
+
+
 def _cli_error_kind(low: str) -> tuple[type[ProviderError], str]:
     """Classe do erro e a dica de ação para o texto de erro do CLI (já em minúsculas)."""
     # Os dois casos da retomada vêm antes: quem pediu `--resume` trata cada um seguindo em
@@ -345,7 +391,7 @@ def _cli_error_kind(low: str) -> tuple[type[ProviderError], str]:
         return NoCreditError, _HINT_NO_CREDIT
     if _matches(low, _AUTH_PATTERNS):
         return AuthError, _HINT_AUTH
-    if _matches(low, _RATE_LIMIT_PATTERNS):
+    if _matches(low, _RATE_LIMIT_PATTERNS) or _RATE_LIMIT_RE.search(low):
         return RateLimitError, _HINT_RATE_LIMIT
     if _matches(low, _TRANSIENT_PATTERNS):
         return TransientError, _HINT_TRANSIENT
@@ -357,10 +403,14 @@ def classify_cli_error(message: str, detail: str) -> ProviderError:
 
     Ordem: sessão retomada que não existe mais, contexto cheio, sem saldo, autenticação,
     limite temporário, sobrecarga e, no resto, erro definitivo. O CLI não tem campo
-    estruturado com a espera sugerida, por isso o limite temporário sai sem ``retry_after``.
+    estruturado com a espera sugerida: quando ele escreve o horário de volta no texto
+    ("resets 4:40am"), ``retry_after`` sai com os segundos até lá (``_reset_wait_s``);
+    sem horário legível sai ``None`` e vale a espera padrão do retry.
     A mensagem termina com a dica de ação da classe (``_HINT_*``, por ``add_hint``).
     """
     kind, hint = _cli_error_kind((detail or "").lower())
+    if kind is RateLimitError:
+        return RateLimitError(message, retry_after=_reset_wait_s(detail)).add_hint(hint)
     return kind(message).add_hint(hint)
 
 

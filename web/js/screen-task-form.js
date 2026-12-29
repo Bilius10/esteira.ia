@@ -240,8 +240,12 @@ async function _submit() {
     }
   } finally {
     _saving = false;
-    _nodes.submit.disabled = false;
-    _nodes.submit.textContent = label;
+    // No caminho de sucesso o ``navigate()`` já desmontou a tela e zerou ``_nodes``;
+    // só faz sentido devolver o botão quando a tela continua montada.
+    if (_nodes) {
+      _nodes.submit.disabled = false;
+      _nodes.submit.textContent = label;
+    }
   }
 }
 

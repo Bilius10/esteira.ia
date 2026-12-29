@@ -103,12 +103,22 @@ export function createModelCombo(fieldEl, { idPrefix = 'model' } = {}) {
 
   combo.append(input, list);
 
+  // Lugar do erro, no mesmo formato de ``field()`` (web/js/utils.js): sem ele,
+  // ``setFieldError``/``clearFieldError`` sobre este campo quebram em ``null``.
+  const error = document.createElement('span');
+  error.className = 'errtxt';
+  error.id = `${idPrefix}-erro`;
+  error.setAttribute('role', 'alert');
+  error.hidden = true;
+
+  // A classe ``h`` é o que ``clearFieldError`` procura para devolver o
+  // ``aria-describedby`` do campo à dica depois de tirar o erro.
   const hint = document.createElement('p');
-  hint.className = 'field-hint';
+  hint.className = 'field-hint h';
   hint.id = hintId;
   hint.setAttribute('aria-live', 'polite');
 
-  fieldEl.replaceChildren(label, combo, hint);
+  fieldEl.replaceChildren(label, combo, error, hint);
 
   let models = [];          // modelos da conexão atual: [{name, context_window, tested, ...}]
   let connectionId = null;  // conexão cujos modelos estão (ou estarão) na lista

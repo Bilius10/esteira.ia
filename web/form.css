@@ -1,384 +1,179 @@
-/* ── Modal overlay ── */
-.modal-overlay {
-  display: none;
-  position: fixed;
-  inset: 0;
-  background: rgba(7, 7, 26, 0.7);
-  backdrop-filter: blur(4px);
-  z-index: 50;
-  justify-content: flex-end;
-  padding: 20px;
-}
-.modal-overlay.open { display: flex; }
-
-/* ── New task drawer ── */
-.new-task-drawer {
-  width: 480px;
-  max-height: calc(100% - 40px);
+/* ── Formulários de tela inteira (tarefa, repositório e conexão) ─────────────
+   Campos com rótulo, dica e erro próprio, a seção 'Configuração' recolhida com
+   a frase-resumo, lista de anexos, combo de modelos, passos do CLI e a barra de
+   botões. Em 600 px tudo ocupa a largura toda.                                 */
+.f { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.f > label, .f .lab { font-weight: 600; }
+.f .opt { font-weight: 400; color: var(--dim); }
+.f input, .f select, .f textarea {
+  width: 100%;
+  min-height: 48px;
+  padding: 0 14px;
+  border: 1px solid var(--field);
+  border-radius: 8px;
   background: var(--panel);
-  border: 1px solid var(--border);
-  border-radius: 16px;
-  overflow-y: auto;
-  margin-right: 20px;
-  display: flex;
-  flex-direction: column;
-}
-
-.ntd-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 20px 24px 16px;
-}
-
-.ntd-title {
-  font-family: var(--font-display);
-  font-size: 18px;
-  font-weight: 700;
-}
-
-.ntd-close {
-  width: 32px;
-  height: 32px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: transparent;
-  color: var(--muted);
-  font-size: 18px;
-  cursor: pointer;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-.ntd-close:hover { color: var(--text); border-color: var(--line); }
-
-.ntd-body {
-  flex: 1;
-  padding: 0 24px 16px;
-  overflow-y: auto;
-}
-
-.ntd-footer {
-  padding: 16px 24px;
-  border-top: 1px solid var(--border);
-  display: flex;
-  justify-content: flex-end;
-  gap: 10px;
-}
-
-/* ── Fields ── */
-.field { margin-bottom: 16px; }
-
-.field-label {
-  display: block;
-  font-size: 12px;
-  text-transform: uppercase;
-  font-family: var(--font-display);
-  font-weight: 600;
-  color: var(--muted);
-  margin-bottom: 6px;
-  letter-spacing: 0.03em;
-}
-
-.field input,
-.field textarea,
-.field select {
-  width: 100%;
-  padding: 10px 12px;
-  border-radius: 10px;
-  border: 1px solid var(--border);
-  background: var(--bg);
   color: var(--text);
-  font-family: var(--font-body);
-  font-size: 13px;
-  outline: none;
-  transition: border-color 0.2s;
+  font-size: 16px;
 }
-.field input:focus,
-.field textarea:focus,
-.field select:focus { border-color: var(--accent); }
-
-.field textarea { resize: vertical; min-height: 80px; }
-.field select { cursor: pointer; }
-
-.field-row {
-  display: flex;
-  gap: 12px;
-}
-.field-row .field { flex: 1; }
-
-.field.error input,
-.field.error textarea,
-.field.error select { border-color: var(--warn); }
-
-.field .error-msg {
-  font-size: 11px;
-  color: var(--warn);
-  margin-top: 4px;
-}
-
-/* ── Anexos ── */
-.field .file-input {
-  width: 100%;
-  border-style: dashed;
-  border-color: var(--line);
-  cursor: pointer;
-}
-.field .file-input:hover { border-color: var(--accent); }
-
-.attach-list {
-  list-style: none;
-  margin: 8px 0 0;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-.attach-list:empty { display: none; }
-
-.attach-item {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  padding: 6px 8px 6px 12px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-}
-
-.attach-name {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 13px;
-  color: var(--text);
-}
-
-.attach-size {
-  flex-shrink: 0;
-  font-size: 11px;
-  color: var(--muted);
-}
-
-.attach-remove {
-  flex-shrink: 0;
-  width: 24px;
-  height: 24px;
-  border: 1px solid var(--border);
+.f textarea { padding: 12px 14px; resize: vertical; }
+.f input[type=file] { padding: 10px 12px; border-style: dashed; color: var(--muted); }
+.f input[type=checkbox] { width: auto; min-height: 0; }
+::file-selector-button {
+  margin-right: 12px;
+  padding: 6px 14px;
+  border: 1px solid #5b74f5;
   border-radius: 6px;
   background: transparent;
-  color: var(--muted);
-  font-size: 13px;
+  color: var(--accent-text);
+  font: inherit;
   cursor: pointer;
+}
+::placeholder { color: #94a3b8; opacity: 1; }
+.f [readonly], .f [disabled] { background: #0b0c21; color: var(--muted); border-color: #343866; opacity: 1; }
+.f .h { font-size: 14px; color: var(--dim); }
+.f.bad input, .f.bad textarea, .f.bad select { border-color: #f87171; }
+.errtxt { font-size: 15px; color: var(--warn); }
+.errtxt[hidden] { display: none; }
+.oktxt { font-size: 15px; color: var(--ok); }
+.res { font-size: 15px; color: var(--muted); }
+.res.ok { color: var(--ok); }
+.res.bad { color: var(--warn); }
+form { display: flex; flex-direction: column; gap: 22px; }
+.form-actions { padding-top: 6px; }
+
+/* Configuração recolhida */
+.cfg { border: 1px solid var(--border); border-radius: 12px; background: var(--panel); }
+.cfg > summary {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  justify-content: center;
-}
-.attach-remove:hover { color: var(--warn); border-color: var(--warn); }
-
-/* ── Buttons ── */
-.btn-cancel {
-  padding: 8px 20px;
-  border-radius: 8px;
-  border: 1px solid var(--border);
-  background: transparent;
-  color: var(--muted);
-  font-size: 13px;
-  cursor: pointer;
-  transition: all 0.2s;
-}
-.btn-cancel:hover { border-color: var(--line); color: var(--text); }
-
-.btn-start {
-  padding: 8px 24px;
-  border-radius: 8px;
-  border: none;
-  background: linear-gradient(135deg, var(--accent), var(--purple));
-  color: #fff;
-  font-family: var(--font-display);
-  font-size: 13px;
-  font-weight: 600;
-  cursor: pointer;
-  transition: opacity 0.2s;
-}
-.btn-start:hover { opacity: 0.9; }
-.btn-start:disabled { opacity: 0.5; cursor: not-allowed; }
-
-/* ── Repositórios: botões do topo ── */
-.btn-repo {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  padding: 8px 14px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: transparent;
-  color: var(--text);
-  font-family: var(--font-body);
-  font-size: 13px;
-  white-space: nowrap;
-  cursor: pointer;
-  transition: border-color 0.2s;
-}
-.btn-repo:hover { border-color: var(--line); }
-.btn-repo.dashed { border-style: dashed; }
-/* O ícone só aparece no celular, onde o botão fica sem texto (o nome vem do aria-label). */
-.btn-repo-icon { display: none; flex-shrink: 0; }
-
-/* ── Repositórios: painel ── */
-.repo-modal { z-index: 55; }   /* acima do formulário (50), abaixo da confirmação (65) */
-.repo-modal [hidden],
-.field-repo [hidden] { display: none !important; }
-
-.repo-verify-row {
-  display: flex;
-  gap: 8px;
-  align-items: stretch;
-}
-.repo-verify-row input { flex: 1; min-width: 0; }
-.repo-verify-row .action-btn { flex-shrink: 0; }
-
-.repo-verify-result {
-  margin: 0 0 16px;
-  font-size: 13px;
-}
-.repo-verify-result.ok { color: var(--accent2); }
-.repo-verify-result.err { color: var(--warn); }
-
-.repo-section-title {
-  font-family: var(--font-display);
-  font-size: 14px;
-  margin: 8px 0 12px;
-}
-
-.field-label-row {
-  display: flex;
   justify-content: space-between;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 6px;
+  gap: 10px 20px;
+  min-height: 64px;
+  padding: 18px 20px;
 }
-.field-label-row .field-label { margin-bottom: 0; }
+.cfg > summary b { display: block; margin-bottom: 4px; }
+.cfg > summary .sum { flex: 1 1 340px; min-width: 0; font-size: 14px; color: var(--dim); }
+.cfg-body { display: flex; flex-direction: column; gap: 24px; padding: 4px 20px 22px; }
+.cfg .f input, .cfg .f select { background: var(--bg); }
 
-.link-btn {
-  padding: 4px 0;
-  border: none;
-  background: transparent;
-  color: var(--accent);
-  font-family: var(--font-body);
-  font-size: 12px;
+.grp { display: flex; flex-direction: column; gap: 16px; }
+.grp > h3, .grp > legend {
+  padding-top: 18px;
+  border-top: 1px solid var(--border);
+  font: 600 15px/1.4 var(--font-body);
+  color: var(--accent-text);
+}
+.ck { display: flex; align-items: center; gap: 12px; min-height: 44px; cursor: pointer; }
+.ck input { flex: none; width: 20px; height: 20px; margin: 0; accent-color: #5b74f5; }
+.ck span:nth-child(2) { flex: 1; min-width: 0; }
+.ck-list { display: flex; flex-direction: column; }
+
+.two { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+
+/* Anexos */
+.att-list { display: flex; flex-direction: column; gap: 8px; }
+.att {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-left: 14px;
+  border-radius: 8px;
+  background: var(--panel);
+}
+.att-name { flex: 1; min-width: 0; }
+
+/* Como conectar (modos) */
+.seg { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+.seg label {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 2px;
+  min-height: 64px;
+  padding: 10px 14px;
+  border: 1px solid var(--field);
+  border-radius: 10px;
+  background: var(--panel);
   cursor: pointer;
 }
-.link-btn:hover { text-decoration: underline; }
+.seg label:has(:checked) { border-color: #7c91ff; background: #1c1f47; }
+.seg label:has(:focus-visible) { outline: 2px solid #a9b8ff; outline-offset: 2px; }
+.seg input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+.seg small { font-size: 14px; color: var(--dim); }
+.seg legend { grid-column: 1 / -1; }
 
-.field-hint {
-  margin: 6px 0 0;
-  font-size: 12px;
-  color: var(--muted);
-}
-
-.repo-empty {
+/* Passos do CLI */
+.steps-cli { display: grid; gap: 12px; font-size: 15px; }
+.cmd {
+  display: flex;
+  align-items: center;
+  gap: 12px;
   margin-top: 8px;
-  padding: 10px 12px;
-  border: 1px dashed var(--line);
-  border-radius: 8px;
-  font-size: 13px;
-  color: var(--muted);
-}
-
-.repo-list {
-  list-style: none;
-  margin: 0 0 16px;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-.repo-list:empty { display: none; }
-
-.repo-item {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  min-width: 0;
-  padding: 10px 12px;
+  padding: 6px 6px 6px 14px;
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: 8px;
+  background: #07071a;
 }
-.repo-item-info { flex: 1; min-width: 0; overflow-wrap: anywhere; }
-.repo-item-name { font-size: 14px; font-weight: 600; }
-.repo-item-meta { font-size: 12px; color: var(--muted); }
-
-#rRemove { margin-right: auto; }
-
-.field input[readonly] { opacity: .7; cursor: default; }
-
-.btn-repo:focus-visible,
-.link-btn:focus-visible,
-.repo-item .action-btn:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-}
-
-/* ── Repositórios: issues abertas para trazer ao backlog ── */
-.repo-issues {
-  margin: 0 0 16px;
-  padding: 0;
-  border: 0;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-.repo-issues legend {
-  padding: 0 0 8px;
-  font-size: 13px;
-  font-weight: 600;
-}
-#rIssuesList {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-/* Item da lista de issues e checkbox "Continuar trazendo issues novas": mesmo visual,
-   alvo de toque de 48px e foco visível. */
-.repo-issue-item, .repo-sync-toggle {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  min-height: 48px;
-  padding: 8px 12px;
+.cmd code { flex: 1; min-width: 0; font: 14px/1.5 var(--font-mono); }
+.page.form .note {
+  padding: 10px 12px;
   border: 1px solid var(--border);
   border-radius: 10px;
   background: var(--panel2);
-  font-size: 13px;
-  cursor: pointer;
-}
-.repo-issue-item:focus-within, .repo-sync-toggle:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
-.repo-issue-item input, .repo-sync-toggle input {
-  width: 18px;
-  height: 18px;
-  padding: 0;
-  flex: none;
-  accent-color: var(--accent);
-}
-.repo-issue-title { flex: 1; min-width: 0; overflow-wrap: anywhere; }
-.repo-issue-number {
-  font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: 14px;
+  line-height: 1.5;
   color: var(--muted);
 }
+.page.form .note strong { color: var(--text); font-weight: 600; }
+.conn-state { font-size: 15px; color: var(--muted); }
+.conn-state.ok { color: var(--ok); }
+.conn-state.err { color: var(--warn); }
 
-/* ── Formulário: tarefa trazida de uma issue ── */
-.form-issue-hint {
-  margin: 0 0 16px;
-  padding: 10px 12px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
+/* Combo de modelos (model-combo.js) */
+.combo { position: relative; }
+.combo-list {
+  position: absolute;
+  z-index: 5;
+  left: 0;
+  right: 0;
+  top: calc(100% + 4px);
+  max-height: 280px;
+  overflow-y: auto;
+  padding: 6px;
+  border: 1px solid var(--field);
+  border-radius: 10px;
+  background: var(--panel2);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, .45);
 }
+.combo-list[hidden] { display: none; }
+.combo-list [role="option"] {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  color: var(--text);
+  cursor: pointer;
+}
+.combo-list [role="option"][aria-selected="true"],
+.combo-list [role="option"]:hover { background: #262b61; }
+.combo-txt { flex: 1; min-width: 0; }
+.combo-txt span { display: block; }
+.combo-name { font-size: 15px; overflow-wrap: anywhere; }
+.combo-meta { font-size: 14px; color: var(--dim); }
+.combo-free { padding: 8px 10px; margin-top: 4px; border-top: 1px solid var(--border); font-size: 14px; color: var(--dim); }
+.field-label { font-weight: 600; }
+.field-hint { font-size: 14px; color: var(--dim); }
 
-.field select:disabled { opacity: .6; cursor: not-allowed; }
+@media (max-width: 700px) {
+  .two, .seg { grid-template-columns: minmax(0, 1fr); }
+  .cfg > summary { padding: 16px; }
+  .cfg-body { padding: 4px 16px 18px; }
+  .form-actions { flex-direction: column-reverse; align-items: stretch; }
+  .form-actions .row { width: 100%; }
+  .form-actions .btn { flex: 1 1 100%; }
+  .form-actions .btn.main { order: -1; }
+}

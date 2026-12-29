@@ -1,7 +1,11 @@
 """Rotas da API: erros claros e dados do quadro."""
+import asyncio
 import json
+import time
+import uuid
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
@@ -9,11 +13,13 @@ from pydantic import ValidationError
 import app.config as app_config
 from app import database
 from app.main import app
-from app.models import IssueInfo, RunState, RunStatus, TaskInput, TaskInputRequest
+from app.models import IssueInfo, RunState, RunStatus, StepStatus, TaskInput, TaskInputRequest
 from app.pipeline import lifecycle
 from app.pipeline.engine import RUNS, RunContext, get_run, publish_run
-from app.processes import attachments
-from tests.conftest import make_ctx
+from app.pipeline.llm.base import ConnectionTestResult
+from app.processes import attachments, connections
+from tests.conftest import ViaRunAgent, connection_fields, default_connection, make_ctx
+from tests.test_lifecycle import until
 
 EDIT = {
     "title": "Busca v2", "description": "nova desc", "repo_url": "github.com/c/d",
@@ -54,7 +60,12 @@ def test_resumo_conta_so_o_que_esta_ativo(client):
     for status in (RunStatus.IDLE, RunStatus.RUNNING, RunStatus.WAITING, RunStatus.ERROR):
         ctx = make_ctx()
         ctx.run.status = status
+        if status == RunStatus.ERROR:
+            failed = ctx.run.step("s8")
+            failed.status = StepStatus.ERROR
+            failed.ended_at = time.time()
         ctx.emit_run()
+    # awaiting agora conta a tarefa com erro (regra attention) e não a WAITING sem marca.
     assert client.get("/api/runs/summary").json() == {"active": 2, "awaiting": 1, "total": 4}
 
 
@@ -354,7 +365,8 @@ def test_criar_run_com_repo_id_vincula_e_usa_a_url_canonica(client):
     assert saved["repo_url"] == "https://github.com/Acme/Api"
     # Valem os valores enviados com a tarefa, não os padrões do repositório.
     assert (saved["base_branch"], saved["model"], saved["effort"]) == ("feature", "sonnet", "high")
-    assert saved["settings"] == {"retry_max": 2, "checkpoint_enabled": False, "lint_enabled": True}
+    assert saved["settings"] == {"retry_max": 2, "checkpoint_enabled": False, "lint_enabled": True,
+                                 "token_budget": None}
 
     card = client.get("/api/runs").json()["runs"][0]
     assert card["repo_id"] == repo["id"]
@@ -462,8 +474,12 @@ ISSUE_URL = "https://github.com/Acme/Api/issues/15"
 
 
 def _imported_run(description=""):
-    """Cadastra o repositório com a issue #15 importada, como o cadastro faz."""
+    """Cadastra o repositório com a issue #15 importada, como o cadastro faz.
+
+    A tarefa usa a conexão padrão do teste (lida antes da transação, como o cadastro faz).
+    """
     holder = []
+    fields = connection_fields()
 
     def build_runs(repo_id):
         ctx = RunContext(TaskInput(
@@ -472,6 +488,7 @@ def _imported_run(description=""):
             issue=IssueInfo(number=15, url=ISSUE_URL, labels=["melhoria"], author="fulano",
                             author_association="NONE"),
             needs_completion=True,
+            **fields,
         ))
         holder.append(ctx)
         return [(ctx.run, ctx.task_input)]
@@ -662,3 +679,326 @@ def test_servidor_sobe_e_encerra_os_lacos_periodicos(monkeypatch):
         assert running.get("/api/health").json()["ok"] is True
         assert sorted(events) == ["busca iniciou", "retenção iniciou"]
     assert sorted(events[2:]) == ["busca encerrou", "retenção encerrou"]
+
+
+# ── conexão de LLM da tarefa ──
+def test_health_informa_se_ha_conexao(client):
+    health = client.get("/api/health").json()
+    assert health["ok"] is True and health["has_connection"] is False
+    assert "claude_cli" not in health
+    default_connection()
+    assert client.get("/api/health").json()["has_connection"] is True
+
+
+def test_criar_run_com_conexao_grava_a_copia_e_ignora_campos_forjados(client):
+    conn = default_connection()
+    body = {**NEW_RUN, "connection_id": conn["id"], "connection_name": "Forjado",
+            "connection_kind": "ollama"}
+    response = client.post("/api/runs", json=body)
+    assert response.status_code == 200
+    run_id = response.json()["task_id"]
+    saved = database.get_run(run_id)["task_input"]
+    assert (saved["connection_id"], saved["connection_name"], saved["connection_kind"]) == (
+        conn["id"], "Claude (CLI)", "claude_cli")
+    detail = client.get(f"/api/runs/{run_id}").json()
+    assert (detail["connection_id"], detail["connection_name"], detail["connection_kind"]) == (
+        conn["id"], "Claude (CLI)", "claude_cli")
+    assert client.get("/api/runs").json()["runs"][0]["connection_name"] == "Claude (CLI)"
+
+    missing = client.post("/api/runs", json={**NEW_RUN, "connection_id": str(uuid.uuid4())})
+    assert missing.status_code == 422
+    assert "Conexão não encontrada" in missing.json()["detail"]
+    assert client.get("/api/runs").json()["total"] == 1
+
+
+def test_criar_run_com_repositorio_herda_a_conexao_padrao(client):
+    conn = default_connection()
+    repo = database.create_repo({**REPO, "connection_id": conn["id"]})
+    run_id = client.post("/api/runs", json={**NEW_RUN, "repo_id": repo["id"]}).json()["task_id"]
+    task_input = get_run(run_id).task_input
+    assert (task_input.connection_id, task_input.connection_name, task_input.connection_kind) == (
+        conn["id"], "Claude (CLI)", "claude_cli")
+
+
+def test_editar_run_sem_conexao_mantem_a_atual(client):
+    conn = default_connection()
+    run_id = client.post("/api/runs", json={**NEW_RUN, "connection_id": conn["id"]}).json()["task_id"]
+    assert client.put(f"/api/runs/{run_id}", json=EDIT).status_code == 200
+    task_input = get_run(run_id).task_input
+    assert (task_input.connection_id, task_input.connection_name) == (conn["id"], "Claude (CLI)")
+    assert database.get_run(run_id)["task_input"]["connection_id"] == conn["id"]
+
+
+def test_iniciar_sem_conexao_responde_409_e_segue_no_backlog(client):
+    run_id = client.post("/api/runs", json=NEW_RUN).json()["task_id"]
+    response = client.post(f"/api/runs/{run_id}/start")
+    assert response.status_code == 409
+    assert "Escolha uma conexão" in response.json()["detail"]
+    assert get_run(run_id).task is None
+    assert database.get_run(run_id)["status"] == "idle"
+
+
+def test_iniciar_com_teste_falhando_responde_409_com_o_motivo(client, monkeypatch):
+    reason = "CLI do Claude sem login. Rode claude login (ou defina ANTHROPIC_API_KEY)."
+    monkeypatch.setattr(ViaRunAgent, "test_result", ConnectionTestResult(False, reason))
+    launched = []
+    monkeypatch.setattr(lifecycle, "_launch", lambda ctx, start_at=None: launched.append(ctx))
+    run_id = make_ctx().run.task_id
+    response = client.post(f"/api/runs/{run_id}/start")
+    assert response.status_code == 409
+    detail = response.json()["detail"]
+    assert "não passou no teste" in detail and reason in detail
+    assert launched == [] and get_run(run_id).task is None
+    assert database.get_run(run_id)["status"] == "idle"
+
+
+def test_renomear_a_conexao_nao_muda_a_copia_da_tarefa(client):
+    conn = default_connection()
+    run_id = client.post("/api/runs", json={**NEW_RUN, "connection_id": conn["id"]}).json()["task_id"]
+    response = client.put(f"/api/connections/{conn['id']}", json={"name": "Claude do time"})
+    assert response.status_code == 200 and response.json()["name"] == "Claude do time"
+    assert client.get(f"/api/runs/{run_id}").json()["connection_name"] == "Claude (CLI)"
+    assert database.get_run(run_id)["task_input"]["connection_name"] == "Claude (CLI)"
+
+
+# ── conexão nas tarefas concluídas (lidas do banco) ──
+CONNECTION_KEYS = ("connection_id", "connection_name", "connection_kind")
+NO_CONNECTION = (None, "", "")
+
+
+def _connection_of(data):
+    return tuple(data[key] for key in CONNECTION_KEYS)
+
+
+def _listed(client, run_id):
+    response = client.get("/api/runs")
+    assert response.status_code == 200
+    [row] = [r for r in response.json()["runs"] if r["id"] == run_id]
+    return row
+
+
+def test_tarefa_concluida_traz_a_conexao_na_lista_e_no_detalhe(client):
+    conn = default_connection()
+    run_id = client.post("/api/runs", json={**NEW_RUN, "connection_id": conn["id"]}).json()["task_id"]
+    database.update_run_status(run_id, "done")
+    RUNS.clear()
+    expected = (conn["id"], conn["name"], "claude_cli")
+
+    assert _connection_of(_listed(client, run_id)) == expected
+    detail = client.get(f"/api/runs/{run_id}").json()
+    assert "last_event_id" not in detail                  # lido do banco, não da memória
+    assert detail["status"] == "done"
+    assert _connection_of(detail) == expected
+
+    # A cópia não acompanha a edição da conexão.
+    database.update_connection(conn["id"], {"name": "Outro nome"})
+    assert _connection_of(_listed(client, run_id)) == expected
+    assert _connection_of(client.get(f"/api/runs/{run_id}").json()) == expected
+
+
+def test_tarefa_concluida_sem_conexao_traz_campos_vazios(client):
+    database.save_run(RunState(task_id="db-sem-conexao", title="x", status=RunStatus.DONE,
+                               phase="concluida"))
+    database.save_run(RunState(task_id="db-antiga", title="antiga", status=RunStatus.DONE,
+                               phase="concluida"))
+    conn = database._get_conn()
+    with database._lock, conn:
+        conn.execute("UPDATE runs SET task_input_json = ? WHERE id = ?",
+                     ('{"title": "antiga"}', "db-antiga"))
+    assert database.get_run("db-sem-conexao")["task_input"] is None
+
+    for run_id in ("db-sem-conexao", "db-antiga"):
+        assert get_run(run_id) is None
+        assert _connection_of(_listed(client, run_id)) == NO_CONNECTION
+        detail = client.get(f"/api/runs/{run_id}")
+        assert detail.status_code == 200
+        assert _connection_of(detail.json()) == NO_CONNECTION
+
+
+def test_run_viva_continua_com_a_conexao_do_card(client):
+    with_connection = make_ctx()
+    without_connection = make_ctx(connection=False)
+    conn = default_connection()
+    for ctx, expected in ((with_connection, (conn["id"], conn["name"], "claude_cli")),
+                          (without_connection, NO_CONNECTION)):
+        row = _listed(client, ctx.run.task_id)
+        card = ctx.card()
+        assert _connection_of(row) == _connection_of(card) == expected
+        assert row["task_id"] == ctx.run.task_id          # veio do card da run viva
+        assert isinstance(row["connection_name"], str) and isinstance(row["connection_kind"], str)
+
+
+def _quiet_loops(monkeypatch):
+    from app.processes import issue_sync
+
+    async def idle():
+        await asyncio.Event().wait()
+    monkeypatch.setattr(lifecycle, "retention_loop", idle)
+    monkeypatch.setattr(issue_sync, "sync_loop", idle)
+
+
+def test_servidor_cria_a_conexao_inicial_e_vincula_a_run_antiga(monkeypatch):
+    _quiet_loops(monkeypatch)
+    run_id = make_ctx(connection=False).run.task_id
+    conn = database._get_conn()
+    with database._lock, conn:
+        conn.execute("UPDATE runs SET task_input_json = json_remove(task_input_json, "
+                     "'$.connection_id', '$.connection_name', '$.connection_kind') WHERE id = ?",
+                     (run_id,))
+    RUNS.clear()
+    with TestClient(app) as running:
+        assert running.get("/api/health").json()["has_connection"] is True
+        [created] = database.list_connections()
+        assert (created["name"], created["kind"]) == ("Claude (CLI)", "claude_cli")
+        task_input = RUNS[run_id].task_input
+        assert (task_input.connection_id, task_input.connection_name,
+                task_input.connection_kind) == (created["id"], "Claude (CLI)", "claude_cli")
+
+
+def test_servidor_sobe_mesmo_com_falha_na_migracao_da_conexao(monkeypatch):
+    _quiet_loops(monkeypatch)
+
+    def boom():
+        raise RuntimeError("falhou")
+    monkeypatch.setattr(connections, "migrate_initial", boom)
+    with TestClient(app) as running:
+        assert running.get("/api/health").json()["ok"] is True
+
+
+# ── teto de tokens ──
+NOT_BUDGET_PAUSED = "esta tarefa não está pausada pelo teto de tokens"
+
+
+def _row_of(runs, run_id):
+    [row] = [r for r in runs if r["task_id"] == run_id]
+    return row
+
+
+def test_criar_run_com_teto_grava_no_task_input(client):
+    response = client.post("/api/runs", json={**NEW_RUN, "settings": {"token_budget": 500000}})
+    assert response.status_code == 200
+    run_id = response.json()["task_id"]
+    assert get_run(run_id).token_budget == 500000
+    assert database.get_run(run_id)["task_input"]["settings"]["token_budget"] == 500000
+
+    loose = client.post("/api/runs", json=NEW_RUN).json()["task_id"]
+    assert database.get_run(loose)["task_input"]["settings"]["token_budget"] is None
+
+    for invalid in (0, -1, "abc", 1.5):
+        bad = client.post("/api/runs", json={**NEW_RUN, "settings": {"token_budget": invalid}})
+        assert bad.status_code == 422, invalid
+    assert client.get("/api/runs").json()["total"] == 2
+
+
+def test_editar_run_troca_e_limpa_o_teto(client):
+    run_id = client.post("/api/runs", json=NEW_RUN).json()["task_id"]
+    body = {**EDIT, "settings": {**EDIT["settings"], "token_budget": 300000}}
+    assert client.put(f"/api/runs/{run_id}", json=body).status_code == 200
+    assert get_run(run_id).token_budget == 300000
+    assert database.get_run(run_id)["task_input"]["settings"]["token_budget"] == 300000
+
+    cleared = {**body, "settings": {**body["settings"], "token_budget": None}}
+    assert client.put(f"/api/runs/{run_id}", json=cleared).status_code == 200
+    assert get_run(run_id).token_budget is None
+    assert database.get_run(run_id)["task_input"]["settings"]["token_budget"] is None
+
+
+def test_lista_e_detalhe_trazem_o_teto(client):
+    run_id = make_ctx(token_budget=800).run.task_id
+    row = _row_of(client.get("/api/runs").json()["runs"], run_id)
+    assert (row["token_budget"], row["budget_paused"]) == (800, False)
+    detail = client.get(f"/api/runs/{run_id}").json()
+    assert (detail["token_budget"], detail["budget_paused"]) == (800, False)
+
+
+def test_decisao_do_teto_fora_da_pausa(client):
+    assert client.post("/api/runs/nao-existe/budget", json={"decision": "stop"}).status_code == 404
+    run_id = make_ctx(token_budget=500).run.task_id
+    response = client.post(f"/api/runs/{run_id}/budget", json={"decision": "unlimited"})
+    assert response.status_code == 409 and response.json()["detail"] == NOT_BUDGET_PAUSED
+    assert client.post(f"/api/runs/{run_id}/budget", json={"decision": "talvez"}).status_code == 422
+
+
+def _async_client():
+    """Cliente HTTP no mesmo laço de eventos da run: a decisão chega à pausa de verdade."""
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://teste")
+
+
+async def _budget_paused():
+    """Run com teto de 500: o Analyst e o Planner gastam 600 e ela pausa antes do Coder."""
+    ctx = make_ctx(token_budget=500)
+    lifecycle.start(ctx)
+    await until(lambda: ctx.budget_waiting, "não pausou no teto de tokens")
+    return ctx
+
+
+def test_decisao_do_teto_valida_o_novo_teto_com_a_run_pausada():
+    async def main():
+        ctx = await _budget_paused()
+        run_id = ctx.run.task_id
+        url = f"/api/runs/{run_id}/budget"
+        async with _async_client() as api:
+            for body in ({"decision": "continue"},
+                         {"decision": "continue", "token_budget": 0},
+                         {"decision": "continue", "token_budget": -1}):
+                response = await api.post(url, json=body)
+                assert response.status_code == 422, body
+                assert response.json()["field"] == "token_budget"
+            response = await api.post(url, json={"decision": "continue", "token_budget": 600})
+            assert response.status_code == 422
+            assert "maior que o gasto atual (600 tokens)" in response.json()["detail"]
+            response = await api.post(url, json={"decision": "continue", "token_budget": "abc"})
+            assert response.status_code == 422
+            # O checkpoint não decide a pausa do teto.
+            response = await api.post(f"/api/runs/{run_id}/checkpoint",
+                                      json={"decision": "approve"})
+            assert response.status_code == 409
+            assert ctx.budget_waiting
+
+            row = _row_of((await api.get("/api/runs")).json()["runs"], run_id)
+            assert (row["token_budget"], row["budget_paused"]) == (500, True)
+            detail = (await api.get(f"/api/runs/{run_id}")).json()
+            assert (detail["token_budget"], detail["budget_paused"]) == (500, True)
+            assert detail["status"] == "waiting"
+
+            assert (await api.post(url, json={"decision": "stop"})).status_code == 200
+        await ctx.task
+        return ctx
+    ctx = asyncio.run(main())
+    assert ctx.run.status == RunStatus.ERROR and ctx.token_budget == 500
+
+
+@pytest.mark.parametrize("body, status, budget", [
+    ({"decision": "continue", "token_budget": 100000}, RunStatus.DONE, 100000),
+    ({"decision": "unlimited"}, RunStatus.DONE, None),
+    ({"decision": "stop"}, RunStatus.ERROR, 500),
+])
+def test_decisao_do_teto_pela_api(body, status, budget):
+    async def main():
+        ctx = await _budget_paused()
+        async with _async_client() as api:
+            response = await api.post(f"/api/runs/{ctx.run.task_id}/budget", json=body)
+            assert response.status_code == 200 and response.json() == {"ok": True}
+        await ctx.task
+        return ctx
+    ctx = asyncio.run(main())
+    assert ctx.run.status == status and ctx.token_budget == budget
+    assert database.get_run(ctx.run.task_id)["task_input"]["settings"]["token_budget"] == budget
+    assert ctx.summary()["budget_paused"] is False
+
+
+def test_decisao_do_teto_com_a_run_no_checkpoint_responde_409():
+    async def main():
+        ctx = make_ctx(checkpoint=True)
+        lifecycle.start(ctx)
+        await until(lambda: ctx._checkpoint is not None and not ctx._checkpoint.done(),
+                    "não chegou ao checkpoint")
+        async with _async_client() as api:
+            response = await api.post(f"/api/runs/{ctx.run.task_id}/budget",
+                                      json={"decision": "unlimited"})
+            assert response.status_code == 409
+            assert response.json()["detail"] == NOT_BUDGET_PAUSED
+        ctx.resolve_checkpoint({"decision": "approve"})
+        await ctx.task
+        return ctx
+    assert asyncio.run(main()).run.status == RunStatus.DONE

@@ -1,4 +1,4 @@
-"""Task-03 (Planner): plano, branch real e replanejamento."""
+"""Task-03 (Planner): plano, branch real, trechos indicados e replanejamento."""
 import asyncio
 
 import app.pipeline.agents.base as base
@@ -7,7 +7,9 @@ from app.models import LogLevel, RunStatus, StepStatus
 from app.pipeline import lifecycle
 from app.pipeline.agents.stream import Activity
 from app.pipeline.engine import PipelineEngine
-from tests.conftest import make_ctx, planner_answer
+from app.models import AnalystOutput, PlanOutput
+from app.pipeline.agents import prompting
+from tests.conftest import analyst_answer, make_ctx, planner_answer
 
 SEPARATOR = "──── Nova execução do Planner (#2) ────"
 
@@ -165,3 +167,53 @@ def test_interromper_planner_preserva_logs(monkeypatch):
     assert summary.level == LogLevel.WARN
     assert any(log["msg"].startswith("Resumo:") and log["level"] == "WARN" for log in saved_logs(ctx))
     assert "agent_live" not in step.extra
+
+
+# ── trechos indicados pelo Analyst no prompt do Planner ──
+def _analyst_with(*excerpts):
+    return {**analyst_answer(""), "excerpts": list(excerpts)}
+
+
+def test_prompt_do_planner_traz_os_trechos_do_analyst(agents):
+    agents.sequence("analyst", _analyst_with(
+        {"file": "requirements.txt", "start": 1, "end": 2, "why": "dependências"}))
+    ctx = run(make_ctx())
+    assert ctx.run.status == RunStatus.DONE
+    (prompt,) = agents.prompts("planner")
+    assert "## Trechos indicados pelo Analyst" in prompt
+    assert "### requirements.txt (linhas 1–2) — dependências" in prompt
+    assert "fastapi\npyjwt" in prompt
+    assert "1 fastapi" not in prompt                      # colado sem número de linha
+
+
+def test_trecho_acima_do_limite_vai_so_como_caminho(agents, monkeypatch):
+    monkeypatch.setattr(prompting, "EXCERPT_MAX_LINES", 1)
+    agents.sequence("analyst", _analyst_with(
+        {"file": "requirements.txt", "start": 1, "end": 2, "why": "dependências"}))
+    ctx = run(make_ctx())
+    (prompt,) = agents.prompts("planner")
+    assert "Não incluídos pelo limite — abra com Read" in prompt
+    assert "- requirements.txt (linhas 1–2)" in prompt
+    assert "### requirements.txt (linhas 1–2)" not in prompt
+
+
+def test_sem_trechos_o_prompt_do_planner_nao_muda(agents):
+    run(make_ctx())
+    (prompt,) = agents.prompts("planner")
+    assert "Trechos indicados pelo Analyst" not in prompt
+
+
+def test_excerpts_do_planner_sao_validados_e_gravados(agents):
+    agents.sequence("planner", {**planner_answer(""), "excerpts": [
+        {"file": "requirements.txt", "start": 1, "end": 1},
+        {"file": "nao-existe.py", "start": 1, "end": 1},
+    ]})
+    ctx = run(make_ctx())
+    assert ctx.run.outputs["plan_output.json"]["excerpts"] == [
+        {"file": "requirements.txt", "start": 1, "end": 1, "why": ""}]
+    assert any("Trecho descartado" in line.msg for line in ctx.run.step("s4").logs)
+
+
+def test_artefatos_antigos_sem_excerpts_carregam():
+    assert AnalystOutput(task_id="t", scope="s").excerpts == []
+    assert PlanOutput(task_id="t", branch_name="b").excerpts == []

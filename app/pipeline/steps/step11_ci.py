@@ -11,6 +11,9 @@ vaga de execução:
   ``_pr_merged``, que sobrevive a um restart e evita um merge repetido.
 * **CLOSED** sem merge → a run para com erro e mantém o workspace.
 
+Enquanto espera a revisão, a etapa guarda a hora do início da espera (``wait_since``), usada
+pelas notificações; ela some junto com a marca ``awaiting_review``.
+
 A **Concluída** (s13) encerra a entrega; com ``ESTEIRA_AUTO_MERGE=1`` mescla o PR.
 
 Quando a tarefa veio de uma issue do GitHub (``TaskInput.issue``), a Concluída fecha a
@@ -30,7 +33,9 @@ from app import database
 from app.config import settings
 from app.models import CiResult, LogLevel, StepStatus
 from app.pipeline import pr_feedback
-from app.pipeline.engine import CONTINUE, GOTO_PREFIX, STOP, RunContext, register
+from app.pipeline.engine import (
+    CODER_SESSION_KEY, CONTINUE, GOTO_PREFIX, STOP, WAIT_SINCE, RunContext, register,
+)
 from app.pipeline.retry import retry_git
 from app.processes import git_ops, github
 from app.processes.runner import offload
@@ -110,10 +115,12 @@ async def _wait_ci(ctx: RunContext, pr: dict) -> bool:
 async def _start_round(ctx: RunContext, pr: dict, request: str, info: dict) -> str:
     """Registra o pedido do PR e reabre a esteira no Analyst (GOTO s2).
 
-    O pedido só é dado como lido depois que há vaga e o workspace está em dia com o PR:
-    se algo falhar antes disso, tentar de novo o encontra outra vez.
+    A espera da revisão termina aqui: a marca e a hora da espera somem e o quadro e o sino
+    são avisados na hora. O pedido só é dado como lido depois que há vaga e o workspace está
+    em dia com o PR: se algo falhar antes disso, tentar de novo o encontra outra vez.
     """
-    ctx.clear_extra("s12", "awaiting_review")
+    ctx.clear_extra("s12", "awaiting_review", WAIT_SINCE)
+    ctx.emit_run()
     ctx.log("s12", LogLevel.INFO, "Ajuste pedido no PR — voltando ao Analyst")
     await ctx.acquire_slot()
     ok, out = await retry_git(
@@ -130,6 +137,8 @@ async def _start_round(ctx: RunContext, pr: dict, request: str, info: dict) -> s
     pr_feedback.register_round(ctx, request, pr_feedback.seen_ids(info))
     ctx.save_output("delta_task.json", {
         "task_id": ctx.run.task_id, "attempt": 1, "gaps": [request], "source": "pr_review"})
+    # Ajuste pedido no PR começa sessão nova do Coder.
+    ctx.set_output(CODER_SESSION_KEY, None)
     for step_id in REWORK_STEPS:
         ctx.reset_step(step_id)
     return GOTO_PREFIX + "s2"
@@ -155,7 +164,7 @@ async def _react(ctx: RunContext, pr: dict, info: Optional[dict]) -> Optional[st
 async def _wait_review(ctx: RunContext, pr: dict) -> str:
     """Aguarda a decisão no GitHub, sem limite de tempo."""
     ctx.log("s12", LogLevel.INFO, "Aguardando review, comentário ou aprovação no PR...")
-    ctx.set_extra("s12", {"awaiting_review": True})
+    ctx.mark_waiting("s12", {"awaiting_review": True})
     ctx.emit_run()
     failures = 0
     while True:

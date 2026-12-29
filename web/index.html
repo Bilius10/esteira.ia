@@ -8,44 +8,23 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link href="https://fonts.googleapis.com/css2?family=Sora:wght@400;600;700&family=DM+Sans:wght@400;500&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="styles.css">
-  <link rel="stylesheet" href="detail.css">
+  <link rel="stylesheet" href="topbar.css">
+  <link rel="stylesheet" href="board.css">
+  <link rel="stylesheet" href="notifications.css">
+  <link rel="stylesheet" href="task.css">
   <link rel="stylesheet" href="form.css">
-  <link rel="stylesheet" href="mobile.css">
+  <link rel="stylesheet" href="repos-connections.css">
 </head>
 <body>
-  <!-- Top bar -->
-  <div class="topbar">
-    <div class="logo">Esteira Agêntica</div>
-    <div class="sep"></div>
-    <div class="run-counter">
-      <strong id="activeCount">0</strong> runs ativas · <span id="totalCount">0</span> total
-    </div>
-    <div class="topbar-right">
-      <button class="notif-badge" id="notifBadge" style="display:none" title="Tarefas aguardando sua aprovação">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
-        <span class="notif-text">Aguardando</span> <span id="awaitingCount">0</span>
-      </button>
-      <button class="btn-repo" id="btnRepoList" aria-label="Repositórios cadastrados" title="Repositórios cadastrados">
-        <svg class="btn-repo-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
-        <span class="label-long">Repositórios</span>
-      </button>
-      <button class="btn-new" id="btnNewTask">+ Nova Tarefa</button>
-    </div>
-  </div>
+  <a class="skip" href="#screen">Pular para o conteúdo</a>
 
-  <!-- Abas por repositório: criadas por JS antes do botão de cadastro -->
-  <nav class="repo-tabs" id="repoTabs" aria-label="Repositórios">
-    <button type="button" class="btn-repo dashed repo-tabs-new" id="btnNewRepo">+ Cadastrar repositório</button>
-  </nav>
-  <div class="repo-context" id="repoContext" aria-live="polite"></div>
+  <!-- Topo fixo, igual em todas as telas (topbar.js) -->
+  <header class="top" id="topbar"></header>
 
-  <!-- Kanban board -->
-  <div class="board" id="board"></div>
+  <!-- A tela da rota atual (router.js); cada tela traz o seu <main class="page"> -->
+  <div id="screen" tabindex="-1"></div>
 
-  <!-- Containers for drawer and form (injected via JS) -->
-  <div id="drawerContainer"></div>
-  <div id="formContainer"></div>
-  <div id="repoContainer"></div>
+  <!-- As janelas (plano, teto de tokens e confirmações) entram no fim do body -->
 
   <script type="module" src="js/app.js"></script>
 </body>

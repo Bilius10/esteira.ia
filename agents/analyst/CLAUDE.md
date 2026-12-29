@@ -15,7 +15,7 @@ o que ele precisa — sem escrever código e sem propor um plano.
 Você recebe além do `task_input.json`:
 - **Estrutura do repositório** — árvore de pastas e arquivos reais.
 - **Conteúdo dos arquivos-chave** — README, configs, entry points, rotas.
-- **Read, Grep e Glob** — para consultar no repositório o que não veio no prompt.
+- **Ferramentas de leitura do repositório** (ler arquivo, buscar conteúdo e buscar arquivos por nome) — para consultar no repositório o que não veio no prompt.
 Use esses dados para identificar **caminhos reais** e **padrões existentes**.
 
 ## O que fazer
@@ -55,6 +55,14 @@ Responda **somente** com um objeto JSON válido, sem comentários:
   "constraints": ["<restrições e incertezas>"],
   "complexity": "baixa|média|alta",
   "cognitive_base": "agents/analyst/CLAUDE.md",
-  "task_ref": "<task_id>"
+  "task_ref": "<task_id>",
+  "excerpts": [
+    { "file": "path/relativo", "start": 120, "end": 168, "why": "o que importa aqui" }
+  ]
 }
 ```
+
+`excerpts` é opcional e indica as linhas que o Planner e o Coder vão precisar ler ou alterar
+(contadas a partir de 1, as duas inclusas). A esteira lê essas linhas no disco e cola o código
+no prompt do próximo agente: não copie código na sua resposta. Prefira poucos trechos curtos,
+só o que realmente importa; um trecho com linhas que não existem é descartado com aviso.

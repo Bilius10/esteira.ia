@@ -1,8 +1,8 @@
 """Modelos de dados da esteira.
 
 Inclui o contrato de entrada (``task_input.json``, produzido pela task-01), os
-modelos dos repositórios cadastrados e os modelos de estado de execução/etapa
-usados pela UI de acompanhamento.
+modelos dos repositórios cadastrados, os corpos das conexões de LLM e os modelos de
+estado de execução/etapa usados pela UI de acompanhamento.
 
 Os contratos de handoff entre as etapas (analyst_output, plan_output, ...) também
 ficam aqui.
@@ -11,16 +11,16 @@ from __future__ import annotations
 
 import uuid
 from enum import Enum
-from typing import Any, Optional
+from typing import Any, Optional, Union
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, SecretStr, model_validator
 
 
 # ──────────────────────────── enums ────────────────────────────
 class StepStatus(str, Enum):
     PENDING = "pending"
     RUNNING = "running"
-    WAITING = "waiting"   # aguardando decisão do usuário (checkpoint)
+    WAITING = "waiting"   # aguardando decisão do usuário (checkpoint ou teto de tokens)
     DONE = "done"
     ERROR = "error"
     SKIPPED = "skipped"
@@ -29,7 +29,7 @@ class StepStatus(str, Enum):
 class RunStatus(str, Enum):
     IDLE = "idle"
     RUNNING = "running"
-    WAITING = "waiting"   # pausado em um checkpoint, aguardando o usuário
+    WAITING = "waiting"   # pausado em um checkpoint ou no teto de tokens, aguardando o usuário
     DONE = "done"
     ERROR = "error"
 
@@ -46,6 +46,9 @@ class TaskSettings(BaseModel):
     checkpoint_enabled: bool = True
     lint_enabled: bool = True
     retry_max: int = Field(default=3, ge=0, le=10)
+    # Teto de tokens da tarefa (entrada + saída de todas as chamadas). None = sem limite. Ao
+    # chegar nele, a tarefa pausa antes da próxima chamada ao modelo e espera o usuário.
+    token_budget: Optional[int] = Field(default=None, gt=0)
 
 
 class IssueInfo(BaseModel):
@@ -81,6 +84,9 @@ class TaskInputRequest(BaseModel):
     cognitive_base_url: str = ""
     agent_prompts: dict[str, str] = Field(default_factory=dict)  # skill custom por agente
     settings: TaskSettings = Field(default_factory=TaskSettings)
+    # Conexão de LLM da tarefa. Opcional: tarefas antigas continuam abrindo, mas só iniciam
+    # depois de escolher uma conexão.
+    connection_id: Optional[str] = None
 
     @model_validator(mode="after")
     def check_description(self) -> "TaskInputRequest":
@@ -96,9 +102,10 @@ class TaskInputRequest(BaseModel):
 class TaskInput(TaskInputRequest):
     """``task_input.json`` — contrato de saída da task-01.
 
-    ``issue``, ``needs_completion`` e ``user_edited`` existem só aqui, e não em
-    ``TaskInputRequest``: um POST/PUT não consegue forjar a issue de origem, a marca de
-    tarefa incompleta nem a marca de tarefa já salva pelo usuário.
+    ``issue``, ``needs_completion``, ``user_edited``, ``connection_name`` e ``connection_kind``
+    existem só aqui, e não em ``TaskInputRequest``: um POST/PUT não consegue forjar a issue de
+    origem, a marca de tarefa incompleta, a marca de tarefa já salva pelo usuário nem a cópia
+    do nome e do tipo da conexão, que o servidor preenche a partir de ``connection_id``.
     """
 
     task_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
@@ -108,6 +115,10 @@ class TaskInput(TaskInputRequest):
     # Marca que o usuário já salvou a tarefa pelo PUT: a partir daí a busca de issues nunca
     # sobrescreve o texto dela (só avisa que a issue mudou no GitHub).
     user_edited: bool = False
+    # Cópia do nome e do tipo da conexão: o histórico continua legível depois que a conexão
+    # é editada ou removida, e o tipo escolhe o provedor dos agentes.
+    connection_name: str = ""
+    connection_kind: str = ""
 
     def _description_optional(self) -> bool:
         return self.issue is not None and self.needs_completion
@@ -124,6 +135,12 @@ class RepoDefaults(BaseModel):
     lint_enabled: bool = True
     retry_max: int = Field(3, ge=1, le=10)
     cognitive_base_url: str = ""
+    # Conexão padrão das tarefas novas. No cadastro, None ou '' = sem conexão padrão. Na
+    # edição, None (campo ausente) mantém a atual e '' remove o padrão.
+    connection_id: Optional[str] = None
+    # Teto de tokens padrão das tarefas novas (None = sem limite). Na edição, o campo
+    # ausente mantém o atual e null quer dizer sem limite.
+    token_budget: Optional[int] = Field(default=None, gt=0)
 
 
 class RepoVerifyRequest(BaseModel):
@@ -157,7 +174,55 @@ class RepoUpdateRequest(RepoDefaults):
     sync_issues: Optional[bool] = None
 
 
+# ─── conexões de LLM ───
+class ConnectionCreateRequest(BaseModel):
+    """Corpo de ``POST /api/connections``.
+
+    A chave (``api_key``) só entra: ela vai para o keystore, fora do banco, e nunca é
+    devolvida (as respostas trazem só ``has_key`` e os 4 últimos caracteres).
+    """
+
+    kind: str = Field(..., min_length=1)
+    name: str = Field(..., min_length=1)
+    base_url: str = ""
+    api_key: Optional[SecretStr] = None
+    # Tamanho do contexto (tokens). A validação (inteiro positivo dentro dos limites, só nos
+    # tipos que usam contexto) fica em app/processes/connections.py, para o erro voltar em
+    # português com field 'num_ctx'. Aceitar texto evita o 422 genérico do pydantic.
+    num_ctx: Optional[Union[int, str]] = None
+
+
+class ConnectionUpdateRequest(BaseModel):
+    """Corpo de ``PUT /api/connections/{id}``. Campo ausente (None) mantém o valor atual.
+
+    O tipo não muda. A chave só entra e nunca é devolvida: ausente ou em branco mantém a
+    atual.
+    """
+
+    name: Optional[str] = None
+    base_url: Optional[str] = None
+    api_key: Optional[SecretStr] = None
+    # Tamanho do contexto (tokens); None mantém o atual. A validação (inteiro positivo dentro
+    # dos limites, só nos tipos que usam contexto) fica em app/processes/connections.py, para
+    # o erro voltar em português com field 'num_ctx'.
+    num_ctx: Optional[Union[int, str]] = None
+
+
 # ──────────────────── contratos de handoff (agentes) ────────────────────
+class Excerpt(BaseModel):
+    """Trecho de arquivo indicado por um agente ao seguinte (linhas a partir de 1, inclusas).
+
+    A esteira lê essas linhas no disco do workspace e cola o código no prompt do agente
+    seguinte; o modelo não copia código na resposta. O campo é opcional: artefatos antigos,
+    sem ele, continuam valendo.
+    """
+
+    file: str
+    start: int
+    end: int
+    why: str = ""
+
+
 class AnalystOutput(BaseModel):
     """``analyst_output.json`` — saída da task-02 (Agent 1 → Agent 2)."""
 
@@ -169,6 +234,7 @@ class AnalystOutput(BaseModel):
     complexity: str = "média"
     cognitive_base: str = "agents/analyst/CLAUDE.md"
     task_ref: str = ""
+    excerpts: list[Excerpt] = Field(default_factory=list)
 
 
 class PlanStep(BaseModel):
@@ -188,6 +254,7 @@ class PlanOutput(BaseModel):
     approved_by: str = ""
     cognitive_base: str = "agents/planner/CLAUDE.md"
     task_ref: str = ""
+    excerpts: list[Excerpt] = Field(default_factory=list)
 
 
 class CoderOutput(BaseModel):
@@ -303,7 +370,7 @@ class StepState(BaseModel):
     started_at: Optional[float] = None
     ended_at: Optional[float] = None
     attempt: int = 1             # usado nos retries do Coder/Reviewer
-    extra: dict[str, Any] = Field(default_factory=dict)  # checkpoint card, gaps, etc.
+    extra: dict[str, Any] = Field(default_factory=dict)  # checkpoint card, gaps, teto, etc.
 
 
 class RunState(BaseModel):

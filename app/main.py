@@ -5,9 +5,12 @@ import asyncio
 import json
 import logging
 from contextlib import asynccontextmanager
-from typing import Any, Literal
+from typing import Any, Literal, Optional
 
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi.encoders import jsonable_encoder
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -18,6 +21,8 @@ from app import database
 from app.config import WEB_DIR, ensure_dirs, settings
 from app.events import EventBus, global_bus
 from app.models import (
+    ConnectionCreateRequest,
+    ConnectionUpdateRequest,
     RepoCreateRequest,
     RepoUpdateRequest,
     RepoVerifyRequest,
@@ -25,22 +30,46 @@ from app.models import (
     TaskInputRequest,
 )
 from app.pipeline import lifecycle, steps  # noqa: F401  (steps registra os handlers)
-from app.pipeline.agents.base import claude_cli_path
-from app.pipeline.engine import RUNS, RunContext, create_run, get_run, init_semaphore
-from app.processes import attachments, issue_sync, repos
+from app.pipeline.engine import (
+    RUNS,
+    RunContext,
+    create_run,
+    get_run,
+    init_semaphore,
+    pending_attention,
+)
+from app.processes import attachments, connections, issue_sync, repos
 from app.processes.runner import offload
+
+_CONNECTIONS_PATH = "/api/connections"
+_NOT_BUDGET_PAUSED = "esta tarefa não está pausada pelo teto de tokens"
+
+# Campos do resumo da tarefa que vão em cada notificação (além de ``attention``).
+_NOTIFICATION_KEYS = (
+    "task_id", "title", "repo_id", "repo_url", "status", "phase", "pr_url",
+    "failed_step", "model", "connection_name",
+)
 
 
 @asynccontextmanager
 async def _lifespan(_: FastAPI):
-    """Prepara o banco e as runs, mantém os laços periódicos e os encerra com o servidor."""
+    """Prepara o banco e as runs, mantém os laços periódicos e os encerra com o servidor.
+
+    Ordem: banco, vínculo das runs antigas aos repositórios, conexão inicial (instalação
+    antiga sem conexão) e só então a restauração das runs, que já voltam com a conexão.
+    """
     ensure_dirs()
     database.init_db()
+    log = logging.getLogger("esteira")
     try:
         repos.migrate_runs()
     except Exception:
         # Uma migração com problema não pode impedir o servidor de subir.
-        logging.getLogger("esteira").exception("falha na migração de repositórios")
+        log.exception("falha na migração de repositórios")
+    try:
+        connections.migrate_initial()
+    except Exception:
+        log.exception("falha na migração da conexão inicial")
     init_semaphore()
     lifecycle.restore_runs()
     loops = [asyncio.create_task(lifecycle.retention_loop()),
@@ -72,6 +101,14 @@ class CheckpointDecision(BaseModel):
     feedback: str = ""
 
 
+class BudgetDecision(BaseModel):
+    """Decisão do usuário na pausa do teto de tokens."""
+
+    decision: Literal["continue", "unlimited", "stop"]
+    # Novo teto, só na decisão "continue": inteiro maior que o gasto atual da tarefa.
+    token_budget: Optional[int] = None
+
+
 @app.exception_handler(lifecycle.RunConflict)
 async def _on_conflict(_: Request, exc: lifecycle.RunConflict) -> JSONResponse:
     return JSONResponse({"detail": str(exc)}, status_code=409)
@@ -85,6 +122,34 @@ async def _on_attachment_error(_: Request, exc: attachments.AttachmentError) -> 
 @app.exception_handler(repos.RepoError)
 async def _on_repo_error(_: Request, exc: repos.RepoError) -> JSONResponse:
     return JSONResponse({"detail": str(exc)}, status_code=exc.status_code)
+
+
+@app.exception_handler(connections.ConnectionsError)
+async def _on_connections_error(_: Request, exc: connections.ConnectionsError) -> JSONResponse:
+    """Erro de conexão: ``{detail}`` e, quando a falha é de um campo, também ``field``.
+
+    Vale para as rotas de conexão e para as de tarefas e repositórios que validam o
+    ``connection_id`` (``field = 'connection_id'``). O status continua o do erro. Os dados
+    a mais do erro (``exc.extra``, ex.: ``repos`` no 409 da remoção de conexão em uso) entram
+    no corpo, sem trocar o ``detail``.
+    """
+    content: dict[str, Any] = {"detail": str(exc)}
+    if exc.field:
+        content["field"] = exc.field
+    if exc.extra:
+        content.update({key: value for key, value in exc.extra.items() if key != "detail"})
+    return JSONResponse(content, status_code=exc.status_code)
+
+
+@app.exception_handler(RequestValidationError)
+async def _on_validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:
+    """Erros de validação do corpo. Nas rotas de conexão, sem ``input`` e ``ctx``: eles
+    repetiriam o corpo enviado, que pode trazer a chave."""
+    if request.url.path.startswith(_CONNECTIONS_PATH):
+        errors = [{key: value for key, value in dict(error).items() if key not in ("input", "ctx")}
+                  for error in exc.errors()]
+        return JSONResponse({"detail": jsonable_encoder(errors)}, status_code=422)
+    return await request_validation_exception_handler(request, exc)
 
 
 def _live_run(task_id: str) -> RunContext:
@@ -116,9 +181,10 @@ def _event_stream(bus: EventBus, request: Request, last_id: int) -> EventSourceR
 # ──────────────────────────── quadro ────────────────────────────
 @app.get("/api/health")
 async def health() -> dict:
+    """Situação do servidor. Não chama o CLI: ``has_connection`` diz se há alguma conexão."""
     return {
         "ok": True,
-        "claude_cli": claude_cli_path() is not None,
+        "has_connection": database.count_connections() > 0,
         "max_concurrent_runs": settings.max_concurrent_runs,
         "active_runs": sum(ctx.active for ctx in RUNS.values()),
         "attachments": {
@@ -137,12 +203,17 @@ async def list_runs_endpoint(
     limit: int = 50,
     offset: int = 0,
 ) -> JSONResponse:
-    """Runs do quadro; com ``repo_id``, só as do repositório. ``total`` é sempre global."""
+    """Runs do quadro; com ``repo_id``, só as do repositório. ``total`` é sempre global.
+
+    Cada linha traz ``attention`` (ver ``RunContext.attention``); as linhas só do banco
+    (tarefas concluídas) vêm com ``attention`` nulo.
+    """
     rows = database.list_runs(
         status=status, phase=phase, repo_id=repo_id, limit=limit, offset=offset,
     )
     for row in rows:
         ctx = get_run(row["id"])
+        row["attention"] = None
         if ctx:
             row.update(ctx.card())
     return JSONResponse({
@@ -154,17 +225,83 @@ async def list_runs_endpoint(
 
 @app.get("/api/runs/summary")
 async def runs_summary_endpoint() -> JSONResponse:
+    """Contadores do topo. ``awaiting`` usa a mesma regra das notificações
+    (``pending_attention``)."""
     by_status = database.count_by_status()
     return JSONResponse({
         "active": by_status.get("running", 0) + by_status.get("waiting", 0),
-        "awaiting": by_status.get("waiting", 0),
+        "awaiting": len(pending_attention()),
         "total": sum(by_status.values()),
     })
+
+
+@app.get("/api/notifications")
+async def notifications_endpoint() -> JSONResponse:
+    """Tarefas que esperam pelo usuário: plano, teto de tokens, revisão do PR ou erro.
+
+    Todas as tarefas em memória, de todos os repositórios, sem limite, da espera mais antiga
+    para a mais nova (``attention.since`` crescente). Não existe "marcar como lida": a
+    notificação some quando a tarefa deixa de esperar. ``last_event_id`` permite seguir o SSE
+    do quadro a partir desta leitura.
+    """
+    items = []
+    for ctx, attention in pending_attention():
+        summary = ctx.summary()
+        items.append({**{key: summary[key] for key in _NOTIFICATION_KEYS},
+                      "attention": attention})
+    return JSONResponse({"notifications": items, "last_event_id": global_bus.last_id})
 
 
 @app.get("/api/board/events")
 async def board_events(request: Request, last_id: int = 0) -> EventSourceResponse:
     return _event_stream(global_bus, request, last_id)
+
+
+# ─── conexões de LLM ───
+# /kinds vem antes de /{connection_id}, para não ser tomado por um id.
+@app.get("/api/connections/kinds")
+async def connection_kinds_endpoint() -> JSONResponse:
+    """Tipos de conexão que podem ser cadastrados nesta versão."""
+    return JSONResponse({"kinds": connections.available_kinds()})
+
+
+@app.get("/api/connections")
+async def list_connections_endpoint() -> JSONResponse:
+    return JSONResponse({"connections": await offload(connections.list_all)})
+
+
+@app.post("/api/connections")
+async def create_connection_endpoint(body: ConnectionCreateRequest) -> JSONResponse:
+    """Cadastra a conexão. A chave só entra: a resposta traz só ``has_key`` e o sufixo."""
+    return JSONResponse(await offload(connections.create, body), status_code=201)
+
+
+@app.get("/api/connections/{connection_id}")
+async def get_connection_endpoint(connection_id: str) -> JSONResponse:
+    return JSONResponse(await offload(connections.get, connection_id))
+
+
+@app.put("/api/connections/{connection_id}")
+async def update_connection_endpoint(connection_id: str,
+                                     body: ConnectionUpdateRequest) -> JSONResponse:
+    return JSONResponse(await offload(connections.update, connection_id, body))
+
+
+@app.delete("/api/connections/{connection_id}")
+async def delete_connection_endpoint(connection_id: str) -> JSONResponse:
+    await offload(connections.remove, connection_id)
+    return JSONResponse({"ok": True})
+
+
+@app.post("/api/connections/{connection_id}/test")
+async def check_connection_endpoint(connection_id: str) -> JSONResponse:
+    """Teste rápido da conexão: ``{ok, message, connection}``."""
+    return JSONResponse(await connections.test(connection_id))
+
+
+@app.get("/api/connections/{connection_id}/models")
+async def connection_models_endpoint(connection_id: str) -> JSONResponse:
+    return JSONResponse(await connections.models(connection_id))
 
 
 # ─── repositórios ───
@@ -223,13 +360,18 @@ async def delete_repo_endpoint(repo_id: int) -> JSONResponse:
 @app.post("/api/runs")
 async def create_run_endpoint(req: TaskInputRequest) -> JSONResponse:
     req = repos.bind_task(req)
-    task_input = TaskInput(**req.model_dump())
+    # O nome e o tipo da conexão vêm do servidor: o corpo não consegue forjar a cópia.
+    task_input = TaskInput(**req.model_dump(), **connections.snapshot(req.connection_id))
     create_run(task_input)
     return JSONResponse({"task_id": task_input.task_id})
 
 
 @app.get("/api/runs/{task_id}")
 async def get_run_endpoint(task_id: str) -> JSONResponse:
+    """Detalhe da run. Fora da memória (tarefa concluída), lido do banco com a issue, a
+    marca de incompleta, o fechamento da issue e a conexão (``connection_id``,
+    ``connection_name`` e ``connection_kind``), no mesmo formato das runs vivas, com
+    ``attention`` nulo."""
     ctx = get_run(task_id)
     if ctx:
         data = json.loads(ctx.run.model_dump_json())
@@ -240,14 +382,17 @@ async def get_run_endpoint(task_id: str) -> JSONResponse:
     task_input = row.get("task_input") or {}
     row["issue"] = task_input.get("issue")
     row["needs_completion"] = bool(task_input.get("needs_completion"))
+    row["attention"] = None
     row.update(database.issue_close_fields(row.get("outputs")))
+    row.update(database.run_connection_fields(row.get("task_input")))
     return JSONResponse(row)
 
 
 @app.put("/api/runs/{task_id}")
 async def update_run_endpoint(task_id: str, req: TaskInputRequest) -> JSONResponse:
     ctx = _live_run(task_id)  # antes do vínculo: run inexistente continua sendo 404
-    req = repos.bind_task(req)
+    # Sem connection_id no corpo, a tarefa mantém a conexão atual.
+    req = repos.bind_task(req, current_connection_id=ctx.task_input.connection_id)
     lifecycle.update(ctx, req)
     return JSONResponse({"ok": True, "task_id": task_id})
 
@@ -285,7 +430,8 @@ async def delete_attachment_endpoint(task_id: str, name: str) -> JSONResponse:
 
 @app.post("/api/runs/{task_id}/start")
 async def start_run_endpoint(task_id: str) -> JSONResponse:
-    lifecycle.start(_live_run(task_id))
+    """Inicia a tarefa depois do teste rápido da conexão (409 com o motivo se falhar)."""
+    await lifecycle.start_checked(_live_run(task_id))
     return JSONResponse({"ok": True})
 
 
@@ -305,6 +451,33 @@ async def retry_run_endpoint(task_id: str) -> JSONResponse:
 async def checkpoint_endpoint(task_id: str, body: CheckpointDecision) -> JSONResponse:
     if not _live_run(task_id).resolve_checkpoint(body.model_dump()):
         raise lifecycle.RunConflict("este plano não está mais aguardando aprovação")
+    return JSONResponse({"ok": True})
+
+
+def _budget_error(message: str) -> JSONResponse:
+    """Recusa (422) do novo teto, com ``field`` para a UI marcar o campo."""
+    return JSONResponse({"detail": message, "field": "token_budget"}, status_code=422)
+
+
+@app.post("/api/runs/{task_id}/budget")
+async def budget_endpoint(task_id: str, body: BudgetDecision) -> JSONResponse:
+    """Decisão na pausa do teto de tokens: continuar com um novo teto (maior que o gasto
+    atual), continuar sem limite ou parar a tarefa. 409 quando ela não está pausada pelo teto
+    (inclusive parada no checkpoint)."""
+    ctx = _live_run(task_id)
+    if not ctx.budget_waiting:
+        raise lifecycle.RunConflict(_NOT_BUDGET_PAUSED)
+    decision: dict[str, Any] = {"decision": body.decision}
+    if body.decision == "continue":
+        limit = body.token_budget
+        if limit is None or limit <= 0:
+            return _budget_error("Informe o novo teto de tokens (um número inteiro maior que zero).")
+        if limit <= ctx.run.tokens:
+            return _budget_error(
+                f"O novo teto precisa ser maior que o gasto atual ({ctx.run.tokens} tokens).")
+        decision["token_budget"] = limit
+    if not ctx.resolve_budget(decision):
+        raise lifecycle.RunConflict(_NOT_BUDGET_PAUSED)
     return JSONResponse({"ok": True})
 
 

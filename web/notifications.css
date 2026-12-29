@@ -1,0 +1,12 @@
+/* ── Notificações (screen-notifications.js) ─────────────────────────────────
+   Uma linha por tarefa que espera por você: motivo, título, repositório, tempo
+   e a ação. Em 390 px a ação ocupa a largura toda.                             */
+.rows .why { display: inline-flex; align-items: center; gap: 6px; }
+.rows .why::before {
+  content: "";
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: currentColor;
+}

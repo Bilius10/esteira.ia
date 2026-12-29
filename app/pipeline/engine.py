@@ -7,6 +7,14 @@ excluir runs ficam em ``app/pipeline/lifecycle.py``.
 Arquitetura de contexto: cada agente grava um arquivo .md na pasta de contexto do run
 (``data/runs/<task_id>/context/``) como artefato canônico do handoff, legível e exibido
 na UI. O orquestrador lê esse .md e injeta o conteúdo no prompt do próximo agente.
+
+Teto de tokens: com ``settings.token_budget``, a tarefa pausa antes da próxima chamada ao
+modelo quando o gasto chega ao teto (``RunContext.budget_pause``) e espera o usuário decidir:
+continuar com um novo teto, continuar sem limite ou parar.
+
+Tarefa esperando pelo usuário: ``RunContext.attention`` é a regra única (plano esperando
+aprovação, teto de tokens, Pull Request esperando revisão e tarefa parada com erro), usada
+pelo card, pelas notificações e pelo contador do topo (``pending_attention``).
 """
 from __future__ import annotations
 
@@ -69,13 +77,32 @@ CONTINUE = "continue"
 STOP = "stop"
 GOTO_PREFIX = "goto:"
 
+# Hora (epoch) em que a etapa começou a esperar pelo usuário (plano, teto ou revisão do PR).
+# Fica numa chave separada da marca, gravada por ``RunContext.mark_waiting``.
+WAIT_SINCE = "wait_since"
+
 # Marcas em ``step.extra`` que só valem enquanto a etapa está ativa (esperando alguém ou o
 # estado ao vivo do agente): somem ao sair de RUNNING/WAITING e ao restaurar a run.
-WAIT_MARKS = ("checkpoint", "awaiting_review", "agent_live")
+# ``budget`` é a pausa do teto de tokens: {used, limit, step}. ``wait_since`` é a hora do
+# início da espera pelo usuário e some junto com as outras marcas.
+WAIT_MARKS = ("checkpoint", "awaiting_review", "agent_live", "budget", WAIT_SINCE)
 
 # Etapas de agente (Analyst, Planner, Coder e Reviewer): guardam o histórico das execuções.
 # Ao tentar de novo, os logs anteriores ficam e a nova execução aparece depois deles.
 KEEP_LOGS_STEPS = frozenset({"s2", "s4", "s7", "s9"})
+
+# Artefato com o gasto de tokens por execução de agente (detalhamento; o total da tarefa
+# continua em ``run.tokens``).
+TOKEN_USAGE = "token_usage.json"
+
+# Marca da sessão guardada do Coder, para a correção continuar a mesma conversa. Fica aqui
+# (e não em step06_coder) porque as etapas que a invalidam não importam o Coder.
+CODER_SESSION_KEY = "_coder_session"
+
+# Decisões aceitas na pausa do teto de tokens.
+BUDGET_CONTINUE = "continue"
+BUDGET_UNLIMITED = "unlimited"
+BUDGET_STOP = "stop"
 
 StepHandler = Callable[["RunContext"], Awaitable[Optional[str]]]
 HANDLERS: dict[str, StepHandler] = {}
@@ -86,6 +113,15 @@ def register(step_id: str) -> Callable[[StepHandler], StepHandler]:
         HANDLERS[step_id] = fn
         return fn
     return deco
+
+
+class TokenBudgetStopped(BaseException):
+    """O usuário parou a tarefa na pausa do teto de tokens.
+
+    Herda de ``BaseException`` (como o cancelamento) para atravessar os ``except Exception``
+    das etapas e o retry sem virar "falha do agente": quem a trata é ``PipelineEngine.run``,
+    que deixa a etapa em erro, pronta para "Tentar de novo".
+    """
 
 
 _run_semaphore: asyncio.Semaphore | None = None
@@ -112,6 +148,7 @@ class RunContext:
         self.queued = False
         self._has_slot = False
         self._checkpoint: Optional[asyncio.Future] = None
+        self._budget: Optional[asyncio.Future] = None
         self.run = RunState(
             task_id=task_input.task_id,
             title=task_input.title,
@@ -228,6 +265,15 @@ class RunContext:
             "failed_step": failed.title if failed else "",
             "issue": issue.model_dump() if issue else None,
             "needs_completion": self.task_input.needs_completion,
+            # Cópia do nome e do tipo da conexão: legível mesmo depois de a conexão mudar.
+            "connection_id": self.task_input.connection_id,
+            "connection_name": self.task_input.connection_name,
+            "connection_kind": self.task_input.connection_kind,
+            # Teto de tokens (None = sem limite) e a pausa esperando a decisão do usuário.
+            "token_budget": self.token_budget,
+            "budget_paused": self.budget_waiting,
+            # A tarefa espera pelo usuário? None ou {kind, since, step} (ver attention()).
+            "attention": self.attention(),
             **database.issue_close_fields(r.outputs),
         }
 
@@ -235,6 +281,58 @@ class RunContext:
         """Etapa em que a run parou: a última a dar erro, de onde ela é retomada."""
         failed = [s for s in reversed(self.run.steps) if s.status == StepStatus.ERROR]
         return max(failed, key=lambda s: s.ended_at or 0, default=None)
+
+    # ---- quem espera pelo usuário ----
+    def mark_waiting(self, step_id: str, marks: dict[str, Any]) -> None:
+        """Grava a marca de espera da etapa junto com a hora em que a espera começou.
+
+        A hora fica em ``step.extra.wait_since``. Uma chamada repetida durante a mesma espera
+        mantém a hora já gravada.
+        """
+        step = self.run.step(step_id)
+        if step is None:
+            return
+        since = step.extra.get(WAIT_SINCE) or time.time()
+        self.set_extra(step_id, {**marks, WAIT_SINCE: since})
+
+    def attention(self) -> Optional[dict[str, Any]]:
+        """A tarefa espera pelo usuário? ``None`` ou ``{kind, since, step}``.
+
+        Ordem: na fila ou concluída, nada espera; ``budget`` (pausada no teto de tokens);
+        ``plan`` (plano esperando aprovação); ``review`` (Pull Request esperando revisão);
+        ``error`` (parada com erro, esperando Tentar de novo ou Excluir; vale também para a
+        tarefa parada pelo usuário). A tarefa parada no backlog, inclusive com dados a
+        completar, não espera. ``since`` é a hora do início da espera (no erro, o fim da etapa
+        que falhou) e ``step`` o id da etapa.
+        """
+        if self.queued:
+            return None
+        run = self.run
+        if run.status == RunStatus.DONE:
+            return None
+        budget_step = next((s for s in run.steps if "budget" in s.extra), None)
+        if self.budget_waiting or budget_step is not None:
+            step = budget_step or next(
+                (s for s in run.steps if s.status == StepStatus.WAITING), None)
+            return self._waiting("budget", step)
+        plan = run.step("s5")
+        if plan is not None and "checkpoint" in plan.extra:
+            return self._waiting("plan", plan)
+        review = run.step("s12")
+        if review is not None and "awaiting_review" in review.extra:
+            return self._waiting("review", review)
+        if run.status == RunStatus.ERROR:
+            failed = self.failed_step()
+            if failed is not None:
+                return {"kind": "error", "since": failed.ended_at or run.ended_at,
+                        "step": failed.id}
+        return None
+
+    def _waiting(self, kind: str, step: Optional[StepState]) -> dict[str, Any]:
+        """Espera de ``kind`` na etapa. Dados antigos, sem ``wait_since``, usam o início."""
+        since = (step.extra.get(WAIT_SINCE) or step.started_at) if step is not None else None
+        return {"kind": kind, "since": since or self.run.started_at,
+                "step": step.id if step is not None else None}
 
     def log(self, step_id: str, level: LogLevel | str, msg: str) -> None:
         step = self.run.step(step_id)
@@ -333,6 +431,85 @@ class RunContext:
         self.task.cancel()
         return True
 
+    # ---- teto de tokens ----
+    @property
+    def token_budget(self) -> Optional[int]:
+        """Teto de tokens da tarefa (``None`` = sem limite)."""
+        return self.task_input.settings.token_budget
+
+    @property
+    def budget_reached(self) -> bool:
+        """O gasto da tarefa chegou ao teto? Sem teto, nunca."""
+        limit = self.token_budget
+        return limit is not None and self.run.tokens >= limit
+
+    @property
+    def budget_waiting(self) -> bool:
+        """A tarefa está pausada no teto de tokens, esperando a decisão do usuário?"""
+        return self._budget is not None and not self._budget.done()
+
+    def set_token_budget(self, limit: Optional[int]) -> None:
+        """Troca o teto (``None`` = sem limite) na memória, no banco e no ``task_input.json``."""
+        new_settings = self.task_input.settings.model_copy(update={"token_budget": limit})
+        self.task_input = self.task_input.model_copy(update={"settings": new_settings})
+        database.save_run(self.run, self.task_input)
+        self.save_output("task_input.json", json.loads(self.task_input.model_dump_json()))
+        self.emit_run()
+
+    def resolve_budget(self, decision: dict[str, Any]) -> bool:
+        """Entrega a decisão do usuário à pausa do teto. ``False`` se não há pausa aberta."""
+        if self._budget is not None and not self._budget.done():
+            self._budget.set_result(decision)
+            return True
+        return False
+
+    async def budget_pause(self, step_id: str) -> None:
+        """Pausa a tarefa no teto de tokens, antes da próxima chamada ao modelo.
+
+        A etapa e a run ficam em WAITING com ``step.extra.budget`` ({used, limit, step}) e a
+        hora do início da pausa (``step.extra.wait_since``), a vaga de execução é devolvida e
+        nada é enviado ao modelo até a decisão (sem timeout). Depois dela, a etapa volta a
+        RUNNING e:
+
+        * ``continue``: grava o novo teto (``decision['token_budget']``) e segue;
+        * ``unlimited``: remove o teto e segue;
+        * ``stop``: lança ``TokenBudgetStopped``.
+
+        Para seguir, a tarefa ocupa uma vaga de novo (esperando na fila, se preciso).
+        """
+        used, limit = self.run.tokens, self.token_budget
+        step = self.run.step(step_id)
+        self._budget = asyncio.get_running_loop().create_future()
+        self.set_status(step_id, StepStatus.WAITING)
+        self.mark_waiting(step_id, {"budget": {
+            "used": used, "limit": limit, "step": step.title if step else step_id,
+        }})
+        self.run.status = RunStatus.WAITING
+        self.emit_run()
+        self.log(step_id, LogLevel.WARN,
+                 f"Teto de tokens atingido ({used} de {limit}) — tarefa pausada; nada é "
+                 "enviado ao modelo até você decidir")
+        self.release_slot()
+        try:
+            decision = await self._budget
+        finally:
+            self._budget = None
+        self.clear_extra(step_id, "budget", WAIT_SINCE)
+        self.set_status(step_id, StepStatus.RUNNING)
+        self.run.status = RunStatus.RUNNING
+        self.emit_run()
+        choice = decision.get("decision")
+        if choice == BUDGET_STOP:
+            raise TokenBudgetStopped()
+        if choice == BUDGET_UNLIMITED:
+            self.set_token_budget(None)
+            self.log(step_id, LogLevel.INFO, "Teto de tokens removido — a tarefa continua sem limite")
+        else:
+            new_limit = int(decision["token_budget"])
+            self.set_token_budget(new_limit)
+            self.log(step_id, LogLevel.INFO, f"Novo teto de tokens: {new_limit} — a tarefa continua")
+        await self.acquire_slot()
+
     # ---- persistência de artefatos ----
     def set_output(self, name: str, value: Any) -> None:
         """Guarda um dado da run em memória e no banco."""
@@ -345,6 +522,35 @@ class RunContext:
         run_dir.mkdir(parents=True, exist_ok=True)
         (run_dir / name).write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
         self.set_output(name, data)
+
+    def record_token_usage(self, step_id: str, agent: str, execution: int, attempt: int,
+                           input_tokens: int, cache_write_tokens: int, cache_read_tokens: int,
+                           output_tokens: int) -> None:
+        """Acrescenta um registro de gasto ao artefato ``token_usage.json``.
+
+        É só um detalhamento por execução de agente: o total da tarefa e o teto de tokens
+        continuam vindo de ``add_tokens``, que este método não toca. Uma tarefa antiga, sem o
+        artefato, começa uma lista nova.
+        """
+        data = self.run.outputs.get(TOKEN_USAGE)
+        if not isinstance(data, dict) or not isinstance(data.get("executions"), list):
+            data = {"task_id": self.run.task_id, "executions": []}
+        entrada = max(0, int(input_tokens))
+        gravacao = max(0, int(cache_write_tokens))
+        leitura = max(0, int(cache_read_tokens))
+        saida = max(0, int(output_tokens))
+        data["executions"].append({
+            "step": step_id,
+            "agent": agent,
+            "execution": max(1, int(execution)),
+            "attempt": max(1, int(attempt)),
+            "input_tokens": entrada,
+            "cache_write_tokens": gravacao,
+            "cache_read_tokens": leitura,
+            "output_tokens": saida,
+            "total_tokens": entrada + gravacao + leitura + saida,
+        })
+        self.save_output(TOKEN_USAGE, data)
 
     # ---- início e fim ----
     def begin(self, start_at: Optional[str] = None) -> int:
@@ -359,6 +565,8 @@ class RunContext:
                     "task_id": self.run.task_id, "attempt": 1,
                     "gaps": escalation.get("gaps", []), "source": "escalation",
                 })
+                # Série nova do Coder: a conversa anterior não vale mais.
+                self.set_output(CODER_SESSION_KEY, None)
                 first = ORDER.index("s7")
             for step_id in ORDER[first:]:
                 # As etapas de agente mantêm os logs das execuções anteriores; as outras recomeçam.
@@ -404,6 +612,8 @@ class PipelineEngine:
                 else:
                     i += 1
             ctx.finish(RunStatus.DONE)
+        except TokenBudgetStopped:
+            ctx.fail(ORDER[i], LogLevel.WARN, "Tarefa parada pelo usuário no teto de tokens")
         except asyncio.CancelledError:
             ctx.fail(ORDER[i], LogLevel.WARN, "Execução interrompida pelo usuário")
         except Exception as exc:
@@ -437,3 +647,19 @@ def create_run(task_input: TaskInput) -> RunContext:
 
 def get_run(task_id: str) -> Optional[RunContext]:
     return RUNS.get(task_id)
+
+
+def pending_attention() -> list[tuple[RunContext, dict[str, Any]]]:
+    """Tarefas em memória que esperam pelo usuário, da espera mais antiga para a mais nova.
+
+    É a única regra usada pelo card (``attention``), pelas notificações
+    (``GET /api/notifications``) e pelo contador do topo (``awaiting`` de
+    ``/api/runs/summary``). Todos os repositórios, sem limite; empate na hora: ``task_id``.
+    """
+    pending: list[tuple[RunContext, dict[str, Any]]] = []
+    for ctx in list(RUNS.values()):
+        attention = ctx.attention()
+        if attention is not None:
+            pending.append((ctx, attention))
+    pending.sort(key=lambda item: (item[1]["since"] or 0, item[0].run.task_id))
+    return pending

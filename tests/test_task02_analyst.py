@@ -1,6 +1,8 @@
 """Task-02 (Analyst: análise + skill do agente)."""
 import asyncio
 
+import pytest
+
 import app.pipeline.agents.base as base
 from app import database
 from app.models import LogLevel, RunStatus, StepStatus
@@ -164,3 +166,60 @@ def test_interromper_analyst_preserva_logs(monkeypatch):
     assert summary.level == LogLevel.WARN
     assert any(log["msg"].startswith("Resumo:") and log["level"] == "WARN" for log in saved_logs(ctx))
     assert "agent_live" not in step.extra
+
+
+# ── trechos indicados para o Planner ──
+def _s2_messages(ctx):
+    return [line.msg for line in ctx.run.step("s2").logs]
+
+
+def _with_excerpts(*excerpts):
+    return {**analyst_answer(""), "excerpts": list(excerpts)}
+
+
+def test_trechos_validos_do_analyst_vao_para_o_artefato(agents):
+    agents.sequence("analyst", _with_excerpts(
+        {"file": "requirements.txt", "start": 1, "end": 2, "why": "dependências"}))
+    ctx = run(make_ctx())
+    assert ctx.run.outputs["analyst_output.json"]["excerpts"] == [
+        {"file": "requirements.txt", "start": 1, "end": 2, "why": "dependências"}]
+    assert any("1 trecho(s) de código indicado(s)" in msg for msg in _s2_messages(ctx))
+
+
+@pytest.mark.parametrize("excerpt", [
+    {"file": "nao-existe.py", "start": 1, "end": 2},
+    {"file": "../fora.py", "start": 1, "end": 1},
+    {"file": "requirements.txt", "start": 1, "end": 99},
+    {"file": "requirements.txt", "start": 2, "end": 1},
+    {"file": "requirements.txt", "start": "1", "end": 2},
+    "não é um objeto",
+])
+def test_trecho_invalido_do_analyst_e_descartado_com_aviso(agents, excerpt):
+    agents.sequence("analyst", _with_excerpts(excerpt))
+    ctx = run(make_ctx())
+    assert ctx.run.status == RunStatus.DONE
+    assert ctx.run.outputs["analyst_output.json"]["excerpts"] == []
+    assert any("Trecho descartado" in msg or "formato inesperado" in msg
+               for msg in _s2_messages(ctx))
+
+
+def test_aviso_de_trecho_descartado_vai_escapado(agents):
+    agents.sequence("analyst", _with_excerpts({"file": "<b>x</b>.py", "start": 1, "end": 1}))
+    ctx = run(make_ctx())
+    assert any("&lt;b&gt;x&lt;/b&gt;.py" in msg for msg in _s2_messages(ctx))
+    assert not any("<b>x</b>.py" in msg for msg in _s2_messages(ctx))
+
+
+def test_intervalos_sobrepostos_do_analyst_sao_juntados(agents):
+    agents.sequence("analyst", _with_excerpts(
+        {"file": "requirements.txt", "start": 1, "end": 1, "why": "fastapi"},
+        {"file": "requirements.txt", "start": 2, "end": 2, "why": "pyjwt"}))
+    ctx = run(make_ctx())
+    assert ctx.run.outputs["analyst_output.json"]["excerpts"] == [
+        {"file": "requirements.txt", "start": 1, "end": 2, "why": "fastapi; pyjwt"}]
+
+
+def test_resposta_sem_excerpts_continua_valida(agents):
+    ctx = run(make_ctx())
+    assert ctx.run.status == RunStatus.DONE
+    assert ctx.run.outputs["analyst_output.json"]["excerpts"] == []

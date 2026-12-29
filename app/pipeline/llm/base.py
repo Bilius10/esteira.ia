@@ -62,17 +62,49 @@ class Activity:
 ActivityCallback = Callable[[Activity], None]
 
 
+def _non_negative(value: Any) -> int:
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
 @dataclass
 class AgentResult:
-    """Texto final da resposta do agente e os tokens gastos."""
+    """Texto final da resposta do agente e os tokens gastos.
+
+    ``input_tokens`` é a entrada total. ``cache_read_tokens`` (lidos do cache) e
+    ``cache_write_tokens`` (gravados no cache) são partes dela; ficam em zero quando o
+    provedor não separa o cache, e aí toda a entrada conta como normal. Os campos novos ficam
+    no fim: quem cria o objeto por posição continua igual.
+
+    ``session_id`` é o id da conversa no provedor, quando ele informa um. Serve para pedir a
+    retomada na chamada seguinte (``AgentRequest.resume_session``) e nunca entra em prompt
+    nem em log.
+    """
 
     text: str
     input_tokens: int = 0
     output_tokens: int = 0
+    cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
+    session_id: Optional[str] = None
 
     @property
     def total_tokens(self) -> int:
         return self.input_tokens + self.output_tokens
+
+    @property
+    def usage(self) -> "Usage":
+        """Os mesmos tokens como ``Usage``, com a entrada normal separada do cache.
+
+        Valores incoerentes são ajustados: a leitura do cache é limitada à entrada total e a
+        gravação ao que sobra; a entrada normal é o restante.
+        """
+        total = _non_negative(self.input_tokens)
+        read = min(_non_negative(self.cache_read_tokens), total)
+        write = min(_non_negative(self.cache_write_tokens), total - read)
+        return Usage(total - read - write, _non_negative(self.output_tokens), read, write)
 
 
 # ──────────────────────────── cliente de modelo ────────────────────────────
@@ -103,6 +135,20 @@ class Usage:
     def input_total(self) -> int:
         """Entrada total: a normal mais a lida do cache mais a gravada no cache."""
         return self.input_tokens + self.cache_read_tokens + self.cache_write_tokens
+
+    @property
+    def total(self) -> int:
+        """Entrada total mais saída."""
+        return self.input_total + self.output_tokens
+
+    def __add__(self, other: "Usage") -> "Usage":
+        """Soma campo a campo, para acumular o gasto de várias chamadas."""
+        return Usage(
+            self.input_tokens + other.input_tokens,
+            self.output_tokens + other.output_tokens,
+            self.cache_read_tokens + other.cache_read_tokens,
+            self.cache_write_tokens + other.cache_write_tokens,
+        )
 
 
 @dataclass(frozen=True)
@@ -261,11 +307,15 @@ class AgentRequest:
     (ex.: ``claude_cli``) o ignoram. Ele fica fora do repr e da comparação para a chave nunca
     aparecer em logs nem em comparações.
 
-    ``on_usage`` (opcional, fora da comparação e do repr) recebe (entrada, saída) de cada
-    chamada ao modelo assim que ela termina, inclusive das tentativas que falharam: é o que
-    deixa a contagem da tarefa em dia no meio de uma conversa longa. Um erro no callback
-    nunca derruba o agente. Quem não informa por chamada (ex.: ``claude_cli``) o ignora, e o
-    total vai no resultado.
+    ``on_usage`` (opcional, fora da comparação e do repr) recebe o ``Usage`` de cada chamada
+    ao modelo assim que ela termina, inclusive das tentativas que falharam: é o que deixa a
+    contagem da tarefa em dia no meio de uma conversa longa. Um erro no callback nunca
+    derruba o agente. Quem não informa por chamada (ex.: ``claude_cli``) o ignora, e o total
+    vai no resultado.
+
+    ``resume_session`` (opcional, fora da comparação e do repr) é o id da sessão anterior a
+    retomar. Só vale nos provedores com ``supports_resume``; com ele, ``user_message`` é só o
+    texto novo da conversa (os gaps, ou o erro de formato), e não o prompt inteiro.
 
     ``before_call`` (opcional, fora da comparação e do repr) é aguardado antes de cada
     chamada ao modelo. É a porta do teto de tokens: pode esperar a decisão do usuário ou
@@ -290,11 +340,12 @@ class AgentRequest:
     on_warning: Optional[Callable[[str], None]] = field(
         default=None, compare=False, repr=False)
     connection: Optional[ConnectionConfig] = field(default=None, compare=False, repr=False)
-    on_usage: Optional[Callable[[int, int], None]] = field(
+    on_usage: Optional[Callable[["Usage"], None]] = field(
         default=None, compare=False, repr=False)
     before_call: Optional[Callable[[], Awaitable[None]]] = field(
         default=None, compare=False, repr=False)
     images: tuple[Path, ...] = field(default=(), compare=False, repr=False)
+    resume_session: Optional[str] = field(default=None, compare=False, repr=False)
 
 
 # ──────────────────────────── conexões ────────────────────────────
@@ -355,6 +406,11 @@ class Provider(ABC):
     repetível, e avisa ``request.on_retry``; nesse caso ``call_agent`` não envolve ``run`` em
     ``retry_agent_call``. Quando ``False`` (o padrão), quem repete é ``call_agent``.
 
+    ``supports_resume`` diz se o provedor sabe continuar uma conversa anterior. Quando
+    ``True``, um pedido com ``resume_session`` segue a sessão daquele id e ``user_message``
+    leva só o texto novo; o resultado traz o ``session_id`` da conversa. Quando ``False`` (o
+    padrão), ``resume_session`` é ignorado e toda chamada é uma sessão nova.
+
     ``test_connection`` e ``list_models`` têm implementações padrão (conexão válida e lista
     vazia): um provedor sem essas operações continua funcionando.
     """
@@ -362,6 +418,7 @@ class Provider(ABC):
     kind: str
     handles_format_correction: bool = False
     handles_retries: bool = False
+    supports_resume: bool = False
 
     @abstractmethod
     async def run(self, request: AgentRequest,
@@ -377,6 +434,8 @@ class Provider(ABC):
         * falhas do provedor saem como subclasses de ``ProviderError``
           (``app/pipeline/llm/errors.py``), de preferência com ``add_usage`` dos tokens já
           gastos;
+        * o resultado e o erro trazem, quando o provedor informa, as partes da entrada lidas e
+          gravadas no cache (``cache_read_tokens`` e ``cache_write_tokens``);
         * com ``handles_format_correction``, as correções de formato pedidas por
           ``request.format_check`` acontecem dentro desta chamada;
         * com ``handles_retries``, as novas tentativas da chamada ao modelo que falhou com erro

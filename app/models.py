@@ -209,6 +209,20 @@ class ConnectionUpdateRequest(BaseModel):
 
 
 # ──────────────────── contratos de handoff (agentes) ────────────────────
+class Excerpt(BaseModel):
+    """Trecho de arquivo indicado por um agente ao seguinte (linhas a partir de 1, inclusas).
+
+    A esteira lê essas linhas no disco do workspace e cola o código no prompt do agente
+    seguinte; o modelo não copia código na resposta. O campo é opcional: artefatos antigos,
+    sem ele, continuam valendo.
+    """
+
+    file: str
+    start: int
+    end: int
+    why: str = ""
+
+
 class AnalystOutput(BaseModel):
     """``analyst_output.json`` — saída da task-02 (Agent 1 → Agent 2)."""
 
@@ -220,6 +234,7 @@ class AnalystOutput(BaseModel):
     complexity: str = "média"
     cognitive_base: str = "agents/analyst/CLAUDE.md"
     task_ref: str = ""
+    excerpts: list[Excerpt] = Field(default_factory=list)
 
 
 class PlanStep(BaseModel):
@@ -239,6 +254,7 @@ class PlanOutput(BaseModel):
     approved_by: str = ""
     cognitive_base: str = "agents/planner/CLAUDE.md"
     task_ref: str = ""
+    excerpts: list[Excerpt] = Field(default_factory=list)
 
 
 class CoderOutput(BaseModel):

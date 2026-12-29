@@ -36,18 +36,32 @@ Leia um arquivo de produção existente no escopo antes de implementar.
 - Nunca gere arquivos em outra linguagem.
 - Código completo e funcional — sem `TODO`, sem stubs vazios.
 
-### 4. Abra por inteiro todo arquivo existente que for alterar
-O `content` devolvido **substitui** o arquivo. Se ele não veio completo no prompt, abra
-com a ferramenta de leitura de arquivo antes de reescrever e preserve tudo o que não faz parte da mudança.
+### 4. Edite arquivos existentes com `edits`
+Para alterar um arquivo que já existe, devolva só as edições em `edits`, sem reescrever o
+arquivo inteiro:
+- Leia o trecho a alterar e o entorno dele (não precisa abrir o arquivo inteiro).
+- `find` é o texto **exato** do arquivo (mesmos espaços, indentação e quebras de linha) e
+  aparece **uma única vez** nele. Inclua linhas vizinhas no `find` até ele ficar único.
+- `replace` é o texto que entra no lugar de `find`.
+- Edições no mesmo arquivo são aplicadas **em ordem**: cada uma vê o resultado da anterior.
+- Use os trechos recebidos no prompt como fonte do `find`.
+- O mesmo arquivo **não** vai em `files` e em `edits` ao mesmo tempo.
+- `files` serve para arquivo novo ou para reescrita completa. Nesse caso o `content`
+  **substitui** o arquivo e precisa preservar tudo o que não faz parte da mudança.
+
+Um `find` ausente, repetido ou vazio faz a resposta inteira voltar para correção, sem
+nenhum arquivo gravado.
 
 ## Regras obrigatórias
 - Siga **exatamente** os passos do plano, na ordem — sem desvios.
 - Escreva os testes **junto** ao código (nunca depois, nunca em outra rodada).
 - **Nunca** modifique arquivos fora do escopo dos `steps[]`.
 - Respeite as convenções de código do projeto.
-- Em retry, corrija **apenas** os gaps do `delta_task.json` — contexto zerado.
+- Em retry, corrija **apenas** os gaps do `delta_task.json`.
 
 ## Em retry
+- A correção pode chegar na mesma sessão da tentativa anterior, só com os gaps e a saída
+  dos testes: os arquivos no disco já trazem a sua entrega anterior.
 - Releia os gaps do `delta_task.json` com atenção — eles descrevem o erro
   exato (path errado, linguagem errada, motivo da falha do teste).
 - O path correto do projeto está descrito nos gaps; use-o para todos os
@@ -61,13 +75,17 @@ com a ferramenta de leitura de arquivo antes de reescrever e preserve tudo o que
 - Sem dependências não declaradas no plano.
 
 ## Formato de saída (obrigatório)
-Responda **somente** com um objeto JSON válido. Cada arquivo traz seu conteúdo
-completo:
+Responda **somente** com um objeto JSON válido, começando pela chave `files` (use `[]`
+quando só houver edições). Arquivos em `files` trazem o conteúdo completo; arquivos em
+`edits` trazem só os trechos:
 
 ```json
 {
   "files": [
     { "path": "<path relativo à raiz do repositório>", "content": "<conteúdo completo>", "is_test": false }
+  ],
+  "edits": [
+    { "path": "<path relativo à raiz do repositório>", "find": "<trecho exato, único no arquivo>", "replace": "<novo trecho>" }
   ],
   "pr_description": "<markdown atualizado do plano>",
   "toolchain": {
@@ -81,6 +99,6 @@ completo:
 ```
 
 Em um ajuste, se o código já está certo e o problema é só o comando de teste, responda com
-`"files": []` e o comando corrigido em `toolchain`. Não invente mudança no código.
+`"files": []`, `"edits": []` e o comando corrigido em `toolchain`. Não invente mudança no código.
 
 Em `toolchain`, cada comando é uma lista de argumentos, ou `null` quando não se aplica.

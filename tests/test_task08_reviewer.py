@@ -1,4 +1,4 @@
-"""Task-08 (Reviewer): completude, retry, escalada e falha do próprio agente."""
+"""Task-08 (Reviewer): completude, retry, escalada, revisão pulada, prompt e falha do agente."""
 import asyncio
 
 import pytest
@@ -10,11 +10,12 @@ from app.models import LogLevel, RunStatus, StepStatus
 from app.pipeline import lifecycle
 from app.pipeline.agents.stream import Activity
 from app.pipeline.engine import PipelineEngine
-from tests.conftest import make_ctx
+from tests.conftest import TEST_OUTPUT, coder_answer, make_ctx
 
 GAP = {"complete": False, "gaps": ["falta validar o iat"]}
 OK = {"complete": True, "gaps": []}
 OLD_EXTRAS = {"escalation", "retry_banner", "retry_badge"}
+SKIPPED = "Revisão pulada: os testes não passaram ({}) — os erros dos testes seguem como gaps para o Coder"
 
 
 def run(ctx):
@@ -46,16 +47,21 @@ def first(msgs, prefix):
     return next(i for i, m in enumerate(msgs) if m.startswith(prefix))
 
 
+def messages(ctx, step_id="s9"):
+    return [line.msg for line in ctx.run.step(step_id).logs]
+
+
 def pytest_returns(monkeypatch, code, output):
     monkeypatch.setattr(docker_ops, "run_in_container",
                         lambda tag, cmd, mount, timeout=0: (code, output) if cmd[0] == "pytest" else (0, ""))
 
 
-def test_reviewer_complete_happy_path():
+def test_reviewer_complete_happy_path(agents):
     ctx = run(make_ctx())
     rev = ctx.run.outputs["review_output.json"]
     assert ctx.run.step("s9").status == StepStatus.DONE
     assert rev["complete"] is True and rev["verified_files"]
+    assert agents.names().count("reviewer") == 1                  # testes passando: sempre revisa
 
 
 def test_reviewer_retry_then_complete(agents):
@@ -120,6 +126,87 @@ def test_comando_de_teste_inexistente_escala_na_segunda(agents, monkeypatch):
     ctx = run(make_ctx(retry_max=5))
     assert agents.names().count("coder") == 2
     assert ctx.run.step("s9").extra["escalation"]
+    assert "reviewer" not in agents.names()
+
+
+# ── revisão pulada com os testes falhando ──
+def test_testes_falhando_pulam_o_reviewer_e_viram_gaps(agents, monkeypatch):
+    pytest_returns(monkeypatch, 1, "E   AssertionError: 401 != 200\n1 failed in 0.1s")
+    ctx = run(make_ctx(retry_max=2))
+    msgs = messages(ctx)
+
+    assert "reviewer" not in agents.names() and agents.names().count("coder") == 2
+    assert msgs.count(SKIPPED.format("fail")) == 2
+    assert "Gap detectado: E   AssertionError: 401 != 200" in msgs
+    assert not any(m.startswith(("Agente iniciado", "Resumo:", "Comparando requisitos")) for m in msgs)
+    assert "401 != 200" in agents.prompts("coder")[1]                # o delta levou o erro ao Coder
+    assert ctx.run.step("s9").extra["escalation"]["gaps"] == ["E   AssertionError: 401 != 200"]
+    assert any("Máximo de tentativas atingido" in m for m in msgs)
+
+
+def test_build_quebrado_sem_detalhes_vira_gap_generico(agents, monkeypatch):
+    agents.answers["coder"] = lambda prompt: {
+        **coder_answer(prompt),
+        "toolchain": {"name": "python", "build": ["make"], "test": ["pytest", "-q"]}}
+    monkeypatch.setattr(docker_ops, "run_in_container",
+                        lambda tag, cmd, mount, timeout=0: (1, "") if cmd[0] == "make" else (0, TEST_OUTPUT))
+    ctx = run(make_ctx(retry_max=1))
+
+    assert ctx.run.outputs["test_result.json"]["status"] == "build_error"
+    assert "reviewer" not in agents.names()
+    assert SKIPPED.format("build_error") in messages(ctx)
+    assert ctx.run.step("s9").extra["escalation"]["gaps"] == ["Os testes não passaram"]
+
+
+def test_revisao_pulada_leva_ao_coder_e_depois_revisa(agents, monkeypatch):
+    outputs = [(1, "E   AssertionError: esperado 200\n1 failed in 0.1s"), (0, TEST_OUTPUT)]
+    monkeypatch.setattr(docker_ops, "run_in_container",
+                        lambda tag, cmd, mount, timeout=0: (outputs.pop(0) if len(outputs) > 1 else outputs[0])
+                        if cmd[0] == "pytest" else (0, ""))
+    ctx = run(make_ctx())
+
+    assert ctx.run.status == RunStatus.DONE
+    assert agents.names().count("coder") == 2 and agents.names().count("reviewer") == 1
+    assert ctx.delta["gaps"] == ["E   AssertionError: esperado 200"]
+    msgs = messages(ctx)
+    assert msgs.index(SKIPPED.format("fail")) < first(msgs, "Agente iniciado")
+
+
+# ── prompt do Reviewer ──
+def test_prompt_traz_so_o_necessario(agents):
+    run(make_ctx())
+    (prompt,) = agents.prompts("reviewer")
+
+    assert "**Título:** Adicionar auth JWT" in prompt
+    assert "**Descrição:** Token RS256, expira em 24h. Criar testes." in prompt
+    assert "**Escopo:** Implementação de autenticação JWT" in prompt
+    assert "- Token expira em 24h" in prompt and "- Usar RS256" in prompt
+    assert "1. Implementar autenticação → app/auth.py" in prompt
+    assert "2. Criar testes → tests/test_auth.py" in prompt
+    assert '"status": "pass"' in prompt and '"tests_run": 2' in prompt and '"coverage": 85.0' in prompt
+    assert "raw_output" not in prompt and "passed in 0.12s" not in prompt
+    assert "Estrutura real do repositório" not in prompt
+    assert "impacted_files" not in prompt and "analyst_output.json:\n```json" not in prompt
+    assert "diff --git a/app/auth.py b/app/auth.py" in prompt
+    assert "+def verify_token(token): pass" in prompt
+
+
+def test_prompt_traz_o_diff_da_entrega_inteira_depois_de_duas_tentativas(agents):
+    agents.sequence("reviewer", GAP, OK)
+    ctx = run(make_ctx())
+    second = agents.prompts("reviewer")[1]
+
+    assert ctx.run.status == RunStatus.DONE
+    assert "diff --git a/app/auth.py b/app/auth.py" in second and "+# versão 2" in second
+    # O arquivo de teste veio da primeira tentativa (commit wip) e continua no diff.
+    assert "diff --git a/tests/test_auth.py b/tests/test_auth.py" in second
+    assert "versão 1" not in second                                    # o diff é contra a base
+
+
+def test_contexto_do_reviewer_cita_o_diff(agents):
+    ctx = run(make_ctx())
+    line = next(m for m in messages(ctx) if m.startswith("Lendo contexto:"))
+    assert "diff da entrega" in line and "coder_output.json" not in line
 
 
 # ── acompanhamento ao vivo ──

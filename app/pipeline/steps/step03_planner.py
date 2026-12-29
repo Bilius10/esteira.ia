@@ -12,15 +12,16 @@ from __future__ import annotations
 import json
 from typing import Optional
 
-from app.models import LogLevel, PlanOutput, StepStatus
+from app.models import Excerpt, LogLevel, PlanOutput, StepStatus
 from app.pipeline import pr_feedback
 from app.pipeline.agents.base import cognitive_base_path
 from app.pipeline.agents.prompting import (
     GENERATING_ANSWER, ActivityReporter, attachments_section, call_agent, cognitive_base_section,
-    context_line, esc, file_span, key_files_section, mark_execution, planner_result, tree_section,
+    PLAN_EXCERPTS_STALE, context_line, esc, excerpts_section, file_span, key_files_section,
+    mark_execution, planner_result, resolve_excerpts, tree_section,
 )
 from app.pipeline.context import planner_to_md
-from app.pipeline.engine import CONTINUE, STOP, RunContext, register
+from app.pipeline.engine import CODER_SESSION_KEY, CONTINUE, STOP, RunContext, register
 from app.processes.runner import offload
 
 AGENT = "planner"
@@ -51,21 +52,36 @@ def _rejected_plan_section(ctx: RunContext) -> str:
 
 
 def _build(ctx: RunContext, data: dict) -> PlanOutput:
-    """Monta o plano a partir da resposta; lança se ela não serve (o modelo corrige)."""
+    """Monta o plano a partir da resposta; lança se ela não serve (o modelo corrige).
+
+    Os ``excerpts`` da resposta ficam de fora aqui: um trecho ruim é descartado depois, com
+    aviso, em vez de virar correção de formato.
+    """
     if not data.get("steps"):
         raise RuntimeError("a resposta não trouxe os passos do plano")
     ti = ctx.task_input
     # A branch já existe (etapa s6): o plano mostra o nome real, não o que o modelo sugerir.
     return PlanOutput(**{**data, "task_id": ti.task_id, "task_ref": ti.task_id,
                          "branch_name": ctx.branch_name, "approved_by": "",
-                         "cognitive_base": cognitive_base_path(AGENT)})
+                         "cognitive_base": cognitive_base_path(AGENT), "excerpts": []})
 
 
-async def _plan(ctx: RunContext, activity: ActivityReporter) -> PlanOutput:
+def _analyst_excerpts(ctx: RunContext) -> tuple[str, list[str]]:
+    """Trechos que o Analyst indicou, colados do disco (vazio quando não há)."""
+    analyst = ctx.run.outputs.get("analyst_output.json") or {}
+    raw = analyst.get("excerpts") if isinstance(analyst, dict) else None
+    return excerpts_section(ctx, "Trechos indicados pelo Analyst", raw)
+
+
+async def _plan(ctx: RunContext, activity: ActivityReporter) -> tuple[PlanOutput, dict]:
+    excerpts, warnings = _analyst_excerpts(ctx)
+    for warning in warnings:
+        ctx.log("s4", LogLevel.WARN, warning)
     data = await call_agent(
         ctx, "s4", AGENT,
         "## Contexto do Analyst (origem: analyst_context.md)\n\n"
         + ctx.read_context("analyst_context.md")
+        + excerpts
         + await offload(attachments_section, ctx)
         + tree_section(ctx)
         + key_files_section(ctx)
@@ -76,7 +92,7 @@ async def _plan(ctx: RunContext, activity: ActivityReporter) -> PlanOutput:
         activity=activity,
         validate=lambda d: _build(ctx, d),
     )
-    return _build(ctx, data)
+    return _build(ctx, data), data
 
 
 def _step_line(order: int, action: str, file: str) -> str:
@@ -88,6 +104,8 @@ def _step_line(order: int, action: str, file: str) -> str:
 async def planejar(ctx: RunContext) -> Optional[str]:
     ctx.set_status("s4", StepStatus.RUNNING)
     mark_execution(ctx, "s4", "Planner")
+    # Replanejar começa uma série nova do Coder: a conversa anterior dele não vale mais.
+    ctx.set_output(CODER_SESSION_KEY, None)
 
     # Início: o que o agente recebe.
     ctx.log("s4", LogLevel.INFO, context_line("analyst_context.md"))
@@ -98,13 +116,25 @@ async def planejar(ctx: RunContext) -> Optional[str]:
     activity = ActivityReporter(ctx, "s4", generating=GENERATING_ANSWER, show_files=False)
     try:
         activity.start()
-        plan = await _plan(ctx, activity)
+        plan, plan_raw = await _plan(ctx, activity)
+
+        # Trechos indicados para o Coder: os inválidos saem com aviso, sem derrubar a etapa.
+        valid, warnings = resolve_excerpts(ctx.workspace, plan_raw.get("excerpts"))
+        for warning in warnings:
+            ctx.log("s4", LogLevel.WARN, warning)
+        if valid:
+            plan = plan.model_copy(update={"excerpts": [Excerpt(**item) for item in valid]})
+            ctx.log("s4", LogLevel.INFO,
+                    f"{len(valid)} trecho(s) de código indicado(s) para o Coder")
 
         # Conclusões, antes do resumo.
         for s in plan.steps:
             ctx.log("s4", LogLevel.INFO, _step_line(s.order, s.action, s.file))
         plan_data = json.loads(plan.model_dump_json())
         ctx.save_output("plan_output.json", plan_data)
+        # Os trechos valem para o conteúdo que está no disco agora; a primeira gravação do
+        # Coder os invalida.
+        ctx.set_output(PLAN_EXCERPTS_STALE, False)
         ctx.save_context("planner_context.md", planner_to_md(plan_data))
         ctx.log("s4", LogLevel.OK, f"Plano finalizado — {len(plan.steps)} passos")
         ctx.log("s4", LogLevel.OK, 'Contexto salvo: <span class="file">planner_context.md</span>')

@@ -11,12 +11,13 @@ from __future__ import annotations
 import json
 from typing import Optional
 
-from app.models import AnalystOutput, LogLevel, StepStatus
+from app.models import AnalystOutput, Excerpt, LogLevel, StepStatus
 from app.pipeline import pr_feedback
 from app.pipeline.agents.base import cognitive_base_path, resolve_system_prompt
 from app.pipeline.agents.prompting import (
     GENERATING_ANSWER, ActivityReporter, analyst_result, attachments_section, call_agent,
-    cognitive_base_section, esc, file_list, key_files_section, mark_execution, tree_section,
+    cognitive_base_section, esc, file_list, key_files_section, mark_execution, resolve_excerpts,
+    tree_section,
 )
 from app.pipeline.context import analyst_to_md
 from app.pipeline.engine import CONTINUE, STOP, RunContext, register
@@ -33,15 +34,20 @@ REWORK_INSTRUCTIONS = (
 
 
 def _build(ctx: RunContext, data: dict) -> AnalystOutput:
-    """Monta a análise a partir da resposta; lança se ela não serve (o modelo corrige)."""
+    """Monta a análise a partir da resposta; lança se ela não serve (o modelo corrige).
+
+    Os ``excerpts`` da resposta ficam de fora aqui: um trecho ruim é descartado depois, com
+    aviso, em vez de virar correção de formato.
+    """
     if not data.get("impacted_files"):
         raise RuntimeError("a resposta não trouxe os arquivos impactados")
     ti = ctx.task_input
     return AnalystOutput(**{**data, "task_id": ti.task_id, "task_ref": ti.task_id,
-                            "cognitive_base": cognitive_base_path(AGENT)})
+                            "cognitive_base": cognitive_base_path(AGENT), "excerpts": []})
 
 
-async def _analyze(ctx: RunContext, activity: ActivityReporter) -> AnalystOutput:
+async def _analyze(ctx: RunContext,
+                   activity: ActivityReporter) -> tuple[AnalystOutput, dict]:
     ti = ctx.task_input
     task = json.loads(ti.model_dump_json(exclude={"agent_prompts"}))
     data = await call_agent(
@@ -56,7 +62,7 @@ async def _analyze(ctx: RunContext, activity: ActivityReporter) -> AnalystOutput
         activity=activity,
         validate=lambda d: _build(ctx, d),
     )
-    return _build(ctx, data)
+    return _build(ctx, data), data
 
 
 @register("s2")
@@ -78,7 +84,16 @@ async def analisar_tarefa(ctx: RunContext) -> Optional[str]:
     activity = ActivityReporter(ctx, "s2", generating=GENERATING_ANSWER, show_files=False)
     try:
         activity.start()
-        out = await _analyze(ctx, activity)
+        out, data_raw = await _analyze(ctx, activity)
+
+        # Trechos indicados para o Planner: os inválidos saem com aviso, sem derrubar a etapa.
+        valid, warnings = resolve_excerpts(ctx.workspace, data_raw.get("excerpts"))
+        for warning in warnings:
+            ctx.log("s2", LogLevel.WARN, warning)
+        if valid:
+            out = out.model_copy(update={"excerpts": [Excerpt(**item) for item in valid]})
+            ctx.log("s2", LogLevel.INFO,
+                    f"{len(valid)} trecho(s) de código indicado(s) para o Planner")
 
         # Conclusões, antes do resumo.
         ctx.log("s2", LogLevel.INFO, "Escopo identificado: " + file_list(out.impacted_files))

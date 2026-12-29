@@ -338,10 +338,20 @@ class LoopUsage:
 
     input: int = 0
     output: int = 0
+    cache_read: int = 0
+    cache_write: int = 0
 
     def add(self, usage: Usage) -> None:
         self.input += max(0, int(usage.input_total))
         self.output += max(0, int(usage.output_tokens))
+        self.cache_read += max(0, int(usage.cache_read_tokens))
+        self.cache_write += max(0, int(usage.cache_write_tokens))
+
+    def as_usage(self) -> Usage:
+        """Os mesmos tokens como ``Usage``, com a entrada normal separada do cache."""
+        read = min(self.cache_read, self.input)
+        write = min(self.cache_write, self.input - read)
+        return Usage(self.input - read - write, self.output, read, write)
 
 
 class HarnessLoop:
@@ -357,7 +367,7 @@ class HarnessLoop:
     ``settings.retry_wait_s``, lidos na construção) controlam o retry de cada chamada ao
     modelo, e ``on_retry`` é avisado de cada nova tentativa com (tentativa, máximo, espera).
 
-    ``on_usage`` (opcional) recebe (entrada, saída) de cada chamada ao modelo assim que ela
+    ``on_usage`` (opcional) recebe o ``Usage`` de cada chamada ao modelo assim que ela
     termina, inclusive das tentativas que falharam com tokens no erro; um erro nele nunca
     derruba o loop. ``before_call`` (opcional) é aguardado antes de cada chamada ao modelo:
     pode esperar (o histórico fica como está) ou lançar, e a exceção sobe sem nova chamada.
@@ -372,7 +382,7 @@ class HarnessLoop:
                  max_attempts: Optional[int] = None,
                  retry_wait_s: Optional[float] = None,
                  on_retry: Optional[Callable[[int, int, float], None]] = None,
-                 on_usage: Optional[Callable[[int, int], None]] = None,
+                 on_usage: Optional[Callable[[Usage], None]] = None,
                  before_call: Optional[Callable[[], Awaitable[None]]] = None) -> None:
         self.client = client
         self.instructions = instructions
@@ -417,7 +427,8 @@ class HarnessLoop:
         try:
             return await self._run()
         except ProviderError as exc:
-            exc.add_usage(self.usage.input, self.usage.output)
+            exc.add_usage(self.usage.input, self.usage.output,
+                          cache_read=self.usage.cache_read, cache_write=self.usage.cache_write)
             raise
 
     # ---- conversa ----
@@ -425,7 +436,7 @@ class HarnessLoop:
         while True:
             text, calls, end = await self._respond()
             self.usage.add(end.usage)
-            self._report_usage(end.usage.input_total, end.usage.output_tokens)
+            self._report_usage(end.usage)
             self.history.append(AssistantMessage(text, tuple(calls), raw=end.raw))
             used = end.usage.input_total + end.usage.output_tokens
             self._last_used = used
@@ -467,12 +478,19 @@ class HarnessLoop:
         except ProviderError as exc:
             spent_input = max(0, int(exc.input_tokens or 0))
             spent_output = max(0, int(exc.output_tokens or 0))
+            spent_read = min(max(0, int(exc.cache_read_tokens or 0)), spent_input)
+            spent_write = min(max(0, int(exc.cache_write_tokens or 0)), spent_input - spent_read)
             self.usage.input += spent_input
             self.usage.output += spent_output
+            self.usage.cache_read += spent_read
+            self.usage.cache_write += spent_write
             if spent_input or spent_output:
-                self._report_usage(spent_input, spent_output)
+                self._report_usage(Usage(spent_input - spent_read - spent_write, spent_output,
+                                         spent_read, spent_write))
             exc.input_tokens = 0
             exc.output_tokens = 0
+            exc.cache_read_tokens = 0
+            exc.cache_write_tokens = 0
             raise
 
     async def _respond_once(self) -> tuple[str, list[ToolCall], StreamEnd]:
@@ -511,12 +529,12 @@ class HarnessLoop:
             _emit(self.on_activity, self._tracker.whole(text))
         return text, calls, end
 
-    def _report_usage(self, input_tokens: int, output_tokens: int) -> None:
-        """Informa os tokens de uma chamada; um erro no callback nunca derruba o loop."""
+    def _report_usage(self, usage: Usage) -> None:
+        """Informa o ``Usage`` de uma chamada; um erro no callback nunca derruba o loop."""
         if self.on_usage is None:
             return
         try:
-            self.on_usage(max(0, int(input_tokens)), max(0, int(output_tokens)))
+            self.on_usage(usage)
         except Exception:
             pass
 
@@ -726,7 +744,9 @@ class HarnessLoop:
                 self._parts.clear()
                 self._continuations = 0
                 return None
-        return AgentResult(final, self.usage.input, self.usage.output)
+        return AgentResult(final, self.usage.input, self.usage.output,
+                           cache_read_tokens=self.usage.cache_read,
+                           cache_write_tokens=self.usage.cache_write)
 
     def _notify_correction(self, number: int, error: str) -> None:
         if self.on_format_correction is None:

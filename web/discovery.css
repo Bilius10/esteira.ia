@@ -1,0 +1,150 @@
+/* ── Telas de descoberta: lista, formulário e a fase 1 (PRD) ─────────────────
+   A lista reusa .rows da base; aqui ficam a grade de duas colunas da fase 1, a
+   barra lateral (porcentagem, pilares e o botão de saída), os cartões de
+   pergunta com as pílulas de escolha e o rodapé 'Salvo HH:MM'. Só as variáveis
+   de styles.css: nenhuma cor literal. Todo controle clicável tem 44 px.        */
+
+/* ── Fase 1: barra lateral + perguntas ── */
+.disc-prd {
+  display: grid;
+  grid-template-columns: 240px minmax(0, 1fr);
+  gap: 20px;
+  align-items: start;
+}
+
+/* A coluna do centro (perguntas + rodapé) é uma coluna flex, para que o rodapé
+   desça com margin-top: auto. */
+.disc-prd > :not(.disc-side) {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.disc-side {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 16px;
+  border: 1px solid var(--border-soft);
+  border-radius: 12px;
+  background: var(--panel);
+}
+/* Bloco de saída da barra lateral ('Ir para o ADR' + 'Faltam N itens'). */
+.disc-side .disc-out,
+.disc-side > :last-child { margin-top: auto; }
+.disc-side .disc-out .btn { width: 100%; }
+.disc-side .disc-out .small { margin-top: 8px; font-size: 13px; }
+.disc-side .disc-out .btn.text { min-height: 44px; padding: 0 4px; }
+
+.disc-pct { display: flex; align-items: baseline; gap: 8px; }
+.disc-pct b { font: 700 26px/1.2 var(--font-display); }
+.disc-pct span { font-size: 13px; color: var(--muted); }
+.disc-side .bar { margin-top: 8px; }
+
+.disc-pillars { display: flex; flex-direction: column; gap: 10px; }
+.disc-pillars li {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 13px;
+}
+.disc-pillars .full { color: var(--ok); }
+.disc-pillars .part { color: var(--yellow); }
+.disc-pillars .none { color: var(--warn); }
+
+/* ── Cartões das perguntas da rodada ── */
+.disc-cards { display: flex; flex-direction: column; gap: 10px; }
+.disc-card {
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--panel);
+}
+.disc-card .pilar { font-size: 12px; color: var(--dim); margin-bottom: 4px; }
+.disc-card h3 { margin-bottom: 10px; }
+
+.disc-chips { display: flex; flex-wrap: wrap; gap: 8px; }
+.disc-chip {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 0 14px;
+  border: 1px solid var(--field);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 13px;
+  cursor: pointer;
+}
+.disc-chip:hover { filter: brightness(1.2); }
+.disc-chip.on {
+  border-color: var(--accent-text);
+  color: var(--accent-text);
+  background: var(--panel2);
+}
+.disc-chip.other { border-style: dashed; }
+.disc-chip[disabled] { opacity: .55; cursor: default; filter: none; }
+
+/* Linha da resposta: o controle estica, os botões ficam do lado. */
+.disc-answer { display: flex; align-items: center; gap: 8px; }
+.disc-answer > input, .disc-answer > .disc-chips { flex: 1; min-width: 0; }
+.disc-card input[type=text], .disc-card input[type=number] {
+  width: 100%;
+  min-height: 44px;
+  padding: 0 12px;
+  border: 1px solid var(--field);
+  border-radius: 8px;
+  background: var(--panel2);
+  color: var(--text);
+  font-size: 14px;
+}
+.disc-card input:focus { border-color: var(--accent); }
+.disc-answer .btn { flex: none; font-size: 13px; }
+/* 'Não sei' e 'Decida por mim' marcados como resposta do cartão. */
+.disc-answer .btn[aria-pressed="true"] {
+  border-color: var(--accent-text);
+  color: var(--accent-text);
+  background: var(--panel2);
+}
+.disc-answer .btn.go[aria-pressed="true"] {
+  border-color: var(--yellow-line);
+  color: var(--yellow);
+  background: var(--yellow-bg);
+}
+
+/* ── Rodapé: 'Salvo HH:MM', 'Ver o PRD' e 'Enviar respostas' ── */
+.disc-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 16px;
+  margin-top: auto;
+  padding-top: 4px;
+}
+.disc-foot .small { font-size: 13px; color: var(--dim); }
+.disc-foot > .btn.text { margin-left: auto; }
+.disc-foot .errtxt { flex: 1 1 100%; order: -1; }
+
+.disc-md {
+  margin: 0;
+  padding: 12px;
+  max-height: 320px;
+  overflow: auto;
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
+  background: var(--panel2);
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+}
+
+/* ── Estreito: uma coluna só, a barra lateral primeiro ── */
+@media (max-width: 760px) {
+  .disc-prd { grid-template-columns: minmax(0, 1fr); }
+  .disc-side { order: -1; }
+  .disc-side .disc-out, .disc-side > :last-child { margin-top: 0; }
+  .disc-answer { flex-direction: column; align-items: stretch; }
+  .disc-answer .btn { width: 100%; }
+}

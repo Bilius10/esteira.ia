@@ -8,6 +8,9 @@ import { initConfirmModal } from './confirm-modal.js';
 import { boardScreen, getSelectedRepoId, invalidateBoard } from './screen-board.js';
 import { connectionFormScreen } from './screen-connection-form.js';
 import { connectionsScreen } from './screen-connections.js';
+import { discoveriesScreen } from './screen-discoveries.js';
+import { discoveryFormScreen } from './screen-discovery-form.js';
+import { discoveryPrdScreen } from './screen-discovery-prd.js';
 import { notificationsScreen } from './screen-notifications.js';
 import { repoFormScreen } from './screen-repo-form.js';
 import { reposScreen } from './screen-repos.js';
@@ -21,7 +24,8 @@ import { formatAgo, formatElapsed } from './utils.js';
 
 const RECONNECT_MS = 3000;
 
-// A ordem importa: '#/tarefas/nova' precisa vir antes de '#/tarefas/:id'.
+// A ordem importa: '#/tarefas/nova' precisa vir antes de '#/tarefas/:id', e
+// '#/descobertas/nova' antes de '#/descobertas/:id'.
 const ROUTES = [
   ['#/', boardScreen],
   ['#/notificacoes', notificationsScreen],
@@ -35,6 +39,9 @@ const ROUTES = [
   ['#/conexoes', connectionsScreen],
   ['#/conexoes/nova', connectionFormScreen],
   ['#/conexoes/:id/editar', connectionFormScreen],
+  ['#/descobertas', discoveriesScreen],
+  ['#/descobertas/nova', discoveryFormScreen],
+  ['#/descobertas/:id', discoveryPrdScreen],
 ];
 
 const _byPattern = new Map(ROUTES);

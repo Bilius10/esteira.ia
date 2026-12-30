@@ -484,6 +484,7 @@ web/
   task.css             detalhe da tarefa e 'Tarefa criada'
   form.css             formulários de tarefa, repositório e conexão
   repos-connections.css  listas de Repositórios e de Conexões
+  discovery.css        telas de descoberta (lista, formulário e fase 1)
   js/app.js            bootstrap: topo, rotas e fluxo ao vivo
   js/router.js         roteador por hash (uma URL por tela)
   js/api.js            funções fetch para a API REST
@@ -507,6 +508,9 @@ web/
   js/screen-repo-form.js      cadastro e edição de repositório
   js/screen-connections.js    lista de conexões
   js/screen-connection-form.js  cadastro e edição de conexão
+  js/screen-discoveries.js      lista de descobertas
+  js/screen-discovery-form.js   nova descoberta
+  js/screen-discovery-prd.js    fase 1 da descoberta (PRD)
   js/connection-meta.js       textos e dados dos tipos de conexão
   js/plan-modal.js     janela de aprovação do plano
   js/budget-modal.js   janela do teto de tokens
@@ -532,6 +536,9 @@ no histórico e o Voltar fecha só a janela.
 | `#/tarefas/<id>/criada` | Confirmação da criação |
 | `#/repositorios`, `#/repositorios/novo`, `#/repositorios/<id>/editar` | Repositórios |
 | `#/conexoes`, `#/conexoes/nova`, `#/conexoes/<id>/editar` | Conexões |
+| `#/descobertas` | Descobertas: a lista, com a situação de cada uma |
+| `#/descobertas/nova` | Formulário da descoberta |
+| `#/descobertas/<id>` | Fase 1 (PRD): cobertura, pilares e as perguntas da rodada |
 
 Uma tarefa espera pelo usuário em quatro casos (`RunContext.attention`): plano
 esperando aprovação, teto de tokens atingido, Pull Request esperando revisão e

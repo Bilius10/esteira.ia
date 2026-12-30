@@ -232,3 +232,74 @@ export async function testConnection(connectionId) {
 export async function fetchConnectionModels(connectionId) {
   return _fetch(`/connections/${encodeURIComponent(connectionId)}/models`);
 }
+
+// ── descobertas ──
+
+/** Descobertas cadastradas: ``{ discoveries, total, last_event_id }``. */
+export async function fetchDiscoveries(filters = {}) {
+  const p = new URLSearchParams();
+  if (filters.status) p.set('status', filters.status);
+  if (filters.repoId !== undefined && filters.repoId !== null) p.set('repo_id', String(filters.repoId));
+  if (filters.limit) p.set('limit', String(filters.limit));
+  if (filters.offset) p.set('offset', String(filters.offset));
+  const qs = p.toString();
+  return _fetch('/discoveries' + (qs ? '?' + qs : ''));
+}
+
+/** Detalhe da descoberta, com ``rounds``, ``docs``, ``tasks`` e ``last_event_id``. */
+export async function fetchDiscovery(discoveryId) {
+  return _fetch(`/discoveries/${discoveryId}`);
+}
+
+/** Cria a descoberta em rascunho; nada é iniciado aqui. Devolve o resumo dela. */
+export async function createDiscovery(data) {
+  return _fetch('/discoveries', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(data),
+  });
+}
+
+/** Edita a descoberta enquanto ela está em rascunho (409 depois disso). Devolve o resumo. */
+export async function updateDiscovery(discoveryId, data) {
+  return _fetch(`/discoveries/${discoveryId}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(data),
+  });
+}
+
+/** Exclui a descoberta, as rodadas, os documentos e os anexos: ``{ ok }``. */
+export async function deleteDiscovery(discoveryId) {
+  return _fetch(`/discoveries/${discoveryId}`, { method: 'DELETE' });
+}
+
+/** Inicia a entrevista (rascunho → ``prd_entrevista``): ``{ ok, discovery }``. */
+export async function startDiscovery(discoveryId) {
+  return _fetch(`/discoveries/${discoveryId}/start`, { method: 'POST' });
+}
+
+/** Grava as respostas da rodada ``n``, por índice: ``{ ok, round, discovery }``. */
+export async function answerDiscoveryRound(discoveryId, n, answers, notes = '') {
+  return _fetch(`/discoveries/${discoveryId}/rounds/${n}/answers`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ answers, notes }),
+  });
+}
+
+/** Escreve (ou aprova) o PRD ou o ADR: ``{ ok, doc, discovery }``. */
+export async function writeDiscoveryDoc(discoveryId, kind, { content, approve = false, force = false }) {
+  return _fetch(`/discoveries/${discoveryId}/docs/${kind}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ content, approve, force }),
+  });
+}
+
+/** Anexa arquivos à descoberta em multipart (campo ``files``): ``{ ok, attachments }``. */
+export async function uploadDiscoveryAttachments(discoveryId, files) {
+  const fd = new FormData();
+  for (const file of files) fd.append('files', file, file.name);
+  return _fetch(`/discoveries/${discoveryId}/attachments`, { method: 'POST', body: fd });
+}

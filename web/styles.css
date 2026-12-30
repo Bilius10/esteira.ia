@@ -3,7 +3,7 @@
    amarelo = espera por você), campos, foco visível, barra de progresso, esqueleto,
    avisos (toast) e as janelas (plano, teto de tokens e confirmação).
    Os estilos de cada tela ficam em topbar.css, board.css, notifications.css,
-   task.css, form.css e repos-connections.css.                                  */
+   task.css, form.css, repos-connections.css e discovery.css.                   */
 :root {
   color-scheme: dark;
   --bg: #07071a;

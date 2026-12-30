@@ -4,6 +4,11 @@ Inclui o contrato de entrada (``task_input.json``, produzido pela task-01), os
 modelos dos repositórios cadastrados, os corpos das conexões de LLM e os modelos de
 estado de execução/etapa usados pela UI de acompanhamento.
 
+Os contratos da descoberta assistida também ficam aqui: ``DiscoveryRequest`` (o corpo,
+sem ``status``), ``Discovery`` (o registro do servidor), ``DiscoveryRound`` e
+``DiscoveryAnswersRequest`` (as rodadas de entrevista) e ``DiscoveryDoc`` /
+``DiscoveryDocRequest`` (o PRD e o ADR versionados).
+
 Os contratos de handoff entre as etapas (analyst_output, plan_output, ...) também
 ficam aqui.
 """
@@ -39,6 +44,26 @@ class LogLevel(str, Enum):
     OK = "OK"
     WARN = "WARN"
     ERR = "ERR"
+
+
+class DiscoveryStatus(str, Enum):
+    """Estado de uma descoberta. Só o servidor muda este campo: o corpo não aceita ``status``."""
+
+    RASCUNHO = "rascunho"
+    PRD_ENTREVISTA = "prd_entrevista"
+    PRD_REVISAO = "prd_revisao"
+    ADR_ENTREVISTA = "adr_entrevista"
+    ADR_REVISAO = "adr_revisao"
+    QUEBRA = "quebra"
+    CONCLUIDA = "concluida"
+    ABANDONADA = "abandonada"
+
+
+class DiscoveryPhase(str, Enum):
+    """Fase da descoberta: o documento que está sendo construído (PRD ou ADR)."""
+
+    PRD = "prd"
+    ADR = "adr"
 
 
 # ──────────────────────── entrada (task-01) ────────────────────────
@@ -206,6 +231,102 @@ class ConnectionUpdateRequest(BaseModel):
     # dos limites, só nos tipos que usam contexto) fica em app/processes/connections.py, para
     # o erro voltar em português com field 'num_ctx'.
     num_ctx: Optional[Union[int, str]] = None
+
+
+# ─── descobertas ───
+class DiscoveryRequest(BaseModel):
+    """Corpo de ``POST /api/discoveries`` e de ``PUT /api/discoveries/{id}``.
+
+    NÃO existe campo ``status`` aqui: quem muda o estado da descoberta é só o servidor, e um
+    ``status`` extra no corpo é simplesmente ignorado pelo pydantic. É o mesmo espírito de
+    ``TaskInputRequest`` vs ``TaskInput``: o cliente não consegue forjar o estado do registro.
+    """
+
+    title: str = Field(..., min_length=1)
+    # A descoberta nasce de uma ideia vaga: a descrição é opcional e vai sendo refinada pelas
+    # rodadas de entrevista.
+    description: str = ""
+    repo_id: Optional[int] = None
+    repo_url: str = ""
+    # Branch de onde a fase do Arquiteto lê o repositório. Vazia = herda a branch base do
+    # repositório vinculado (e cai em 'main' quando não há repositório).
+    base_branch: str = ""
+    connection_id: Optional[str] = None
+    model: str = "default"
+    effort: str = "medium"
+    attachments: list[str] = Field(default_factory=list)
+    token_budget: Optional[int] = Field(default=None, gt=0)
+
+
+class Discovery(DiscoveryRequest):
+    """Registro da descoberta no servidor.
+
+    ``status``, ``connection_name``, ``connection_kind``, ``wait_since`` e ``tokens`` existem
+    só aqui, e não em ``DiscoveryRequest``: quem os preenche é o servidor (a máquina de
+    estados, a cópia do nome e do tipo da conexão, a espera por uma pessoa e o consumo).
+    """
+
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    status: DiscoveryStatus = DiscoveryStatus.RASCUNHO
+    connection_name: str = ""
+    connection_kind: str = ""
+    tokens: int = 0
+    wait_since: Optional[float] = None
+    created_at: Optional[float] = None
+    updated_at: Optional[float] = None
+    started_at: Optional[float] = None
+    ended_at: Optional[float] = None
+
+
+class DiscoveryRound(BaseModel):
+    """Rodada de entrevista: as perguntas da fase e as respostas da pessoa.
+
+    ``n`` é sequencial dentro da descoberta e continua contando ao trocar de fase.
+    """
+
+    n: int = Field(..., ge=1)
+    phase: DiscoveryPhase
+    questions: list[str] = Field(default_factory=list)
+    answers: list[str] = Field(default_factory=list)
+    # Avaliação da rodada pelo agente. ``None`` enquanto ninguém a preencheu (nesta versão
+    # nenhum agente escreve aqui): ``None`` não é o mesmo que "avaliada e vazia".
+    scorecard: Optional[dict[str, Any]] = None
+    notes: str = ""
+    asked_at: Optional[float] = None
+    answered_at: Optional[float] = None
+
+
+class DiscoveryAnswersRequest(BaseModel):
+    """Corpo de ``POST /api/discoveries/{id}/rounds/{n}/answers``."""
+
+    answers: list[str] = Field(..., min_length=1)
+    notes: str = ""
+
+    @model_validator(mode="after")
+    def check_answers(self) -> "DiscoveryAnswersRequest":
+        if not any(answer.strip() for answer in self.answers):
+            raise ValueError("informe pelo menos uma resposta")
+        return self
+
+
+class DiscoveryDocRequest(BaseModel):
+    """Corpo de ``PUT /api/discoveries/{id}/docs/{kind}``."""
+
+    content: str = Field(..., min_length=1)
+    # Aprovar congela a versão atual: a próxima edição nasce como uma versão nova.
+    approve: bool = False
+
+
+class DiscoveryDoc(BaseModel):
+    """PRD ou ADR da descoberta, versionado (a versão corrente é a de maior ``version``)."""
+
+    kind: DiscoveryPhase
+    version: int = Field(..., ge=1)
+    # O documento em si (markdown): é o que as fases de Produto e de Arquitetura consomem.
+    markdown: str = ""
+    approved_at: Optional[float] = None
+    created_at: Optional[float] = None
+    updated_at: Optional[float] = None
 
 
 # ──────────────────── contratos de handoff (agentes) ────────────────────

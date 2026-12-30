@@ -435,7 +435,8 @@ app/
   config.py            configurações/variáveis de ambiente + caminhos
   models.py            contratos (entrada da tarefa + repositórios + conexões + estado da execução)
   events.py            eventos ao vivo (de cada run e do quadro)
-  database.py          persistência SQLite (repositórios, conexões, runs, steps, logs)
+  database.py          persistência SQLite (repositórios, conexões, runs, steps, logs e as
+                       descobertas: discoveries, discovery_rounds, discovery_docs, discovery_tasks)
   pipeline/
     engine.py          estado da run, vagas de execução e laço das etapas
     lifecycle.py       iniciar, tentar de novo, restaurar, excluir e retenção
@@ -461,6 +462,7 @@ app/
     issue_sync.py      busca de issues novas (botão e busca automática periódica)
     connections.py     conexões de LLM: cadastro, teste, modelos, remoção e migração inicial
     keystore.py        chaves das conexões (ESTEIRA_KEYS_DIR, 0700/0600)
+    discoveries.py     descobertas: máquina de estados, rodadas, PRD/ADR e retomada
 agents/<agente>/CLAUDE.md   bases cognitivas isoladas (mesmo nome para todos os provedores)
 web/
   index.html           topo fixo + a tela da rota atual
@@ -611,3 +613,39 @@ repositório. Para as issues já trazidas:
 tarefa fica vinculada ao repositório cadastrado e usa a URL dele (um id inexistente
 responde 422). Sem ele, a tarefa é vinculada automaticamente quando `repo_url` é de um
 repositório cadastrado, e continua funcionando sem vínculo quando não é.
+
+### API de descobertas
+
+| Rota | O que faz |
+|---|---|
+| `POST /api/discoveries` | Cria a descoberta a partir de uma ideia vaga (título, descrição e, opcionalmente, repositório, branch base, conexão, modelo, effort, anexos e teto de tokens). Nasce em `rascunho`. |
+| `GET /api/discoveries` | Lista as descobertas (`status`, `repo_id`, `limit`, `offset`), com `total` e `last_event_id`. |
+| `GET /api/discoveries/{id}` | Uma descoberta com `rounds`, `docs` e `tasks`. |
+| `PUT /api/discoveries/{id}` | Edita os dados. Depois de iniciada responde 409. |
+| `DELETE /api/discoveries/{id}` | Remove o registro, as linhas filhas e os arquivos de `data/runs/<id>`. |
+| `POST /api/discoveries/{id}/start` | Inicia: `rascunho` → `prd_entrevista`, com a rodada 1 da fase de PRD. Sem conexão responde 409. |
+| `GET /api/discoveries/{id}/events` | SSE da descoberta, a partir de `last_id` (mesmo formato do stream das tarefas). |
+| `POST /api/discoveries/{id}/rounds/{n}/answers` | Responde a rodada de entrevista aberta e avança para a revisão do documento. |
+| `PUT /api/discoveries/{id}/docs/{prd\|adr}` | Grava o PRD ou o ADR; com `approve`, congela a versão e avança a fase. |
+| `POST /api/discoveries/{id}/attachments` | Anexa arquivos de contexto (mesmos limites de `ESTEIRA_ATTACHMENTS_*` das tarefas). |
+
+São oito status, nesta ordem: `rascunho` → `prd_entrevista` → `prd_revisao` →
+`adr_entrevista` → `adr_revisao` → `quebra` → `concluida`, com `abandonada` reservada para
+encerrar a descoberta. A revisão também pode voltar à entrevista da mesma fase
+(`prd_revisao` → `prd_entrevista`, `adr_revisao` → `adr_entrevista`). **Só o servidor muda o
+status**: o corpo das requisições não aceita `status` (um `status` enviado é ignorado), do
+mesmo jeito que acontece com as tarefas. Responder uma rodada que não é a atual — já
+respondida ou antiga — responde 409, e um `n` inexistente responde 404. Os documentos são
+versionados: a versão corrente é editada a cada escrita até ser aprovada; depois disso, a
+próxima edição nasce como uma versão nova (a corrente é sempre a de maior `version`).
+
+A descoberta **espera por uma pessoa** nas entrevistas e nas revisões, com
+`attention.kind = 'discovery'`, `step` igual ao status e `phase = 'descoberta'`: ela aparece
+em `GET /api/notifications` e no sino junto com as tarefas, na mesma ordem (da espera mais
+antiga para a mais nova). O `awaiting` de `GET /api/runs/summary` continua contando **só as
+tarefas**.
+
+Uma descoberta **não é uma run**: não grava linha em `runs`, não aparece no quadro nem em
+`GET /api/runs`, não entra nos contadores de fase/status e não ocupa vaga de execução. Nesta
+versão **nada é gerado por LLM** — as perguntas das entrevistas, o PRD, o ADR e a quebra em
+tarefas do backlog chegam nas próximas entregas.

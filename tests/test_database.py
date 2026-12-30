@@ -6,6 +6,8 @@ import uuid
 import pytest
 from app import database
 from app.models import (
+    DiscoveryPhase,
+    DiscoveryStatus,
     IssueInfo,
     LogLevel,
     LogLine,
@@ -915,3 +917,255 @@ def test_migrate_initial_connection_com_conexao_ja_cadastrada_so_grava_a_marca()
 
     database.delete_connection(existing["id"])
     assert _migrate() is None and database.count_connections() == 0
+
+
+# ── descobertas ──
+_DISCOVERY_COLUMNS = {
+    "id", "title", "description", "status", "repo_id", "repo_url", "base_branch",
+    "connection_id", "connection_name", "connection_kind", "model", "effort",
+    "attachments_json", "token_budget", "tokens", "wait_since", "created_at", "updated_at",
+    "started_at", "ended_at",
+}
+
+
+def _discovery_data(discovery_id="disc-1", **over):
+    """Registro de descoberta no formato que ``save_discovery`` recebe."""
+    return {"id": discovery_id, "title": "Checkout novo", "description": "ideia vaga",
+            "status": "rascunho", "repo_id": None, "repo_url": "", "base_branch": "main",
+            "connection_id": None,
+            "connection_name": "", "connection_kind": "", "model": "default",
+            "effort": "medium", "attachments": [], "token_budget": None, "tokens": 0,
+            "wait_since": None, "created_at": 100.0, "started_at": None, "ended_at": None,
+            **over}
+
+
+def _indexes(table):
+    return {r["name"] for r in database._fetchall(f"PRAGMA index_list({table})")}
+
+
+def _old_schema():
+    """Banco antigo cru, só com runs e repos (como nos outros testes de migração)."""
+    return """
+        CREATE TABLE runs (
+            id              TEXT PRIMARY KEY,
+            title           TEXT NOT NULL,
+            status          TEXT NOT NULL DEFAULT 'idle',
+            phase           TEXT NOT NULL DEFAULT 'backlog',
+            model           TEXT,
+            repo_url        TEXT,
+            base_branch     TEXT DEFAULT 'main',
+            tokens          INTEGER DEFAULT 0,
+            created_at      REAL NOT NULL,
+            started_at      REAL,
+            ended_at        REAL,
+            task_input_json TEXT,
+            outputs_json    TEXT,
+            repo_id         INTEGER REFERENCES repos(id)
+        );
+        CREATE TABLE repos (
+            id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+            slug               TEXT NOT NULL UNIQUE,
+            full_name          TEXT NOT NULL,
+            url                TEXT NOT NULL,
+            base_branch        TEXT NOT NULL DEFAULT 'main',
+            model              TEXT NOT NULL DEFAULT 'default',
+            effort             TEXT NOT NULL DEFAULT 'medium',
+            checkpoint_enabled INTEGER NOT NULL DEFAULT 1,
+            lint_enabled       INTEGER NOT NULL DEFAULT 1,
+            retry_max          INTEGER NOT NULL DEFAULT 3,
+            cognitive_base_url TEXT NOT NULL DEFAULT '',
+            created_at         REAL NOT NULL,
+            updated_at         REAL
+        );
+    """
+
+
+def test_init_db_cria_as_tabelas_de_descoberta():
+    names = _table_names()
+    assert {"discoveries", "discovery_rounds", "discovery_docs",
+            "discovery_tasks"} <= names
+    columns = {r["name"] for r in database._fetchall("PRAGMA table_info(discoveries)")}
+    assert columns == _DISCOVERY_COLUMNS
+    assert {"wait_since", "token_budget", "tokens", "base_branch"} <= columns
+    # As colunas que as próximas entregas da descoberta consomem nascem junto com as tabelas.
+    rounds = {r["name"] for r in database._fetchall("PRAGMA table_info(discovery_rounds)")}
+    assert "scorecard_json" in rounds
+    docs = {r["name"] for r in database._fetchall("PRAGMA table_info(discovery_docs)")}
+    assert "markdown" in docs and "content" not in docs
+    tasks = {r["name"] for r in database._fetchall("PRAGMA table_info(discovery_tasks)")}
+    assert {"ordem", "payload_json"} <= tasks and "seq" not in tasks
+    assert "idx_discoveries_status" in _indexes("discoveries")
+    assert "idx_discovery_rounds_disc" in _indexes("discovery_rounds")
+    assert "idx_discovery_docs_disc" in _indexes("discovery_docs")
+    assert "idx_discovery_tasks_run" in _indexes("discovery_tasks")
+
+
+def test_banco_antigo_ganha_as_tabelas_de_descoberta_sem_perder_dados(tmp_path):
+    path = tmp_path / "antigo.db"
+    raw = sqlite3.connect(path)
+    raw.executescript(_old_schema())
+    raw.execute(
+        "INSERT INTO runs (id, title, created_at, task_input_json, outputs_json) "
+        "VALUES (?, ?, ?, ?, ?)",
+        ("old-1", "Antiga", 1.0, _make_task_input("old-1").model_dump_json(), "{}"),
+    )
+    raw.execute("INSERT INTO repos (slug, full_name, url, created_at) VALUES (?, ?, ?, ?)",
+                ("acme/api", "Acme/Api", "https://github.com/Acme/Api", 1.0))
+    raw.commit()
+    raw.close()
+
+    database.init_db(str(path))
+    database.init_db(str(path))       # idempotente
+
+    assert {"discoveries", "discovery_rounds", "discovery_docs",
+            "discovery_tasks"} <= _table_names()
+    columns = [r["name"] for r in database._fetchall("PRAGMA table_info(discoveries)")]
+    assert columns.count("wait_since") == 1 and columns.count("token_budget") == 1
+    assert columns.count("base_branch") == 1
+    assert set(columns) == _DISCOVERY_COLUMNS
+
+    # Nada do banco antigo se perdeu.
+    assert database.get_run("old-1")["title"] == "Antiga"
+    assert _run_columns().count("repo_id") == 1
+    assert database.get_repo(1)["full_name"] == "Acme/Api"
+
+    database.save_discovery(_discovery_data(repo_id=1, attachments=["notas.md"]))
+    got = database.get_discovery("disc-1")
+    assert (got["repo_id"], got["title"]) == (1, "Checkout novo")
+    assert got["attachments"] == ["notas.md"]
+    assert database.count_discoveries() == 1
+
+
+def test_descoberta_ida_e_volta():
+    database.save_discovery(_discovery_data(attachments=["notas.md"], token_budget=500,
+                                            base_branch="develop"))
+    got = database.get_discovery("disc-1")
+    assert (got["id"], got["title"], got["status"]) == ("disc-1", "Checkout novo", "rascunho")
+    assert got["attachments"] == ["notas.md"] and "attachments_json" not in got
+    # A branch que o Arquiteto vai ler faz a ida e volta como qualquer outro campo.
+    assert got["base_branch"] == "develop"
+    assert got["token_budget"] == 500 and got["tokens"] == 0
+    assert got["created_at"] == 100.0 and got["updated_at"]
+    assert database.get_discovery("nao-existe") is None
+
+    assert database.count_discoveries() == 1
+    assert [r["id"] for r in database.list_discoveries()] == ["disc-1"]
+    assert database.list_discoveries()[0]["attachments"] == ["notas.md"]
+    assert database.list_discoveries(status="concluida") == []
+    assert database.list_discoveries(repo_id=999) == []
+
+    # Um segundo salvamento nunca reescreve o created_at.
+    database.save_discovery(_discovery_data(title="Outro título", created_at=999.0))
+    again = database.get_discovery("disc-1")
+    assert again["title"] == "Outro título" and again["created_at"] == 100.0
+    assert again["attachments"] == [] and again["base_branch"] == "main"
+
+    database.set_discovery_status("disc-1", "prd_entrevista", wait_since=42.0)
+    row = database.get_discovery("disc-1")
+    assert (row["status"], row["wait_since"], row["ended_at"]) == ("prd_entrevista", 42.0, None)
+    assert database.unfinished_discovery_ids() == ["disc-1"]
+
+    database.set_discovery_status("disc-1", DiscoveryStatus.CONCLUIDA)
+    row = database.get_discovery("disc-1")
+    assert row["status"] == "concluida" and row["wait_since"] is None and row["ended_at"]
+    assert database.unfinished_discovery_ids() == []
+
+    database.save_discovery(_discovery_data("disc-2", status=DiscoveryStatus.ABANDONADA.value))
+    assert database.unfinished_discovery_ids() == []
+    assert database.count_discoveries() == 2
+
+
+def test_delete_discovery_leva_rodadas_e_docs():
+    database.save_discovery(_discovery_data())
+    database.save_discovery_round("disc-1", 1, DiscoveryPhase.PRD, ["Qual o problema?"], 10.0)
+    database.write_discovery_doc("disc-1", DiscoveryPhase.PRD, "# PRD")
+    assert len(database.list_discovery_rounds("disc-1")) == 1
+    assert len(database.list_discovery_docs("disc-1")) == 1
+
+    database.delete_discovery("disc-1")
+    assert database.get_discovery("disc-1") is None
+    assert database.get_discovery_full("disc-1") is None
+    assert database._fetchall("SELECT * FROM discovery_rounds") == []
+    assert database._fetchall("SELECT * FROM discovery_docs") == []
+    assert database._fetchall("SELECT * FROM discovery_tasks") == []
+
+
+def test_answer_discovery_round_so_responde_a_rodada_aberta():
+    database.save_discovery(_discovery_data())
+    first = database.save_discovery_round("disc-1", 1, DiscoveryPhase.PRD, ["P1"], 10.0)
+    assert (first["n"], first["phase"], first["questions"]) == (1, "prd", ["P1"])
+    assert first["answers"] == [] and first["answered_at"] is None
+    # O scorecard nasce NULL: quem o preenche é o agente, numa entrega posterior.
+    assert first["scorecard"] is None and "scorecard_json" not in first
+    assert database.current_discovery_round("disc-1")["n"] == 1
+
+    assert database.answer_discovery_round("disc-1", 1, ["R1"], "nota", 20.0) is True
+    assert database.answer_discovery_round("disc-1", 1, ["R2"], "outra", 30.0) is False
+    row = database.get_discovery_round("disc-1", 1)
+    assert (row["answers"], row["notes"], row["answered_at"]) == (["R1"], "nota", 20.0)
+    assert row["scorecard"] is None
+    assert database.current_discovery_round("disc-1") is None
+
+    # O scorecard é gravado e desserializado, e um upsert sem ele não apaga o que já existe.
+    database.save_discovery_round("disc-1", 1, DiscoveryPhase.PRD, ["P1"], 10.0,
+                                  scorecard={"clareza": 3, "riscos": ["pagamento"]})
+    saved = database.get_discovery_round("disc-1", 1)
+    assert saved["scorecard"] == {"clareza": 3, "riscos": ["pagamento"]}
+    database.save_discovery_round("disc-1", 1, DiscoveryPhase.PRD, ["P1"], 10.0)
+    assert database.get_discovery_round("disc-1", 1)["scorecard"] == saved["scorecard"]
+
+    database.save_discovery_round("disc-1", 2, DiscoveryPhase.ADR, [], 40.0)
+    assert database.current_discovery_round("disc-1")["n"] == 2
+    assert [r["n"] for r in database.list_discovery_rounds("disc-1")] == [1, 2]
+    assert database.get_discovery_round("disc-1", 9) is None
+
+
+def test_write_discovery_doc_versiona():
+    database.save_discovery(_discovery_data())
+    first = database.write_discovery_doc("disc-1", "prd", "rascunho 1")
+    assert (first["version"], first["markdown"], first["approved_at"]) == (1, "rascunho 1", None)
+
+    second = database.write_discovery_doc("disc-1", "prd", "rascunho 2")
+    assert (second["version"], second["markdown"]) == (1, "rascunho 2")
+    assert second["updated_at"] and second["approved_at"] is None
+    assert len(database.list_discovery_docs("disc-1")) == 1
+
+    approved = database.write_discovery_doc("disc-1", "prd", "final", approve=True)
+    assert approved["version"] == 1 and approved["approved_at"]
+
+    nova = database.write_discovery_doc("disc-1", "prd", "revisão")
+    assert nova["version"] == 2 and nova["approved_at"] is None
+    assert database.get_discovery_doc("disc-1", "prd")["version"] == 2
+    assert database.get_discovery_doc("disc-1", "prd", 1)["markdown"] == "final"
+    assert [d["version"] for d in database.list_discovery_docs("disc-1")] == [1, 2]
+    assert database.get_discovery_doc("disc-1", "adr") is None
+
+
+def test_apagar_repo_run_e_conexao_nao_quebra_a_descoberta():
+    repo = database.create_repo(_repo_data())
+    connection = _connection()
+    database.save_run(_make_run())
+    database.save_discovery(_discovery_data(repo_id=repo["id"],
+                                            connection_id=connection["id"]))
+    conn = database._get_conn()
+    with conn:
+        conn.execute(
+            "INSERT INTO discovery_tasks (discovery_id, ordem, payload_json, run_id, "
+            "created_at) VALUES (?, ?, ?, ?, ?)",
+            ("disc-1", 1, '{"title": "Tarefa 1"}', "run-1", 1.0),
+        )
+
+    # ON DELETE SET NULL: nenhum destes apagamentos levanta IntegrityError.
+    database.delete_repo(repo["id"])
+    assert database.get_discovery("disc-1")["repo_id"] is None
+
+    database.delete_connection(connection["id"])
+    assert database.get_discovery("disc-1")["connection_id"] is None
+
+    database.delete_run("run-1")
+    [task] = database.list_discovery_tasks("disc-1")
+    assert task["run_id"] is None and task["payload"] == {"title": "Tarefa 1"}
+
+    full = database.get_discovery_full("disc-1")
+    assert full["title"] == "Checkout novo" and full["status"] == "rascunho"
+    assert full["rounds"] == [] and full["docs"] == [] and len(full["tasks"]) == 1

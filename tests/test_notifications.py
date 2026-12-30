@@ -16,7 +16,8 @@ from app.main import app
 from app.models import RunStatus, StepStatus
 from app.pipeline import lifecycle
 from app.pipeline.engine import RUNS, WAIT_SINCE, pending_attention
-from tests.conftest import make_ctx, pr_info
+from app.processes import discoveries
+from tests.conftest import default_connection, make_ctx, pr_info
 from tests.test_lifecycle import abandon, restart, until, wait_checkpoint
 
 NOTIFICATION_KEYS = {"task_id", "title", "repo_id", "repo_url", "status", "phase", "pr_url",
@@ -228,3 +229,49 @@ def test_tarefa_so_do_banco_vem_com_attention_nulo(client):
     assert "last_event_id" not in detail
     assert "attention" in detail and detail["attention"] is None
     assert client.get("/api/notifications").json()["notifications"] == []
+
+
+# ── descobertas ──
+@pytest.fixture
+def clean_discoveries():
+    """O registro em memória das descobertas começa e termina vazio (é próprio do módulo)."""
+    discoveries.DISCOVERIES.clear()
+    yield
+    discoveries.DISCOVERIES.clear()
+
+
+@pytest.mark.usefixtures("clean_discoveries")
+def test_descoberta_em_espera_aparece_nas_notificacoes(client):
+    """O sino soma tarefas e descobertas, com a mesma forma de item e a mesma ordem."""
+    failed = _failed(100.0)                     # espera bem mais antiga que a da descoberta
+
+    created = client.post("/api/discoveries", json={
+        "title": "Checkout novo", "description": "ideia vaga",
+        "connection_id": default_connection()["id"],
+    })
+    assert created.status_code == 201, created.text
+    discovery_id = created.json()["id"]
+    discovery = client.post(f"/api/discoveries/{discovery_id}/start").json()["discovery"]
+    assert discovery["status"] == "prd_entrevista" and discovery["wait_since"]
+
+    items = client.get("/api/notifications").json()["notifications"]
+    # Da espera mais antiga para a mais nova: a tarefa parada com erro vem antes.
+    assert [item["task_id"] for item in items] == [failed.run.task_id, discovery_id]
+    assert [item["attention"]["since"] for item in items] == [100.0, discovery["wait_since"]]
+
+    item = items[1]
+    # O id da descoberta é UUID: ``task_id`` nunca colide com o de uma tarefa.
+    assert item["task_id"] == discovery_id
+    assert set(item) == NOTIFICATION_KEYS == set(items[0])
+    assert item["attention"] == {"kind": "discovery", "since": discovery["wait_since"],
+                                 "step": "prd_entrevista"}
+    assert item["phase"] == "descoberta"
+    assert item["pr_url"] == "" and item["failed_step"] == ""
+    assert item["title"] == "Checkout novo" and item["status"] == "prd_entrevista"
+    assert item["connection_name"] == default_connection()["name"]
+    assert item["repo_id"] is None and item["repo_url"] == ""
+
+    # Uma descoberta não é uma run: não entra no quadro nem muda o ``awaiting`` do resumo.
+    assert discovery_id not in {row["id"] for row in client.get("/api/runs").json()["runs"]}
+    assert [ctx.run.task_id for ctx, _ in pending_attention()] == [failed.run.task_id]
+    assert client.get("/api/runs/summary").json()["awaiting"] == 1

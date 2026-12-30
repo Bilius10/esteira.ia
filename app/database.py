@@ -39,6 +39,16 @@ Teto de tokens: o padrão de cada repositório fica em ``repos.token_budget`` (i
 sem limite), criada pela mesma migração aditiva e NULL nos repositórios já cadastrados. O
 teto de cada tarefa fica no ``task_input_json`` (``settings.token_budget``).
 
+Descobertas: quatro tabelas estritamente aditivas (``CREATE TABLE IF NOT EXISTS``, nenhuma
+coluna das tabelas antigas muda), que um banco já existente ganha sem perder nada:
+``discoveries`` (o registro, com o status controlado por um CHECK), ``discovery_rounds`` (as
+rodadas de entrevista, ``n`` sequencial por descoberta), ``discovery_docs`` (o PRD e o ADR
+versionados; a versão corrente é a de maior ``version`` e ``approved_at`` preenchido a
+congela) e ``discovery_tasks`` (as tarefas geradas pela quebra, que nasce vazia). As chaves
+estrangeiras usam ``ON DELETE CASCADE`` (linhas filhas) e ``ON DELETE SET NULL``
+(repositório, conexão e run), para apagar um deles nunca quebrar com
+``PRAGMA foreign_keys = ON``.
+
 A tabela ``meta`` (``key``/``value``, ``CREATE TABLE IF NOT EXISTS``) guarda marcas internas
 do banco. A marca ``INITIAL_CONNECTION_MARK`` registra que a migração da conexão inicial já foi
 decidida (criando a conexão ou não): ela é gravada na primeira subida com o schema novo e, a
@@ -56,7 +66,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from app.config import settings
-from app.models import LogLine, RunState, RunStatus, StepState, TaskInput
+from app.models import DiscoveryStatus, LogLine, RunState, RunStatus, StepState, TaskInput
 
 _conn: Optional[sqlite3.Connection] = None
 _lock = threading.Lock()
@@ -189,6 +199,77 @@ CREATE TABLE IF NOT EXISTS meta (
     value TEXT NOT NULL
 );
 
+-- Descobertas: o trabalho que vem antes da tarefa (ideia vaga → PRD → ADR → quebra). Não é
+-- uma run: não tem linha em ``runs``, não entra no quadro e não ocupa vaga de execução. O
+-- status é mudado só pelo servidor, e o CHECK garante isso no próprio banco.
+CREATE TABLE IF NOT EXISTS discoveries (
+    id               TEXT PRIMARY KEY,
+    title            TEXT NOT NULL,
+    description      TEXT NOT NULL DEFAULT '',
+    status           TEXT NOT NULL DEFAULT 'rascunho' CHECK (status IN (
+                         'rascunho', 'prd_entrevista', 'prd_revisao', 'adr_entrevista',
+                         'adr_revisao', 'quebra', 'concluida', 'abandonada')),
+    repo_id          INTEGER REFERENCES repos(id) ON DELETE SET NULL,
+    repo_url         TEXT NOT NULL DEFAULT '',
+    connection_id    TEXT REFERENCES connections(id) ON DELETE SET NULL,
+    connection_name  TEXT NOT NULL DEFAULT '',
+    connection_kind  TEXT NOT NULL DEFAULT '',
+    model            TEXT NOT NULL DEFAULT 'default',
+    effort           TEXT NOT NULL DEFAULT 'medium',
+    attachments_json TEXT,
+    token_budget     INTEGER,
+    tokens           INTEGER NOT NULL DEFAULT 0,
+    wait_since       REAL,
+    created_at       REAL NOT NULL,
+    updated_at       REAL,
+    started_at       REAL,
+    ended_at         REAL
+);
+
+-- Rodadas de entrevista da descoberta: as perguntas da fase e as respostas da pessoa. ``n``
+-- é sequencial dentro da descoberta e continua contando ao trocar de fase (prd → adr).
+CREATE TABLE IF NOT EXISTS discovery_rounds (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    discovery_id   TEXT NOT NULL REFERENCES discoveries(id) ON DELETE CASCADE,
+    n              INTEGER NOT NULL,
+    phase          TEXT NOT NULL CHECK (phase IN ('prd', 'adr')),
+    questions_json TEXT NOT NULL DEFAULT '[]',
+    answers_json   TEXT,
+    notes          TEXT NOT NULL DEFAULT '',
+    asked_at       REAL NOT NULL,
+    answered_at    REAL,
+    UNIQUE (discovery_id, n)
+);
+
+-- Documentos da descoberta (PRD e ADR), versionados: a versão corrente é a de maior
+-- ``version`` e ``approved_at`` preenchido congela a versão (a edição seguinte vira a
+-- próxima versão).
+CREATE TABLE IF NOT EXISTS discovery_docs (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    discovery_id TEXT NOT NULL REFERENCES discoveries(id) ON DELETE CASCADE,
+    kind         TEXT NOT NULL CHECK (kind IN ('prd', 'adr')),
+    version      INTEGER NOT NULL,
+    content      TEXT NOT NULL DEFAULT '',
+    approved_at  REAL,
+    created_at   REAL NOT NULL,
+    updated_at   REAL,
+    UNIQUE (discovery_id, kind, version)
+);
+
+-- Tarefas do backlog geradas pela quebra da descoberta. A tabela nasce vazia: a criação
+-- efetiva das tarefas vem numa tarefa posterior; aqui só existe o lugar delas.
+CREATE TABLE IF NOT EXISTS discovery_tasks (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    discovery_id TEXT NOT NULL REFERENCES discoveries(id) ON DELETE CASCADE,
+    seq          INTEGER NOT NULL,
+    title        TEXT NOT NULL DEFAULT '',
+    description  TEXT NOT NULL DEFAULT '',
+    run_id       TEXT REFERENCES runs(id) ON DELETE SET NULL,
+    created_at   REAL NOT NULL,
+    updated_at   REAL,
+    UNIQUE (discovery_id, seq)
+);
+
 CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status);
 CREATE INDEX IF NOT EXISTS idx_runs_phase ON runs(phase);
 CREATE INDEX IF NOT EXISTS idx_steps_run ON steps(run_id);
@@ -196,6 +277,13 @@ CREATE INDEX IF NOT EXISTS idx_logs_run_step ON logs(run_id, step_id);
 -- Índice extra: list_runs ordena por created_at DESC.
 CREATE INDEX IF NOT EXISTS idx_runs_created_at ON runs(created_at);
 CREATE INDEX IF NOT EXISTS idx_repo_issues_run ON repo_issues(run_id);
+-- Descobertas: filtros da lista e leitura das linhas filhas por descoberta.
+CREATE INDEX IF NOT EXISTS idx_discoveries_status ON discoveries(status);
+CREATE INDEX IF NOT EXISTS idx_discoveries_repo ON discoveries(repo_id);
+CREATE INDEX IF NOT EXISTS idx_discovery_rounds_disc ON discovery_rounds(discovery_id, n);
+CREATE INDEX IF NOT EXISTS idx_discovery_docs_disc ON discovery_docs(discovery_id, kind, version);
+CREATE INDEX IF NOT EXISTS idx_discovery_tasks_disc ON discovery_tasks(discovery_id, seq);
+CREATE INDEX IF NOT EXISTS idx_discovery_tasks_run ON discovery_tasks(run_id);
 """
 
 
@@ -220,6 +308,13 @@ def init_db(db_path: str | None = None) -> sqlite3.Connection:
     ``repos.connection_id``, a coluna ``repos.token_budget`` (NULL = sem limite nos
     repositórios existentes) e a tabela ``meta`` sem perder dados. As marcas já gravadas em
     ``meta`` são preservadas.
+
+    As quatro tabelas da descoberta (``discoveries``, ``discovery_rounds``,
+    ``discovery_docs`` e ``discovery_tasks``) também são estritamente aditivas: um banco já
+    existente as ganha sem perder nada e sem nenhuma coluna das tabelas antigas mudar. As
+    colunas ``discoveries.wait_since`` e ``discoveries.token_budget`` passam por
+    ``_ensure_column``, para um banco criado por uma versão intermediária ganhá-las sem
+    recriar a tabela.
     """
     global _conn
     path = db_path or settings.db_path
@@ -249,6 +344,10 @@ def init_db(db_path: str | None = None) -> sqlite3.Connection:
             _ensure_column(conn, "connections", "num_ctx", "INTEGER")
             # Teto de tokens padrão das tarefas novas (NULL = sem limite nos já cadastrados).
             _ensure_column(conn, "repos", "token_budget", "INTEGER")
+            # Um banco criado por uma versão intermediária da descoberta ganha as colunas
+            # novas sem recriar a tabela (nas instalações novas o _SCHEMA já as cria).
+            _ensure_column(conn, "discoveries", "wait_since", "REAL")
+            _ensure_column(conn, "discoveries", "token_budget", "INTEGER")
         _conn = conn
     return conn
 
@@ -1051,3 +1150,267 @@ def migrate_initial_connection(connection_id: str, name: str, kind: str) -> dict
                      (connection_id,))
         _mark_initial_connection(conn, MIGRATION_CREATED)
     return get_connection(connection_id)
+
+
+# ──────────────────────────── descobertas ────────────────────────────
+# Status de descoberta considerados finais (gravam ended_at), como _FINAL_STATUSES nas runs.
+_DISCOVERY_FINAL_STATUSES = (DiscoveryStatus.CONCLUIDA.value, DiscoveryStatus.ABANDONADA.value)
+
+
+def _discovery_row_to_dict(row: sqlite3.Row) -> dict:
+    """Linha de ``discoveries`` como dict, com ``attachments`` desserializado ([] quando NULL)."""
+    data = dict(row)
+    data["attachments"] = _loads(data.pop("attachments_json")) or []
+    return data
+
+
+def _discovery_round_to_dict(row: sqlite3.Row) -> dict:
+    """Linha de ``discovery_rounds`` como dict, com perguntas e respostas desserializadas."""
+    data = dict(row)
+    data["questions"] = _loads(data.pop("questions_json")) or []
+    data["answers"] = _loads(data.pop("answers_json")) or []
+    return data
+
+
+def save_discovery(data: dict) -> None:
+    """Insere ou atualiza a descoberta (upsert por ``id``).
+
+    ``created_at`` só entra na inserção: um salvamento posterior nunca o reescreve.
+    ``updated_at`` recebe sempre o horário atual.
+    """
+    now = time.time()
+    values: dict[str, Any] = {
+        "title": data.get("title") or "",
+        "description": data.get("description") or "",
+        "status": _val(data.get("status") or DiscoveryStatus.RASCUNHO),
+        "repo_id": data.get("repo_id"),
+        "repo_url": data.get("repo_url") or "",
+        "connection_id": data.get("connection_id") or None,
+        "connection_name": data.get("connection_name") or "",
+        "connection_kind": data.get("connection_kind") or "",
+        "model": data.get("model") or "default",
+        "effort": data.get("effort") or "medium",
+        "attachments_json": _dumps(list(data.get("attachments") or [])),
+        "token_budget": data.get("token_budget"),
+        "tokens": int(data.get("tokens") or 0),
+        "wait_since": data.get("wait_since"),
+        "started_at": data.get("started_at"),
+        "ended_at": data.get("ended_at"),
+    }
+    columns = ", ".join(values)
+    marks = ", ".join("?" for _ in values)
+    sets = ", ".join(f"{key} = excluded.{key}" for key in values)
+    conn = _get_conn()
+    with _lock, conn:
+        conn.execute(
+            f"""
+            INSERT INTO discoveries (id, {columns}, created_at, updated_at)
+            VALUES (?, {marks}, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET {sets}, updated_at = excluded.updated_at
+            """,
+            (data["id"], *values.values(), data.get("created_at") or now, now),
+        )
+
+
+def set_discovery_status(discovery_id: str, status: Any, wait_since: float | None = None) -> None:
+    """Grava o status da descoberta, a espera por pessoa e ``ended_at``.
+
+    Como em ``update_run_status``, os status finais gravam o horário atual em ``ended_at`` e
+    os demais o limpam.
+    """
+    status_value = _val(status)
+    now = time.time()
+    ended_at = now if status_value in _DISCOVERY_FINAL_STATUSES else None
+    conn = _get_conn()
+    with _lock, conn:
+        conn.execute(
+            "UPDATE discoveries SET status = ?, wait_since = ?, updated_at = ?, ended_at = ? "
+            "WHERE id = ?",
+            (status_value, wait_since, now, ended_at, discovery_id),
+        )
+
+
+def get_discovery(discovery_id: str) -> dict | None:
+    """Descoberta pelo id, ou ``None``."""
+    rows = _fetchall("SELECT * FROM discoveries WHERE id = ?", (discovery_id,))
+    return _discovery_row_to_dict(rows[0]) if rows else None
+
+
+def list_discovery_rounds(discovery_id: str) -> list[dict]:
+    """Rodadas da descoberta, na ordem em que foram abertas (``n``)."""
+    rows = _fetchall("SELECT * FROM discovery_rounds WHERE discovery_id = ? ORDER BY n",
+                     (discovery_id,))
+    return [_discovery_round_to_dict(r) for r in rows]
+
+
+def get_discovery_round(discovery_id: str, n: int) -> dict | None:
+    """Uma rodada da descoberta pelo número, ou ``None``."""
+    rows = _fetchall("SELECT * FROM discovery_rounds WHERE discovery_id = ? AND n = ?",
+                     (discovery_id, n))
+    return _discovery_round_to_dict(rows[0]) if rows else None
+
+
+def current_discovery_round(discovery_id: str) -> dict | None:
+    """A rodada aberta (sem resposta) de maior ``n``, ou ``None``."""
+    rows = _fetchall(
+        "SELECT * FROM discovery_rounds WHERE discovery_id = ? AND answered_at IS NULL "
+        "ORDER BY n DESC LIMIT 1",
+        (discovery_id,),
+    )
+    return _discovery_round_to_dict(rows[0]) if rows else None
+
+
+def save_discovery_round(discovery_id: str, n: int, phase: Any, questions: list[str],
+                         asked_at: float) -> dict:
+    """Insere ou atualiza uma rodada (upsert por ``(discovery_id, n)``) e devolve a linha."""
+    conn = _get_conn()
+    with _lock, conn:
+        conn.execute(
+            """
+            INSERT INTO discovery_rounds (discovery_id, n, phase, questions_json, asked_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(discovery_id, n) DO UPDATE SET
+                phase = excluded.phase,
+                questions_json = excluded.questions_json,
+                asked_at = excluded.asked_at
+            """,
+            (discovery_id, n, _val(phase), _dumps(list(questions or [])), asked_at),
+        )
+    return get_discovery_round(discovery_id, n)
+
+
+def answer_discovery_round(discovery_id: str, n: int, answers: list[str], notes: str,
+                           answered_at: float) -> bool:
+    """Grava as respostas só se a rodada ainda estiver aberta. Devolve se gravou.
+
+    O ``WHERE answered_at IS NULL`` é o que permite ao chamador distinguir uma rodada já
+    respondida (devolve False) de uma rodada aberta (True), sem corrida entre dois pedidos.
+    """
+    conn = _get_conn()
+    with _lock, conn:
+        cursor = conn.execute(
+            "UPDATE discovery_rounds SET answers_json = ?, notes = ?, answered_at = ? "
+            "WHERE discovery_id = ? AND n = ? AND answered_at IS NULL",
+            (_dumps(list(answers or [])), notes or "", answered_at, discovery_id, n),
+        )
+        return cursor.rowcount == 1
+
+
+def list_discovery_docs(discovery_id: str) -> list[dict]:
+    """Documentos da descoberta (PRD e ADR), por tipo e versão."""
+    rows = _fetchall(
+        "SELECT * FROM discovery_docs WHERE discovery_id = ? ORDER BY kind, version",
+        (discovery_id,),
+    )
+    return [dict(r) for r in rows]
+
+
+def get_discovery_doc(discovery_id: str, kind: Any, version: int | None = None) -> dict | None:
+    """Um documento da descoberta; sem ``version``, a corrente (a de maior versão do tipo)."""
+    kind_value = _val(kind)
+    if version is None:
+        rows = _fetchall(
+            "SELECT * FROM discovery_docs WHERE discovery_id = ? AND kind = ? "
+            "ORDER BY version DESC LIMIT 1",
+            (discovery_id, kind_value),
+        )
+    else:
+        rows = _fetchall(
+            "SELECT * FROM discovery_docs WHERE discovery_id = ? AND kind = ? AND version = ?",
+            (discovery_id, kind_value, version),
+        )
+    return dict(rows[0]) if rows else None
+
+
+def write_discovery_doc(discovery_id: str, kind: Any, content: str,
+                        approve: bool = False) -> dict:
+    """Grava o documento da descoberta e devolve a linha gravada.
+
+    Numa única transação: a versão corrente ainda não aprovada é editada; se ela não existe
+    ou já foi aprovada, nasce a versão seguinte. Com ``approve``, ``approved_at`` recebe o
+    horário atual e congela a versão.
+    """
+    kind_value = _val(kind)
+    now = time.time()
+    approved_at = now if approve else None
+    conn = _get_conn()
+    with _lock, conn:
+        current = conn.execute(
+            "SELECT version, approved_at FROM discovery_docs "
+            "WHERE discovery_id = ? AND kind = ? ORDER BY version DESC LIMIT 1",
+            (discovery_id, kind_value),
+        ).fetchone()
+        if current is not None and current["approved_at"] is None:
+            version = current["version"]
+            conn.execute(
+                "UPDATE discovery_docs SET content = ?, approved_at = ?, updated_at = ? "
+                "WHERE discovery_id = ? AND kind = ? AND version = ?",
+                (content, approved_at, now, discovery_id, kind_value, version),
+            )
+        else:
+            version = (current["version"] + 1) if current is not None else 1
+            conn.execute(
+                "INSERT INTO discovery_docs (discovery_id, kind, version, content, "
+                "approved_at, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (discovery_id, kind_value, version, content, approved_at, now),
+            )
+    return get_discovery_doc(discovery_id, kind_value, version)
+
+
+def list_discovery_tasks(discovery_id: str) -> list[dict]:
+    """Tarefas geradas pela descoberta, por ``seq``. Só leitura: a tabela nasce vazia."""
+    rows = _fetchall("SELECT * FROM discovery_tasks WHERE discovery_id = ? ORDER BY seq",
+                     (discovery_id,))
+    return [dict(r) for r in rows]
+
+
+def get_discovery_full(discovery_id: str) -> dict | None:
+    """A descoberta com ``rounds``, ``docs`` e ``tasks``, ou ``None`` se o id não existir."""
+    discovery = get_discovery(discovery_id)
+    if discovery is None:
+        return None
+    discovery["rounds"] = list_discovery_rounds(discovery_id)
+    discovery["docs"] = list_discovery_docs(discovery_id)
+    discovery["tasks"] = list_discovery_tasks(discovery_id)
+    return discovery
+
+
+def list_discoveries(status: Any = None, repo_id: int | None = None, limit: int = 50,
+                     offset: int = 0) -> list[dict]:
+    """Descobertas para a lista (mais recentes primeiro), com filtros opcionais."""
+    clauses: list[str] = []
+    params: list[Any] = []
+    if status is not None:
+        clauses.append("status = ?")
+        params.append(_val(status))
+    if repo_id is not None:
+        clauses.append("repo_id = ?")
+        params.append(repo_id)
+    where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+    rows = _fetchall(
+        f"SELECT * FROM discoveries{where} ORDER BY created_at DESC, rowid DESC "
+        "LIMIT ? OFFSET ?",
+        [*params, limit, offset],
+    )
+    return [_discovery_row_to_dict(r) for r in rows]
+
+
+def count_discoveries() -> int:
+    """Quantas descobertas existem no banco."""
+    return _fetchall("SELECT COUNT(*) FROM discoveries")[0][0]
+
+
+def unfinished_discovery_ids() -> list[str]:
+    """Descobertas que ainda podem continuar (tudo menos ``concluida`` e ``abandonada``)."""
+    rows = _fetchall(
+        "SELECT id FROM discoveries WHERE status NOT IN (?, ?) ORDER BY created_at",
+        _DISCOVERY_FINAL_STATUSES,
+    )
+    return [row[0] for row in rows]
+
+
+def delete_discovery(discovery_id: str) -> None:
+    """Apaga a descoberta; rodadas, documentos e tarefas saem em cascata."""
+    conn = _get_conn()
+    with _lock, conn:
+        conn.execute("DELETE FROM discoveries WHERE id = ?", (discovery_id,))

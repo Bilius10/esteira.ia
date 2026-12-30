@@ -23,6 +23,9 @@ from app.events import EventBus, global_bus
 from app.models import (
     ConnectionCreateRequest,
     ConnectionUpdateRequest,
+    DiscoveryAnswersRequest,
+    DiscoveryDocRequest,
+    DiscoveryRequest,
     RepoCreateRequest,
     RepoUpdateRequest,
     RepoVerifyRequest,
@@ -38,7 +41,7 @@ from app.pipeline.engine import (
     init_semaphore,
     pending_attention,
 )
-from app.processes import attachments, connections, issue_sync, repos
+from app.processes import attachments, connections, discoveries, issue_sync, repos
 from app.processes.runner import offload
 
 _CONNECTIONS_PATH = "/api/connections"
@@ -56,7 +59,8 @@ async def _lifespan(_: FastAPI):
     """Prepara o banco e as runs, mantém os laços periódicos e os encerra com o servidor.
 
     Ordem: banco, vínculo das runs antigas aos repositórios, conexão inicial (instalação
-    antiga sem conexão) e só então a restauração das runs, que já voltam com a conexão.
+    antiga sem conexão), a restauração das runs (que já voltam com a conexão) e, por fim, a
+    das descobertas não encerradas.
     """
     ensure_dirs()
     database.init_db()
@@ -72,6 +76,7 @@ async def _lifespan(_: FastAPI):
         log.exception("falha na migração da conexão inicial")
     init_semaphore()
     lifecycle.restore_runs()
+    discoveries.restore_discoveries()
     loops = [asyncio.create_task(lifecycle.retention_loop()),
              asyncio.create_task(issue_sync.sync_loop())]
     try:
@@ -139,6 +144,17 @@ async def _on_connections_error(_: Request, exc: connections.ConnectionsError) -
     if exc.extra:
         content.update({key: value for key, value in exc.extra.items() if key != "detail"})
     return JSONResponse(content, status_code=exc.status_code)
+
+
+@app.exception_handler(discoveries.DiscoveryError)
+async def _on_discovery_error(_: Request, exc: discoveries.DiscoveryError) -> JSONResponse:
+    """Falha de uma operação com descoberta: ``{detail}`` e, quando é de um campo, ``field``.
+
+    Mesmo formato do erro de conexão: a interface mostra a mensagem (sempre em português)
+    junto do campo ``repo_id``/``connection_id`` quando ele vem preenchido.
+    """
+    return JSONResponse({"detail": str(exc), **({"field": exc.field} if exc.field else {})},
+                        status_code=exc.status_code)
 
 
 @app.exception_handler(RequestValidationError)
@@ -237,18 +253,34 @@ async def runs_summary_endpoint() -> JSONResponse:
 
 @app.get("/api/notifications")
 async def notifications_endpoint() -> JSONResponse:
-    """Tarefas que esperam pelo usuário: plano, teto de tokens, revisão do PR ou erro.
+    """Tarefas e descobertas que esperam pelo usuário, somadas na mesma lista.
 
-    Todas as tarefas em memória, de todos os repositórios, sem limite, da espera mais antiga
-    para a mais nova (``attention.since`` crescente). Não existe "marcar como lida": a
-    notificação some quando a tarefa deixa de esperar. ``last_event_id`` permite seguir o SSE
-    do quadro a partir desta leitura.
+    Uma tarefa espera quando o plano aguarda aprovação, quando está pausada no teto de tokens,
+    quando o PR aguarda revisão ou quando parou com erro. Uma descoberta espera quando está em
+    uma rodada de entrevista ou na revisão de um documento: o item dela traz
+    ``attention.kind = 'discovery'`` com ``step`` igual ao status (``prd_entrevista``,
+    ``prd_revisao``, ``adr_entrevista`` ou ``adr_revisao``) e ``phase = 'descoberta'``. Os dois
+    tipos de item têm exatamente as mesmas chaves (``_NOTIFICATION_KEYS`` mais ``attention``).
+
+    Tudo o que está em memória, de todos os repositórios, sem limite, da espera mais antiga
+    para a mais nova (``attention.since`` crescente, desempatando pelo id — a mesma chave do
+    engine, então a ordem das tarefas não muda). Não existe "marcar como lida": a notificação
+    some quando a tarefa ou a descoberta deixa de esperar. ``last_event_id`` permite seguir o
+    SSE do quadro a partir desta leitura.
+
+    ``GET /api/runs/summary`` (``awaiting``) continua contando **só as tarefas**:
+    ``pending_attention()`` do engine não muda de significado.
     """
     items = []
     for ctx, attention in pending_attention():
         summary = ctx.summary()
         items.append({**{key: summary[key] for key in _NOTIFICATION_KEYS},
                       "attention": attention})
+    for discovery_ctx, attention in discoveries.pending_attention():
+        summary = discovery_ctx.summary()
+        items.append({**{key: summary[key] for key in _NOTIFICATION_KEYS},
+                      "attention": attention})
+    items.sort(key=lambda item: (item["attention"]["since"] or 0, item["task_id"]))
     return JSONResponse({"notifications": items, "last_event_id": global_bus.last_id})
 
 
@@ -498,6 +530,117 @@ async def context_files_endpoint(task_id: str) -> JSONResponse:
 @app.get("/api/runs/{task_id}/events")
 async def events_endpoint(task_id: str, request: Request, last_id: int = 0) -> EventSourceResponse:
     return _event_stream(_live_run(task_id).bus, request, last_id)
+
+
+# ──────────────────────────── descobertas ────────────────────────────
+@app.post("/api/discoveries")
+async def create_discovery_endpoint(body: DiscoveryRequest) -> JSONResponse:
+    """Cria uma descoberta em rascunho. Nada é iniciado aqui e o corpo não aceita ``status``."""
+    return JSONResponse(discoveries.create(body).summary(), status_code=201)
+
+
+@app.get("/api/discoveries")
+async def list_discoveries_endpoint(
+    status: str | None = None,
+    repo_id: int | None = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> JSONResponse:
+    """Descobertas cadastradas; com ``repo_id``, só as do repositório. ``total`` é global.
+
+    Cada linha vem com ``attention`` nulo e, quando a descoberta está viva em memória, com os
+    campos do resumo por cima (mesmo padrão de ``list_runs_endpoint``).
+    """
+    rows = database.list_discoveries(status=status, repo_id=repo_id, limit=limit, offset=offset)
+    for row in rows:
+        ctx = discoveries.DISCOVERIES.get(row["id"])
+        row["attention"] = None
+        if ctx:
+            row.update(ctx.summary())
+    return JSONResponse({
+        "discoveries": rows,
+        "total": database.count_discoveries(),
+        "last_event_id": global_bus.last_id,
+    })
+
+
+@app.get("/api/discoveries/{discovery_id}")
+async def get_discovery_endpoint(discovery_id: str) -> JSONResponse:
+    """Detalhe da descoberta com ``rounds``, ``docs`` e ``tasks``.
+
+    Viva em memória, vem com ``last_event_id`` para assinar o SSE; fora dela (descoberta já
+    encerrada), é lida do banco com ``attention`` nulo.
+    """
+    ctx = discoveries.DISCOVERIES.get(discovery_id)
+    if ctx:
+        return JSONResponse({**ctx.detail(), "last_event_id": ctx.bus.last_id})
+    row = database.get_discovery_full(discovery_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="descoberta não encontrada")
+    row["attention"] = None
+    return JSONResponse(row)
+
+
+@app.put("/api/discoveries/{discovery_id}")
+async def update_discovery_endpoint(discovery_id: str, body: DiscoveryRequest) -> JSONResponse:
+    """Edita os dados da descoberta enquanto ela ainda está em rascunho (409 depois disso)."""
+    ctx = discoveries.require(discovery_id)
+    return JSONResponse(discoveries.update(ctx, body).summary())
+
+
+@app.delete("/api/discoveries/{discovery_id}")
+async def delete_discovery_endpoint(discovery_id: str) -> JSONResponse:
+    """Exclui a descoberta, as rodadas, os documentos e os anexos em disco."""
+    if not await discoveries.delete(discovery_id):
+        raise HTTPException(status_code=404, detail="descoberta não encontrada")
+    return JSONResponse({"ok": True})
+
+
+@app.post("/api/discoveries/{discovery_id}/start")
+async def start_discovery_endpoint(discovery_id: str) -> JSONResponse:
+    """Inicia a descoberta: rascunho → ``prd_entrevista``, com a rodada 1 da fase de PRD."""
+    ctx = discoveries.require(discovery_id)
+    return JSONResponse({"ok": True, "discovery": discoveries.start(ctx).summary()})
+
+
+@app.get("/api/discoveries/{discovery_id}/events")
+async def discovery_events_endpoint(discovery_id: str, request: Request,
+                                    last_id: int = 0) -> EventSourceResponse:
+    """SSE da descoberta, a partir de ``last_id`` (o mesmo formato do stream das runs)."""
+    return _event_stream(discoveries.require(discovery_id).bus, request, last_id)
+
+
+@app.post("/api/discoveries/{discovery_id}/rounds/{n}/answers")
+async def answer_discovery_round_endpoint(discovery_id: str, n: int,
+                                          body: DiscoveryAnswersRequest) -> JSONResponse:
+    """Grava as respostas da rodada aberta. Rodada que não é a atual responde 409."""
+    ctx = discoveries.require(discovery_id)
+    round_ = discoveries.answer_round(ctx, n, body)
+    return JSONResponse({"ok": True, "round": round_, "discovery": ctx.summary()})
+
+
+@app.put("/api/discoveries/{discovery_id}/docs/{kind}")
+async def write_discovery_doc_endpoint(discovery_id: str, kind: str,
+                                       body: DiscoveryDocRequest) -> JSONResponse:
+    """Escreve (ou aprova) o PRD ou o ADR da descoberta. ``kind`` fora de prd|adr é 404."""
+    ctx = discoveries.require(discovery_id)
+    doc = discoveries.write_doc(ctx, kind, body)
+    return JSONResponse({"ok": True, "doc": doc, "discovery": ctx.summary()})
+
+
+@app.post("/api/discoveries/{discovery_id}/attachments")
+async def discovery_attachments_endpoint(
+    discovery_id: str, files: list[UploadFile] = File(...),
+) -> JSONResponse:
+    """Anexa arquivos à descoberta (multipart, campo ``files``), como na rota das runs."""
+    ctx = discoveries.require(discovery_id)
+    items: list[tuple[str, bytes]] = []
+    for upload in files:
+        # Lê no máximo um byte além do limite: basta para recusar sem carregar o arquivo todo.
+        data = await upload.read(settings.attachments_max_file_bytes + 1)
+        items.append((upload.filename or "", data))
+    names = discoveries.add_attachments(ctx, items)
+    return JSONResponse({"ok": True, "attachments": names})
 
 
 app.mount("/", StaticFiles(directory=str(WEB_DIR), html=True), name="web")

@@ -248,6 +248,9 @@ class DiscoveryRequest(BaseModel):
     description: str = ""
     repo_id: Optional[int] = None
     repo_url: str = ""
+    # Branch de onde a fase do Arquiteto lê o repositório. Vazia = herda a branch base do
+    # repositório vinculado (e cai em 'main' quando não há repositório).
+    base_branch: str = ""
     connection_id: Optional[str] = None
     model: str = "default"
     effort: str = "medium"
@@ -285,6 +288,9 @@ class DiscoveryRound(BaseModel):
     phase: DiscoveryPhase
     questions: list[str] = Field(default_factory=list)
     answers: list[str] = Field(default_factory=list)
+    # Avaliação da rodada pelo agente. ``None`` enquanto ninguém a preencheu (nesta versão
+    # nenhum agente escreve aqui): ``None`` não é o mesmo que "avaliada e vazia".
+    scorecard: Optional[dict[str, Any]] = None
     notes: str = ""
     asked_at: Optional[float] = None
     answered_at: Optional[float] = None
@@ -316,7 +322,8 @@ class DiscoveryDoc(BaseModel):
 
     kind: DiscoveryPhase
     version: int = Field(..., ge=1)
-    content: str = ""
+    # O documento em si (markdown): é o que as fases de Produto e de Arquitetura consomem.
+    markdown: str = ""
     approved_at: Optional[float] = None
     created_at: Optional[float] = None
     updated_at: Optional[float] = None

@@ -183,6 +183,7 @@ class DiscoveryContext:
             "status": record.status.value,
             "repo_id": record.repo_id,
             "repo_url": record.repo_url,
+            "base_branch": record.base_branch,
             "model": record.model,
             "effort": record.effort,
             "connection_id": record.connection_id,
@@ -248,7 +249,8 @@ def _bind(body: DiscoveryRequest) -> tuple[DiscoveryRequest, dict[str, str]]:
     passa a ser a URL canônica dele. Sem ``repo_id``, tenta vincular pela URL; URL vazia ou
     de repositório não cadastrado segue sem vínculo. Sem ``connection_id``, herda a conexão
     padrão do repositório vinculado; havendo id, ``connections.snapshot`` traz o nome e o tipo
-    do servidor (um id inexistente vira 422 no campo ``connection_id``).
+    do servidor (um id inexistente vira 422 no campo ``connection_id``). ``base_branch`` vazia
+    herda a branch base do repositório vinculado, com o mesmo fallback ``'main'`` das runs.
 
     Devolve o corpo já ajustado e a cópia ``{connection_name, connection_kind}``.
     """
@@ -272,7 +274,12 @@ def _bind(body: DiscoveryRequest) -> tuple[DiscoveryRequest, dict[str, str]]:
     if connection_id is None and repo:
         connection_id = (repo.get("connection_id") or "") or None
     copy = connections.snapshot(connection_id)
-    return body.model_copy(update={"connection_id": connection_id}), copy
+    # A fase do Arquiteto lê o repositório: a descoberta precisa saber de qual branch ler.
+    base_branch = (body.base_branch or "").strip()
+    if not base_branch and repo:
+        base_branch = (repo.get("base_branch") or "").strip()
+    return body.model_copy(update={"connection_id": connection_id,
+                                   "base_branch": base_branch or "main"}), copy
 
 
 def create(body: DiscoveryRequest) -> DiscoveryContext:
@@ -485,6 +492,7 @@ def _restore(row: dict[str, Any]) -> DiscoveryContext:
         status=DiscoveryStatus(row["status"]),
         repo_id=row["repo_id"],
         repo_url=row["repo_url"] or "",
+        base_branch=row.get("base_branch") or "main",
         connection_id=row["connection_id"],
         connection_name=row["connection_name"] or "",
         connection_kind=row["connection_kind"] or "",

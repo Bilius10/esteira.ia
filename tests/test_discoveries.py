@@ -69,6 +69,9 @@ def test_crud_completo_da_descoberta(client):
     # ``task_id`` repete o ``id``: é o que faz a notificação e a chave do front funcionarem.
     assert created["task_id"] == discovery_id
     assert created["status"] == "rascunho" and created["created_at"]
+    # Sem repositório vinculado, a branch que o Arquiteto vai ler cai no padrão.
+    assert created["base_branch"] == "main"
+    assert database.get_discovery(discovery_id)["base_branch"] == "main"
     assert created["started_at"] is None and created["current_round"] is None
     assert created["attention"] is None
     assert database.get_discovery(discovery_id)["title"] == "Checkout novo"
@@ -141,6 +144,22 @@ def test_conexao_e_repositorio_invalidos_respondem_422(client):
     row = database.get_discovery(created["id"])
     assert row["connection_id"] == connection["id"]
     assert row["connection_name"] == connection["name"]
+
+
+def test_base_branch_vem_do_repositorio_vinculado(client):
+    """A fase do Arquiteto lê o repositório: a descoberta guarda de qual branch ler."""
+    repo = database.create_repo({"slug": "acme/api", "full_name": "Acme/Api",
+                                 "url": "https://github.com/Acme/Api",
+                                 "base_branch": "develop"})
+    created = _create(client, repo_id=repo["id"])
+    assert created["base_branch"] == "develop"
+    assert created["repo_url"] == repo["url"] and created["repo_id"] == repo["id"]
+    assert database.get_discovery(created["id"])["base_branch"] == "develop"
+
+    # A branch informada no corpo prevalece sobre a do repositório.
+    other = _create(client, repo_id=repo["id"], base_branch="release/1.0")
+    assert other["base_branch"] == "release/1.0"
+    assert database.get_discovery(other["id"])["base_branch"] == "release/1.0"
 
 
 # ── início e rodadas ──

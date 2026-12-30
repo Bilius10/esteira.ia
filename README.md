@@ -618,7 +618,7 @@ repositório cadastrado, e continua funcionando sem vínculo quando não é.
 
 | Rota | O que faz |
 |---|---|
-| `POST /api/discoveries` | Cria a descoberta a partir de uma ideia vaga (título, descrição e, opcionalmente, repositório, conexão, modelo, effort, anexos e teto de tokens). Nasce em `rascunho`. |
+| `POST /api/discoveries` | Cria a descoberta a partir de uma ideia vaga (título, descrição e, opcionalmente, repositório, branch base, conexão, modelo, effort, anexos e teto de tokens). Nasce em `rascunho`. |
 | `GET /api/discoveries` | Lista as descobertas (`status`, `repo_id`, `limit`, `offset`), com `total` e `last_event_id`. |
 | `GET /api/discoveries/{id}` | Uma descoberta com `rounds`, `docs` e `tasks`. |
 | `PUT /api/discoveries/{id}` | Edita os dados. Depois de iniciada responde 409. |

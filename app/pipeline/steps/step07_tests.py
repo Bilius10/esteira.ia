@@ -156,6 +156,39 @@ async def _run_cmd(ctx: RunContext, cmd: list[str], timeout: int) -> tuple[int, 
                          mount=ctx.workspace, timeout=timeout)
 
 
+
+def _scoped_test_cmd(ctx: RunContext, test_cmd: list[str]) -> list[str]:
+    """Restringe pytest para rodar so os testes das classes alteradas."""
+    coder = ctx.run.outputs.get("coder_output.json") or {}
+    changed = coder.get("files_changed") or []
+    written = coder.get("tests_written") or []
+
+    if not any("pytest" in str(t) for t in test_cmd):
+        return test_cmd
+
+    import os.path
+    test_files: set[str] = set()
+
+    for t in written:
+        if t and ctx.workspace and (ctx.workspace / t).exists():
+            test_files.add(t)
+
+    for src in changed:
+        if not src:
+            continue
+        base = os.path.basename(src)
+        name, _ = os.path.splitext(base)
+        candidate = f"tests/test_{name}.py"
+        if ctx.workspace and (ctx.workspace / candidate).exists():
+            test_files.add(candidate)
+
+    if not test_files:
+        return test_cmd
+
+    base_cmd = [t for t in test_cmd if not t.startswith("tests/")]
+    return [*base_cmd, *sorted(test_files)]
+
+
 async def _real_tests(ctx: RunContext) -> TestResult:
     tc = toolchain.resolve(ctx.run.outputs.get("coder_output.json"), ctx.workspace) or {}
     name = tc.get("name", "desconhecida")
@@ -181,8 +214,9 @@ async def _real_tests(ctx: RunContext) -> TestResult:
             return failed("build_error", out, env_error=code in docker_ops.NOT_EXECUTED)
         ctx.log("s8", LogLevel.OK, "Build OK")
 
-    ctx.log("s8", LogLevel.INFO, f"$ {' '.join(tc['test'])}")
-    code, out = await _run_cmd(ctx, tc["test"], timeout=900)
+    scoped = _scoped_test_cmd(ctx, tc["test"])
+    ctx.log("s8", LogLevel.INFO, f"$ {' '.join(scoped)}")
+    code, out = await _run_cmd(ctx, scoped, timeout=900)
     run, bad = _parse_test_counts(out)
     counts = {"tests_run": run, "tests_failed": bad, "tests_passed": max(run - bad, 0),
               "coverage": toolchain.parse_coverage(out)}

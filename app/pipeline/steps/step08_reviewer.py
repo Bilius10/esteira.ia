@@ -43,7 +43,8 @@ REVIEW_DIFF_FILE_MAX_CHARS = 20000
 # Status dos testes com que a entrega nunca seria aprovada: a revisão é pulada.
 _FAILED_STATUSES = ("fail", "build_error")
 # Campos de test_result.json que o Reviewer recebe (sem raw_output nem errors).
-_TEST_FIELDS = ("status", "build_ok", "tests_run", "tests_passed", "tests_failed", "coverage")
+_TEST_FIELDS = ("status", "build_ok", "tests_run", "tests_passed", "tests_failed",
+                "coverage", "tests_selected")
 
 
 def _requirements(analyst: dict, ti_desc: str) -> list[str]:
@@ -80,9 +81,13 @@ def _plan_section(ctx: RunContext) -> str:
 
 
 def _tests_section(test_result: dict) -> str:
-    """Só o status e as contagens dos testes (sem a saída bruta)."""
+    """Status, contagens e o escopo da rodada (sem a saída bruta)."""
     data = {key: test_result.get(key) for key in _TEST_FIELDS}
-    return ("\n\n## Resultado dos testes (origem: test_result.json)\n```json\n"
+    scope = ("Rodaram só os testes das classes alteradas, listados em tests_selected: "
+             "julgue a cobertura e as falhas apenas sobre eles."
+             if test_result.get("tests_selected") else
+             "Rodou a suíte inteira do projeto.")
+    return ("\n\n## Resultado dos testes (origem: test_result.json)\n" + scope + "\n```json\n"
             + json.dumps(data, ensure_ascii=False) + "\n```")
 
 

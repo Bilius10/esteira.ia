@@ -51,6 +51,13 @@ SESSION_MAX_AGE_S = 55 * 60
 # trecho. Arquivo menor continua indo inteiro.
 WHOLE_FILE_MAX_CHARS = 6000
 
+# Lotes do plano. Um plano grande fazia o Coder estourar o teto de saída do modelo e
+# entregar metade dos arquivos: acima de BATCH_THRESHOLD passos ele recebe o plano em
+# lotes de até BATCH_SIZE, gravando cada lote antes de pedir o próximo. Em correção não
+# há lote: o delta já aponta só os gaps.
+BATCH_SIZE = 4
+BATCH_THRESHOLD = 5
+
 
 @dataclass
 class Edit:
@@ -174,6 +181,34 @@ def _files_section(ctx: RunContext, plan: dict) -> tuple[str, list[str]]:
     return section, warnings
 
 
+def _batches(plan: dict) -> list[Optional[list[dict]]]:
+    """Passos do plano em lotes. ``[None]`` = plano pequeno, uma chamada só."""
+    steps = [s for s in (plan.get("steps") or []) if isinstance(s, dict)]
+    if len(steps) <= BATCH_THRESHOLD:
+        return [None]
+    return [steps[i:i + BATCH_SIZE] for i in range(0, len(steps), BATCH_SIZE)]
+
+
+def _step_line(step: dict, fallback: int) -> str:
+    line = f"{step.get('order') or fallback}. {step.get('action') or ''}".rstrip()
+    return line + (f" → {step['file']}" if step.get("file") else "")
+
+
+def _batch_section(steps: list[dict], index: int, total: int,
+                   delivered: list[dict]) -> str:
+    """Os passos deste lote e os que já foram entregues nos anteriores."""
+    section = (f"\n\n## Lote {index} de {total} — implemente SÓ estes passos\n"
+               + "\n".join(_step_line(s, i) for i, s in enumerate(steps, 1))
+               + "\n\nEntregue apenas os arquivos destes passos. Os demais passos do plano"
+                 " vêm em outro lote: não os implemente agora, não os cite como pendência"
+                 " e não devolva arquivo que não seja deles.")
+    if delivered:
+        section += ("\n\n### Já entregues nos lotes anteriores (estão no disco)\n"
+                    + "\n".join(f"- {_step_line(s, i)}"
+                                 for i, s in enumerate(delivered, 1)))
+    return section
+
+
 def _save_session(ctx: RunContext, session_id: str) -> None:
     """Guarda a sessão desta execução do Coder, para a próxima tentativa continuá-la."""
     ctx.set_output(CODER_SESSION_KEY,
@@ -220,7 +255,8 @@ def _resume_request(ctx: RunContext) -> Optional[ResumeRequest]:
 
 async def _ask_coder(ctx: RunContext, plan: dict, detected: dict,
                      activity: ActivityReporter,
-                     resume: Optional[ResumeRequest] = None) -> dict:
+                     resume: Optional[ResumeRequest] = None,
+                     batch_section: str = "") -> dict:
     files_section, warnings = await offload(_files_section, ctx, plan)
     for warning in warnings:
         ctx.log("s7", LogLevel.WARN, warning)
@@ -232,6 +268,7 @@ async def _ask_coder(ctx: RunContext, plan: dict, detected: dict,
         + await offload(attachments_section, ctx)
         + tree_section(ctx)
         + files_section
+        + batch_section
         + cognitive_base_section(ctx)
         + "\n\n## Toolchain detectada no repositório (palpite — ajuste se necessário)\n```json\n"
         + json.dumps(detected, indent=2, ensure_ascii=False)
@@ -430,21 +467,56 @@ async def codar(ctx: RunContext) -> Optional[str]:
     detected = toolchain.detect(ctx.workspace) if ctx.workspace else None
     ctx.log("s7", LogLevel.INFO, context_line("planner_context.md"))
 
+    # Em correção o plano inteiro vai numa chamada só: o delta já aponta só os gaps.
+    batches: list[Optional[list[dict]]] = [None] if ctx.delta else _batches(plan)
+    if len(batches) > 1:
+        ctx.log("s7", LogLevel.INFO,
+                f"Plano com {len(plan.get('steps') or [])} passos — entrega em "
+                f"{len(batches)} lotes de até {BATCH_SIZE}")
+
     activity = ActivityReporter(ctx, "s7")
     try:
         activity.start()
-        data = await _ask_coder(ctx, plan, detected or {}, activity, resume)
-        unchanged = _nothing_to_change(ctx, data)
-        files = [] if unchanged else _parse_delivery(ctx.workspace, data)
-        for file in files:
-            shrunk = _shrunk(ctx.workspace, file)
-            ctx.log("s7", LogLevel.INFO, f"{_verb(file)} {file_span(file.path)}...")
-            if shrunk:
-                ctx.log("s7", LogLevel.WARN,
-                        f"{esc(file.path)} encolheu de {shrunk[0]} para {shrunk[1]} linhas — confira no diff")
-        refused, diff = await offload(_write, ctx.workspace, files)
-        # A partir da primeira gravação, as linhas indicadas pelo Planner não valem mais.
-        ctx.set_output(PLAN_EXCERPTS_STALE, True)
+        files: list[CodeFile] = []
+        delivered: list[dict] = []
+        refused: list[str] = []
+        chosen_tc: Optional[dict] = None
+        pr_text = ""
+        diff = ""
+        unchanged = False
+
+        for index, steps in enumerate(batches, 1):
+            if steps is not None and len(batches) > 1:
+                ctx.log("s7", LogLevel.INFO, f"──── Lote {index} de {len(batches)} ────")
+            batch_plan = plan if steps is None else {**plan, "steps": steps}
+            section = ("" if steps is None or len(batches) == 1
+                       else _batch_section(steps, index, len(batches), delivered))
+            data = await _ask_coder(ctx, batch_plan, detected or {}, activity, resume, section)
+            resume = None  # só a primeira chamada retoma a sessão da tentativa anterior
+
+            unchanged = _nothing_to_change(ctx, data)
+            batch_files = [] if unchanged else _parse_delivery(ctx.workspace, data)
+            for file in batch_files:
+                shrunk = _shrunk(ctx.workspace, file)
+                ctx.log("s7", LogLevel.INFO, f"{_verb(file)} {file_span(file.path)}...")
+                if shrunk:
+                    ctx.log("s7", LogLevel.WARN,
+                            f"{esc(file.path)} encolheu de {shrunk[0]} para {shrunk[1]} linhas — confira no diff")
+            # Grava o lote antes de pedir o próximo: ele parte do disco já atualizado.
+            batch_refused, diff = await offload(_write, ctx.workspace, batch_files)
+            refused += batch_refused
+            # A partir da primeira gravação, as linhas indicadas pelo Planner não valem mais.
+            ctx.set_output(PLAN_EXCERPTS_STALE, True)
+            files += batch_files
+            if steps is not None:
+                delivered += steps
+            if chosen_tc is None and data.get("toolchain"):
+                chosen_tc = data["toolchain"]
+            if not pr_text and data.get("pr_description"):
+                pr_text = data["pr_description"]
+            if len(batches) > 1:
+                ctx.log("s7", LogLevel.OK,
+                        f"Lote {index} de {len(batches)}: {len(batch_files)} arquivo(s)")
 
         # Conclusões: vêm antes do resumo, que é sempre a última linha do agente.
         for path in refused:
@@ -456,18 +528,23 @@ async def codar(ctx: RunContext) -> Optional[str]:
             ctx.log("s7", LogLevel.WARN, "O Coder devolveu os arquivos sem nenhuma alteração")
         ctx.emit_diff(diff)
 
-        tc = toolchain.choose(detected, data.get("toolchain")) or {}
+        tc = toolchain.choose(detected, chosen_tc) or {}
         if tc:
             ctx.log("s7", LogLevel.INFO,
                     f"Toolchain decidida: {esc(tc.get('name', '—'))} — testes: "
                     f"{file_span(' '.join(tc.get('test') or []) or '—')}")
 
-        previous = ctx.run.outputs["coder_output.json"].get("pr_description") if unchanged else ""
+        # Ajuste que não mexe em arquivo: o PR e o escopo da entrega anterior seguem valendo
+        # (sem eles a rodada de testes perderia a lista e voltaria à suíte inteira).
+        before = ctx.run.outputs["coder_output.json"] if unchanged else {}
+        previous = before.get("pr_description", "")
         out = CoderOutput(
             task_id=ctx.run.task_id,
-            files_changed=[f.path for f in files if not f.is_test],
-            tests_written=[f.path for f in files if f.is_test],
-            pr_description=previous or data.get("pr_description") or plan.get("pr_description", ""),
+            files_changed=(before.get("files_changed") if unchanged
+                           else [f.path for f in files if not f.is_test]) or [],
+            tests_written=(before.get("tests_written") if unchanged
+                           else [f.path for f in files if f.is_test]) or [],
+            pr_description=previous or pr_text or plan.get("pr_description", ""),
             attempt=ctx.attempt,
             toolchain=tc,
             cognitive_base=cognitive_base_path(AGENT),

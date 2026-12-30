@@ -156,7 +156,10 @@ def test_ajuste_sem_arquivos_testa_de_novo_o_codigo_entregue(agents, monkeypatch
     agents.sequence("coder", {**first, "pr_description": "o PR inteiro", "toolchain": {"test": ["pytest", "-q", "--cov"]}},
                     {"files": [], "pr_description": "nada a mudar", "toolchain": {"test": ["pytest", "-q"]}})
     ctx = run(make_ctx())
-    assert seen == [["pytest", "-q", "--cov"], ["pytest", "-q"]]
+    # O escopo (o teste entregue) entra nos dois comandos: o ajuste sem arquivos mantém a
+    # lista da entrega anterior.
+    assert seen == [["pytest", "-q", "--cov", "tests/test_auth.py"],
+                    ["pytest", "-q", "tests/test_auth.py"]]
     assert ctx.run.status == RunStatus.DONE
     assert ctx.run.outputs["coder_output.json"]["pr_description"] == "o PR inteiro"
     assert "verify_token" in git(ctx_origin(ctx), "show", f"{ctx.branch_name}:app/auth.py")

@@ -157,14 +157,20 @@ async def _run_cmd(ctx: RunContext, cmd: list[str], timeout: int) -> tuple[int, 
 
 
 
-def _scoped_test_cmd(ctx: RunContext, test_cmd: list[str]) -> list[str]:
-    """Restringe pytest para rodar so os testes das classes alteradas."""
+def _scoped_test_cmd(ctx: RunContext, test_cmd: list[str]) -> tuple[list[str], list[str]]:
+    """Comando de teste restrito aos testes das classes alteradas.
+
+    Devolve (comando, arquivos escolhidos). Lista vazia = a suíte inteira, seja porque
+    o runner não é o pytest, seja porque nenhum teste correspondeu aos arquivos da
+    entrega. Quem decide o que é "correspondente" é o nome: ``app/x/y.py`` casa com
+    ``tests/test_y.py``, mais os testes que o próprio Coder escreveu.
+    """
     coder = ctx.run.outputs.get("coder_output.json") or {}
     changed = coder.get("files_changed") or []
     written = coder.get("tests_written") or []
 
     if not any("pytest" in str(t) for t in test_cmd):
-        return test_cmd
+        return test_cmd, []
 
     import os.path
     test_files: set[str] = set()
@@ -183,10 +189,11 @@ def _scoped_test_cmd(ctx: RunContext, test_cmd: list[str]) -> list[str]:
             test_files.add(candidate)
 
     if not test_files:
-        return test_cmd
+        return test_cmd, []
 
     base_cmd = [t for t in test_cmd if not t.startswith("tests/")]
-    return [*base_cmd, *sorted(test_files)]
+    selected = sorted(test_files)
+    return [*base_cmd, *selected], selected
 
 
 async def _real_tests(ctx: RunContext) -> TestResult:
@@ -214,12 +221,15 @@ async def _real_tests(ctx: RunContext) -> TestResult:
             return failed("build_error", out, env_error=code in docker_ops.NOT_EXECUTED)
         ctx.log("s8", LogLevel.OK, "Build OK")
 
-    scoped = _scoped_test_cmd(ctx, tc["test"])
+    scoped, selected = _scoped_test_cmd(ctx, tc["test"])
+    if selected:
+        ctx.log("s8", LogLevel.INFO,
+                f"Escopo: {len(selected)} arquivo(s) de teste das classes alteradas")
     ctx.log("s8", LogLevel.INFO, f"$ {' '.join(scoped)}")
     code, out = await _run_cmd(ctx, scoped, timeout=900)
     run, bad = _parse_test_counts(out)
     counts = {"tests_run": run, "tests_failed": bad, "tests_passed": max(run - bad, 0),
-              "coverage": toolchain.parse_coverage(out)}
+              "coverage": toolchain.parse_coverage(out), "tests_selected": selected}
     if code != 0:
         return failed("fail", out, env_error=code in docker_ops.NOT_EXECUTED, **counts)
     return TestResult(task_id=ctx.run.task_id, status="pass", raw_output=out[-4000:],

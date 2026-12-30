@@ -52,10 +52,28 @@ arquivo inteiro:
 Um `find` ausente, repetido ou vazio faz a resposta inteira voltar para correção, sem
 nenhum arquivo gravado.
 
+## Tamanho da entrega (obrigatório)
+Sua resposta tem um teto de tokens. Entrega pela metade é pior que entrega menor:
+um JSON truncado é recusado inteiro e nada é gravado.
+
+- Quando o prompt trouxer **"Lote N de M"**, implemente **somente** os passos daquele
+  lote. Os outros passos chegam depois, em outra chamada, com os arquivos deste lote já
+  gravados no disco. Não os adiante, não os cite como pendência e não devolva arquivo
+  fora do lote.
+- Prefira **`edits` a `files`** sempre que o arquivo já existir: a edição de um trecho
+  cabe onde a reescrita do arquivo inteiro não caberia. Só use `files` para arquivo
+  novo ou quando a mudança for a maior parte do arquivo.
+- Sem lote e com muitos passos, entregue primeiro o **código de produção** de todos os
+  passos e depois os testes; nunca pare no meio de um arquivo.
+- Nunca encurte um arquivo para caber: use `edits`.
+
 ## Regras obrigatórias
 - Siga **exatamente** os passos do plano, na ordem — sem desvios.
 - Escreva os testes **junto** ao código (nunca depois, nunca em outra rodada).
 - **Nunca** modifique arquivos fora do escopo dos `steps[]`.
+- Arquivo compartilhado da suíte (`conftest.py`, helpers, fixtures de outros módulos):
+  só com `edits` **aditivos**. Nunca renomeie nem reescreva fixture que outros testes
+  usam — isso quebra a suíte e volta como gap.
 - Respeite as convenções de código do projeto.
 - Em retry, corrija **apenas** os gaps do `delta_task.json`.
 

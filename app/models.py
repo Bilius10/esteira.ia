@@ -284,6 +284,7 @@ class TestResult(BaseModel):
     tests_failed: int = 0
     coverage: Optional[float] = None   # None = o runner não mediu
     env_error: bool = False        # o comando de teste não pôde ser executado
+    tests_selected: list[str] = Field(default_factory=list)  # [] = a suíte inteira
     errors: list[str] = Field(default_factory=list)
     raw_output: str = ""
     toolchain: str = ""

@@ -6,6 +6,7 @@ formato que cada um devolve. Banco e pastas (inclusive a pasta de chaves) são t
 """
 import json
 import os
+import re
 import subprocess
 import uuid
 from types import SimpleNamespace
@@ -20,6 +21,7 @@ import app.pipeline.llm.registry as llm_registry
 import app.processes.docker_ops as docker_ops_mod
 import app.processes.git_ops as git_ops_mod
 import app.processes.github as github_mod
+import app.processes.prd_rubric as prd_rubric_mod
 from app.models import IssueInfo, TaskInput, TaskSettings
 from app.pipeline import steps  # noqa: F401  (registra os handlers)
 from app.pipeline.agents.stream import Activity
@@ -118,6 +120,67 @@ def reviewer_answer(prompt):
     return {"complete": True, "gaps": []}
 
 
+# ── Agente de Produto (5º agente, da descoberta assistida) ──
+# A rubrica é fixa em código: o dublê usa os ids e as seções de verdade, para o vínculo
+# pergunta↔item e o cálculo do servidor rodarem como em produção.
+PRD_ITEM_IDS = list(prd_rubric_mod.ITEM_IDS)
+PRD_SECTIONS = [pillar["section"] for pillar in prd_rubric_mod.PILLAR_DEFS]
+PRD_CHOICES = ["todo dia", "toda semana", "todo mês"]
+PRD_QUESTIONS_PER_ROUND = 8
+
+# Linha do Q&A estruturado que ``product_agent.build_prompt`` monta a partir do banco.
+_QA_RE = re.compile(r"- item (\S+) \(tipo [^)]*\) — pergunta: .*\n\s+resposta: (.*)")
+
+
+def answered_items(prompt):
+    """Itens da rubrica que já têm resposta no Q&A estruturado do prompt (item -> resposta).
+
+    É como o dublê "enxerga" o histórico: o vínculo pergunta↔item vem do prompt montado pelo
+    servidor a partir das perguntas gravadas, nunca de memória própria.
+    """
+    found = {}
+    for item, answer in _QA_RE.findall(prompt):
+        answer = answer.strip()
+        if answer and answer != "(sem resposta)":
+            found[item] = answer
+    return found
+
+
+def product_question(item, texto=""):
+    """Pergunta do agente de Produto para um item, com o tipo (e as opções) da rubrica."""
+    tipo = prd_rubric_mod.ITEMS_BY_ID[item]["tipo"]
+    return {"item": item, "texto": texto or f"Sobre o item {item}: o que você diria?",
+            "tipo": tipo, "opcoes": list(PRD_CHOICES) if tipo == "escolha" else [],
+            "sugestao": ""}
+
+
+def product_answer(prompt):
+    """Resposta do 5º agente no formato da rodada: ``prd``, ``scorecard`` e ``perguntas``.
+
+    Primeira chamada (o Q&A estruturado ainda não traz resposta nenhuma): os 24 itens em
+    ``aberto`` e uma pergunta para cada um dos 8 primeiros. Nas chamadas seguintes o dublê
+    fecha os itens que já têm resposta, assume o resto como premissa justificada e não
+    pergunta mais nada — é o que encerra a entrevista na rodada seguinte.
+    """
+    answered = answered_items(prompt)
+    prd = {section: f"Conteúdo da seção {section}." for section in PRD_SECTIONS}
+    if not answered:
+        return {
+            "prd": prd,
+            "scorecard": [{"item": item, "estado": "aberto", "porque": "ainda não perguntado"}
+                          for item in PRD_ITEM_IDS],
+            "perguntas": [product_question(item)
+                          for item in PRD_ITEM_IDS[:PRD_QUESTIONS_PER_ROUND]],
+        }
+    scorecard = [
+        {"item": item, "estado": "respondido", "porque": ""} if item in answered
+        else {"item": item, "estado": "premissa",
+              "porque": "sem resposta da pessoa: o agente assumiu uma premissa"}
+        for item in PRD_ITEM_IDS
+    ]
+    return {"prd": prd, "scorecard": scorecard, "perguntas": []}
+
+
 class Agents:
     """Dublê do provedor de LLM (CLI do Claude). ``answers[agente]`` recebe o prompt e
     devolve dict ou texto.
@@ -129,7 +192,8 @@ class Agents:
 
     def __init__(self):
         self.answers = {"analyst": analyst_answer, "planner": planner_answer,
-                        "coder": coder_answer, "reviewer": reviewer_answer}
+                        "coder": coder_answer, "reviewer": reviewer_answer,
+                        "product": product_answer}
         self.calls = []          # (agente, prompt)
         self.activity = {}       # agente -> [Activity] ou callable(workspace) -> [Activity]
         self.activity_calls = []  # agentes que receberam on_activity
@@ -161,8 +225,10 @@ class Agents:
         return events
 
     async def run(self, model, system, user, effort="medium", workspace=None, on_activity=None):
-        assert workspace is not None and workspace.is_dir()
         name = next(n for n in self.answers if f"você é o **{n}**" in system.lower())
+        # O agente de Produto da descoberta roda SEM workspace (e sem ferramenta nenhuma): ele
+        # só faz perguntas. Os quatro agentes da esteira continuam exigindo o clone de verdade.
+        assert name == "product" or (workspace is not None and workspace.is_dir()), workspace
         self.calls.append((name, user))
         if on_activity is not None:
             self.activity_calls.append(name)
@@ -182,12 +248,19 @@ class ViaRunAgent(Provider):
 
     ``test_result`` (atributo de classe) simula o teste rápido da conexão: ``None`` = conexão
     válida. Os testes trocam com ``monkeypatch.setattr(ViaRunAgent, "test_result", ...)``.
+
+    ``requests`` (atributo de classe, esvaziado por ``external_world``) guarda cada
+    ``AgentRequest`` recebido, na ordem: é como os testes conferem o que foi pedido ao
+    provedor — por exemplo ``no_tools=True`` e ``workspace is None`` na chamada do agente de
+    Produto.
     """
 
     kind = "claude_cli"
     test_result = None
+    requests: list = []
 
     async def run(self, request, on_activity=None):
+        ViaRunAgent.requests.append(request)
         return await agent_base.run_agent_async(
             request.model, request.system_prompt, request.user_message,
             effort=request.effort, workspace=request.workspace,
@@ -283,6 +356,7 @@ def origin(tmp_path):
 @pytest.fixture(autouse=True)
 def external_world(monkeypatch, tmp_path, agents, github, origin):
     coder_answer.calls = 0
+    ViaRunAgent.requests.clear()
     monkeypatch.setattr(agent_base, "run_agent_async", agents.run)
     monkeypatch.setitem(llm_registry._PROVIDERS, "claude_cli", ViaRunAgent())
     monkeypatch.setattr(git_ops_mod, "normalize_repo_url", lambda url: f"file://{origin}")

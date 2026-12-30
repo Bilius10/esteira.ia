@@ -16,6 +16,7 @@ from app.pipeline.agents import prompting
 from app.pipeline.llm import loop as loop_mod
 from app.pipeline.llm import registry, tools
 from app.pipeline.llm.base import (
+    AgentRequest,
     AssistantMessage,
     FormatRejected,
     ModelClient,
@@ -918,3 +919,38 @@ def test_loop_provider_repete_so_a_chamada_pelo_call_agent(ws, monkeypatch):
     assert len(warns) == 1 and warns[0].level == LogLevel.WARN
     assert "(tentativa 1/3)" in warns[0].msg
     assert ctx.run.tokens == 15 + 3 + 23
+
+
+# ── chamada sem ferramentas (agente de Produto da descoberta) ──
+def _request(**kwargs):
+    return AgentRequest(model="modelo", system_prompt="instruções",
+                        user_message="pergunta", effort="medium", **kwargs)
+
+
+def test_loop_provider_sem_ferramentas_roda_a_conversa_inteira_sem_tools(ws):
+    """``no_tools`` zera a lista de ferramentas, mesmo num provedor montado com elas."""
+    client = FakeClient(answer("fim"))
+    provider = loop_mod.LoopProvider(client, "anthropic_api", tools=SPECS)
+    result = asyncio.run(provider.run(_request(workspace=None, no_tools=True)))
+
+    assert result.text == "fim"
+    assert len(client.calls) == 1
+    assert client.calls[0].tools == ()
+    assert client.calls[0].allow_tools is True
+
+    # O padrão do provedor (tools=None, ou seja, TOOL_SPECS) também é zerado por no_tools.
+    client = FakeClient(answer("fim"))
+    provider = loop_mod.LoopProvider(client, "ollama")
+    assert asyncio.run(provider.run(_request(workspace=None, no_tools=True))).text == "fim"
+    assert client.calls[0].tools == ()
+
+
+def test_loop_provider_sem_no_tools_mantem_a_lista_do_provedor(ws):
+    """Com ``no_tools=False`` nada muda: a lista do provedor vale em todas as chamadas."""
+    client = FakeClient(tool_round(read("c1")), answer("fim"))
+    provider = loop_mod.LoopProvider(client, "anthropic_api", tools=SPECS)
+    result = asyncio.run(provider.run(_request(workspace=ws)))
+
+    assert result.text == "fim"
+    assert [c.tools for c in client.calls] == [SPECS, SPECS]
+    assert "TOKEN = 'abc'" in client.calls[1].history[2].outputs[0].result.text

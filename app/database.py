@@ -63,7 +63,7 @@ import threading
 import time
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Sequence
 
 from app.config import settings
 from app.models import DiscoveryStatus, LogLine, RunState, RunStatus, StepState, TaskInput
@@ -1172,11 +1172,18 @@ def _discovery_row_to_dict(row: sqlite3.Row) -> dict:
 
 
 def _discovery_round_to_dict(row: sqlite3.Row) -> dict:
-    """Linha de ``discovery_rounds`` como dict, com perguntas e respostas desserializadas."""
+    """Linha de ``discovery_rounds`` como dict, com perguntas e respostas desserializadas.
+
+    A lista de perguntas volta exatamente como está no banco, sem conversão nenhuma: hoje cada
+    pergunta é um objeto ``{item, texto, tipo, opcoes, sugestao}`` e as linhas antigas, com
+    perguntas gravadas como strings, continuam voltando como strings (quem normaliza as duas
+    formas é ``DiscoveryQuestion``).
+    """
     data = dict(row)
     data["questions"] = _loads(data.pop("questions_json")) or []
     data["answers"] = _loads(data.pop("answers_json")) or []
-    # O scorecard fica NULL enquanto nenhum agente o preenche: None não é "avaliação vazia".
+    # O scorecard traz o cálculo do servidor (itens, porcentagem, pilares, ...) e fica NULL
+    # enquanto ninguém o preenche: None não é "avaliação vazia".
     data["scorecard"] = _loads(data.pop("scorecard_json"))
     return data
 
@@ -1277,12 +1284,18 @@ def current_discovery_round(discovery_id: str) -> dict | None:
     return _discovery_round_to_dict(rows[0]) if rows else None
 
 
-def save_discovery_round(discovery_id: str, n: int, phase: Any, questions: list[str],
+def save_discovery_round(discovery_id: str, n: int, phase: Any, questions: Sequence[Any],
                          asked_at: float, scorecard: dict | None = None) -> dict:
     """Insere ou atualiza uma rodada (upsert por ``(discovery_id, n)``) e devolve a linha.
 
-    ``scorecard`` é a avaliação da rodada pelo agente: fica NULL enquanto ninguém a preenche
-    e um upsert sem ela nunca apaga a que já estava gravada (``COALESCE``).
+    Esta camada é neutra quanto ao formato das perguntas: cada pergunta é hoje um objeto
+    ``{item, texto, tipo, opcoes, sugestao}`` serializado dentro de ``questions_json`` (o
+    vínculo pergunta↔item não precisa de coluna nova nem de migração), e as linhas antigas,
+    com perguntas gravadas como strings, continuam válidas — quem normaliza as duas formas é
+    ``DiscoveryQuestion``.
+
+    ``scorecard`` é a avaliação da rodada calculada pelo servidor: fica NULL enquanto ninguém
+    a preenche e um upsert sem ela nunca apaga a que já estava gravada (``COALESCE``).
     """
     conn = _get_conn()
     with _lock, conn:

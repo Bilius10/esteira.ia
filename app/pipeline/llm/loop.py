@@ -772,7 +772,8 @@ class LoopProvider(Provider):
 
     ``tools`` (opcional) é a lista de ferramentas repassada ao ``HarnessLoop``: ``None``
     mantém ``tools.TOOL_SPECS``, e uma sequência vazia faz a conversa inteira sem
-    ferramentas (a lista continua a mesma em todas as chamadas).
+    ferramentas (a lista continua a mesma em todas as chamadas). Um pedido com ``no_tools``
+    roda a conversa inteira sem ferramentas, qualquer que seja a lista do provedor.
     """
 
     handles_format_correction = True
@@ -795,7 +796,7 @@ class LoopProvider(Provider):
             model=request.model,
             effort=request.effort,
             workspace=request.workspace,
-            tools=self.tools,
+            tools=() if request.no_tools else self.tools,
             context_window=self.context_window,
             on_activity=on_activity,
             format_check=request.format_check,

@@ -5,6 +5,7 @@
  */
 let _boardES = null;
 let _runES = null;
+let _discoveryES = null;
 
 const _boardSubs = new Map();
 const _lostSubs = new Set();
@@ -78,4 +79,18 @@ export function connectRunSSE(taskId, lastId, handlers, onLost) {
 export function disconnectRunSSE() {
   if (_runES) _runES.close();
   _runES = null;
+}
+
+/**
+ * Fluxo de uma descoberta. O barramento da descoberta publica um único tipo de evento,
+ * ``discovery``, com o resumo dela a cada mudança.
+ */
+export function connectDiscoverySSE(discoveryId, lastId, handlers, onLost) {
+  disconnectDiscoverySSE();
+  _discoveryES = connect(`/api/discoveries/${discoveryId}/events?last_id=${lastId}`, handlers, onLost);
+}
+
+export function disconnectDiscoverySSE() {
+  if (_discoveryES) _discoveryES.close();
+  _discoveryES = null;
 }

@@ -1,5 +1,6 @@
 /**
- * Topo fixo, igual em todas as telas: logo, navegação (Quadro, Repositórios e Conexões), o
+ * Topo fixo, igual em todas as telas: logo, navegação (Quadro, Repositórios, Conexões e
+ * Descobertas), o
  * sino com o número de tarefas esperando e o botão 'Nova tarefa'.
  */
 import * as attention from './attention.js';
@@ -10,6 +11,7 @@ const LINKS = [
   { hash: '#/', label: 'Quadro', match: (pattern) => pattern === '#/' },
   { hash: '#/repositorios', label: 'Repositórios', match: (pattern) => pattern.startsWith('#/repositorios') },
   { hash: '#/conexoes', label: 'Conexões', match: (pattern) => pattern.startsWith('#/conexoes') },
+  { hash: '#/descobertas', label: 'Descobertas', match: (pattern) => pattern.startsWith('#/descobertas') },
 ];
 
 const BELL_PATH = 'M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9M13.7 21a2 2 0 0 1-3.4 0';

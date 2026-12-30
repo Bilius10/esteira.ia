@@ -32,40 +32,40 @@ biblioteca, desenho de solução, prazo de desenvolvimento ou tamanho de time.
 ## A rubrica (6 pilares × 4 itens = 24)
 
 **Pilar 1 — Problema** (seção do PRD: *Problema*)
-- `1a` Qual é o problema que esta descoberta resolve? (texto)
-- `1b` Como esse problema é resolvido hoje? (texto)
-- `1c` Qual é o impacto de não resolver esse problema? (texto)
-- `1d` Com que frequência o problema acontece? (escolha)
+- `1a` qual é a dor (texto)
+- `1b` como se resolve hoje (texto)
+- `1c` o custo disso hoje (texto)
+- `1d` o que acontece se nada mudar (texto)
 
-**Pilar 2 — Usuário** (seção do PRD: *Usuário*)
-- `2a` Quem é o usuário principal afetado pelo problema? (texto)
-- `2b` Quantas pessoas vão usar o que for entregue? (numero)
-- `2c` Quais outros envolvidos dependem do resultado? (texto)
-- `2d` Qual é a familiaridade do usuário com a solução atual? (escolha)
+**Pilar 2 — Público-alvo** (seção do PRD: *Público-alvo*)
+- `2a` quem usa (texto)
+- `2b` com que frequência (escolha)
+- `2c` quem aprova mas não usa (texto)
+- `2d` quem está fora (texto)
 
-**Pilar 3 — Valor** (seção do PRD: *Valor*)
-- `3a` Que valor a entrega gera para o negócio? (texto)
-- `3b` Qual é o ganho esperado em números? (numero)
-- `3c` O que acontece se nada for feito? (texto)
-- `3d` Qual é a prioridade desta descoberta frente às outras? (escolha)
+**Pilar 3 — Dados de apoio** (seção do PRD: *Dados de apoio*)
+- `3a` que evidência existe (texto)
+- `3b` de onde veio (texto)
+- `3c` tamanho — quantos, quantas vezes (numero)
+- `3d` o que não se sabe (texto)
 
-**Pilar 4 — Escopo** (seção do PRD: *Escopo*)
-- `4a` O que está dentro do escopo desta entrega? (texto)
-- `4b` O que está explicitamente fora do escopo? (texto)
-- `4c` Qual é o menor recorte que já entrega valor? (texto)
-- `4d` Em quantas entregas o escopo será dividido? (numero)
+**Pilar 4 — Hipótese** (seção do PRD: *Hipótese*)
+- `4a` se X então Y (texto)
+- `4b` por que acreditamos (texto)
+- `4c` o que provaria o contrário (texto)
+- `4d` risco se estiver errada (texto)
 
-**Pilar 5 — Métrica** (seção do PRD: *Métrica de sucesso*)
-- `5a` Qual métrica mostra que o problema foi resolvido? (texto)
-- `5b` Qual é o valor atual dessa métrica? (numero)
-- `5c` Qual é a meta dessa métrica? (numero)
-- `5d` Até quando a meta precisa ser atingida? (data)
+**Pilar 5 — Solução** (seção do PRD: *Solução*)
+- `5a` o que o usuário passa a fazer (texto)
+- `5b` por onde ele entra (texto)
+- `5c` o que fica fora (texto)
+- `5d` como testar pequeno (texto)
 
-**Pilar 6 — Restrição de negócio** (seção do PRD: *Restrições de negócio*)
-- `6a` Qual é o prazo de negócio desta entrega? (data)
-- `6b` Que regra, norma ou contrato precisa ser respeitado? (texto)
-- `6c` Qual é o limite de custo desta entrega? (numero)
-- `6d` Que dependência externa pode travar a entrega? (texto)
+**Pilar 6 — Métricas** (seção do PRD: *Métricas*)
+- `6a` métrica principal (texto)
+- `6b` valor de hoje (numero)
+- `6c` meta (numero)
+- `6d` em quanto tempo (data)
 
 ## Regras obrigatórias
 - **Uma pergunta por item** da rubrica: cada pergunta carrega o `item` a que pertence.
@@ -90,11 +90,11 @@ Responda **somente** com um objeto JSON válido, sem comentários:
 {
   "prd": {
     "Problema": "<markdown da seção>",
-    "Usuário": "<markdown da seção>",
-    "Valor": "<markdown da seção>",
-    "Escopo": "<markdown da seção>",
-    "Métrica de sucesso": "<markdown da seção>",
-    "Restrições de negócio": "<markdown da seção>"
+    "Público-alvo": "<markdown da seção>",
+    "Dados de apoio": "<markdown da seção>",
+    "Hipótese": "<markdown da seção>",
+    "Solução": "<markdown da seção>",
+    "Métricas": "<markdown da seção>"
   },
   "scorecard": [
     { "item": "1a", "estado": "respondido|premissa|nao_se_aplica|aberto", "porque": "<motivo>" }

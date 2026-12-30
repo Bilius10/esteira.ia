@@ -478,6 +478,46 @@ def test_rubrica_tem_24_itens_em_6_pilares_de_4():
     assert {item["tipo"] for item in prd_rubric.ITEM_DEFS} <= set(PRD_TIPOS)
     assert prd_rubric.MIN_COVERAGE == 0.85 and prd_rubric.MIN_PER_PILLAR == 2
     assert prd_rubric.MAX_QUESTIONS_PER_ROUND == 8
+    # Os pilares e os itens são os da descoberta, na ordem definida para a fase 1.
+    assert [p["title"] for p in prd_rubric.PILLAR_DEFS] == [
+        "Problema", "Público-alvo", "Dados de apoio", "Hipótese", "Solução", "Métricas"]
+    assert [i["title"] for i in prd_rubric.ITEMS_BY_PILLAR["1"]] == [
+        "qual é a dor", "como se resolve hoje", "o custo disso hoje",
+        "o que acontece se nada mudar"]
+    assert [i["title"] for i in prd_rubric.ITEMS_BY_PILLAR["3"]] == [
+        "que evidência existe", "de onde veio", "tamanho — quantos, quantas vezes",
+        "o que não se sabe"]
+    assert [i["title"] for i in prd_rubric.ITEMS_BY_PILLAR["6"]] == [
+        "métrica principal", "valor de hoje", "meta", "em quanto tempo"]
+
+
+def _entries(fechados):
+    """Scorecard já validado: os itens de ``fechados`` em ``respondido``, o resto ``aberto``."""
+    closed = set(fechados)
+    return [{"item": item, "estado": "respondido" if item in closed else "aberto",
+             "porque": ""} for item in prd_rubric.ITEM_IDS]
+
+
+def test_corte_com_21_de_24_depende_do_pilar_mais_fraco():
+    """21/24 passa na cobertura (87,5% ≥ 85%): quem decide é o pilar mais fraco."""
+    # Pilar 3 em 1/4 e os outros cinco cheios: 21 fechados, mas o corte NÃO é atingido.
+    fraco = ["3a"] + [item for item in prd_rubric.ITEM_IDS if not item.startswith("3")]
+    entries = _entries(fraco)
+    assert len(fraco) == 21
+    assert prd_rubric.coverage(entries) == 21 / 24 >= prd_rubric.MIN_COVERAGE
+    assert prd_rubric.pillar_scores(entries)["3"] == 1
+    assert prd_rubric.is_ready(entries) is False
+    assert [p["pilar"] for p in prd_rubric.weak_pillars(entries)] == ["3"]
+
+    # Os MESMOS 21/24, espalhados de outro jeito: o pilar mais fraco fica em 2/4 e libera.
+    espalhado = (["1a", "1b"] + [f"{p}{letra}" for p in "2345" for letra in "abcd"]
+                 + ["6a", "6b", "6c"])
+    entries = _entries(espalhado)
+    assert len(espalhado) == 21
+    assert prd_rubric.coverage(entries) == 21 / 24
+    assert min(prd_rubric.pillar_scores(entries).values()) == prd_rubric.MIN_PER_PILLAR
+    assert prd_rubric.is_ready(entries) is True
+    assert prd_rubric.weak_pillars(entries) == []
 
 
 # ── a rodada 1 e a chamada ao modelo ──
@@ -568,17 +608,17 @@ def test_nao_sei_deixa_aberto_e_decida_por_mim_vira_premissa(client, agents):
 
 
 def test_item_de_numero_ou_data_so_fecha_com_valor_que_converte(client, agents):
-    perguntas = [_question("2b"), _question("5d"), _question("5b")]   # numero, data, numero
+    perguntas = [_question("6b"), _question("6d"), _question("6c")]   # numero, data, numero
     agents.sequence("product",
                     _payload(perguntas=perguntas),
-                    _payload(respondidos=["2b", "5d", "5b"]))
+                    _payload(respondidos=["6b", "6d", "6c"]))
     discovery_id = _started(client)["id"]
 
     body = _answer(client, discovery_id, 1,
                    "umas trezentas", "semana que vem", "1200,50").json()
     itens = {e["item"]: e["estado"] for e in body["round"]["scorecard"]["itens"]}
-    assert itens["2b"] == "aberto" and itens["5d"] == "aberto"
-    assert itens["5b"] == "respondido"        # 1200,50 converte (vírgula decimal)
+    assert itens["6b"] == "aberto" and itens["6d"] == "aberto"
+    assert itens["6c"] == "respondido"        # 1200,50 converte (vírgula decimal)
     assert body["round"]["scorecard"]["fechados"] == 1
 
 
@@ -649,6 +689,66 @@ def test_prd_no_corte_avanca_para_a_fase_do_arquiteto(client):
     assert approved.status_code == 200
     assert approved.json()["doc"]["approved_at"]
     assert approved.json()["discovery"]["status"] == "adr_entrevista"
+    assert "## Perguntas em aberto" not in database.get_discovery_doc(
+        discovery_id, "prd")["markdown"]
+
+
+def _fecha_em(client, agents, fechados):
+    """Leva a descoberta a ``prd_revisao`` com exatamente ``fechados`` itens fechados.
+
+    A rodada 1 pergunta um item de texto (``1a``); na rodada seguinte o agente fecha esse
+    item com a resposta da pessoa, assume os demais de ``fechados`` como premissa
+    justificada e não pergunta mais nada — sem pergunta nova, a entrevista é encerrada.
+    """
+    assert "1a" in fechados
+    agents.sequence("product",
+                    _payload(perguntas=[_question("1a")]),
+                    _payload(respondidos=["1a"],
+                             premissas=[item for item in fechados if item != "1a"]))
+    discovery_id = _started(client)["id"]
+    body = _answer(client, discovery_id, 1, "a dor é o checkout que trava no cartão").json()
+    assert body["discovery"]["status"] == "prd_revisao"
+    assert body["round"]["scorecard"]["fechados"] == len(fechados)
+    return discovery_id, body
+
+
+def test_21_de_24_com_um_pilar_em_1_de_4_nao_libera_a_fase_do_arquiteto(client, agents):
+    """A cobertura passa (21/24) e mesmo assim o pilar em 1/4 segura a aprovação."""
+    fechados = ["3a"] + [item for item in prd_rubric.ITEM_IDS if not item.startswith("3")]
+    discovery_id, body = _fecha_em(client, agents, fechados)
+
+    assert body["discovery"]["prd_coverage"] == round(21 / 24, 4)
+    assert body["discovery"]["prd_coverage"] >= prd_rubric.MIN_COVERAGE
+    assert body["discovery"]["prd_pillars"]["3"] == 1
+    assert body["discovery"]["prd_ready"] is False
+
+    recusa = client.put(f"/api/discoveries/{discovery_id}/docs/prd",
+                        json={"content": "# PRD", "approve": True})
+    assert recusa.status_code == 409
+    detail = recusa.json()["detail"]
+    # O 409 mostra que a cobertura está acima do mínimo e nomeia o pilar que trava.
+    assert f"{round(21 / 24 * 100)}% de cobertura" in detail
+    assert "Dados de apoio (1/4)" in detail and "force" in detail
+    assert database.get_discovery(discovery_id)["status"] == "prd_revisao"
+    assert discoveries.DISCOVERIES[discovery_id].record.status.value == "prd_revisao"
+
+
+def test_21_de_24_com_todos_os_pilares_em_2_ou_mais_libera_a_fase_do_arquiteto(client, agents):
+    """Os mesmos 21/24, agora sem nenhum pilar abaixo de 2/4: a aprovação passa."""
+    fechados = (["1a", "1b"] + [f"{p}{letra}" for p in "2345" for letra in "abcd"]
+                + ["6a", "6b", "6c"])
+    discovery_id, body = _fecha_em(client, agents, fechados)
+
+    assert body["discovery"]["prd_coverage"] == round(21 / 24, 4)
+    assert min(body["discovery"]["prd_pillars"].values()) == prd_rubric.MIN_PER_PILLAR
+    assert body["discovery"]["prd_ready"] is True
+
+    aprovado = client.put(f"/api/discoveries/{discovery_id}/docs/prd",
+                          json={"content": "# PRD", "approve": True})
+    assert aprovado.status_code == 200
+    assert aprovado.json()["doc"]["approved_at"]
+    assert aprovado.json()["discovery"]["status"] == "adr_entrevista"
+    # Sem `force`: nada de seção de lacunas no documento aprovado.
     assert "## Perguntas em aberto" not in database.get_discovery_doc(
         discovery_id, "prd")["markdown"]
 

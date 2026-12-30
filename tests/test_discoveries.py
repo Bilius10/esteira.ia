@@ -189,6 +189,30 @@ def test_start_sem_conexao_responde_409(client):
     assert database.get_discovery(created["id"])["status"] == "rascunho"
 
 
+def test_segundo_start_responde_409_sem_deixar_estrago(client):
+    """Duplo clique: o 409 vem antes de qualquer escrita, sem rodada extra nem start novo."""
+    discovery = _started(client)
+    discovery_id = discovery["id"]
+    started_at, wait_since = discovery["started_at"], discovery["wait_since"]
+
+    response = client.post(f"/api/discoveries/{discovery_id}/start")
+    assert response.status_code == 409 and response.json()["detail"]
+
+    row = database.get_discovery(discovery_id)
+    assert row["status"] == "prd_entrevista"
+    assert row["started_at"] == started_at and row["wait_since"] == wait_since
+    # Nenhuma rodada nasceu: a rodada 1 continua sendo a atual, no banco e na memória.
+    assert [r["n"] for r in database.list_discovery_rounds(discovery_id)] == [1]
+    ctx = discoveries.DISCOVERIES[discovery_id]
+    assert [r.n for r in ctx.rounds] == [1]
+    current = ctx.current_round()
+    assert current is not None and current.n == 1
+
+    # E quem estava respondendo a rodada 1 continua conseguindo responder.
+    assert _answer(client, discovery_id, 1, "resposta").status_code == 200
+    assert database.get_discovery(discovery_id)["status"] == "prd_revisao"
+
+
 def test_editar_descoberta_ja_iniciada_responde_409(client):
     discovery_id = _started(client)["id"]
     response = client.put(f"/api/discoveries/{discovery_id}", json=_body(title="Outro"))

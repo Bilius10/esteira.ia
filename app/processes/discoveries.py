@@ -313,11 +313,12 @@ def update(ctx: DiscoveryContext, body: DiscoveryRequest) -> DiscoveryContext:
 
 
 # ─────────────────────── máquina de estados ───────────────────────
-def _transition(ctx: DiscoveryContext, new_status: DiscoveryStatus, wait: bool = False) -> None:
-    """Muda o status da descoberta, validando a transição em ``TRANSITIONS`` (409).
+def _check_transition(ctx: DiscoveryContext, new_status: DiscoveryStatus) -> None:
+    """Confere em ``TRANSITIONS`` se a descoberta pode passar para ``new_status`` (409).
 
-    Com ``wait``, grava a hora em que a espera por uma pessoa começou (``wait_since``);
-    senão, limpa a espera. Grava no banco e emite o estado novo.
+    Fica separada de ``_transition`` para a precondição poder ser validada ANTES de qualquer
+    escrita, como ``lifecycle._ensure_startable`` faz com as runs: um pedido repetido responde
+    409 sem deixar nada gravado pela metade.
     """
     current = ctx.record.status
     if new_status.value not in TRANSITIONS.get(current.value, ()):
@@ -326,6 +327,15 @@ def _transition(ctx: DiscoveryContext, new_status: DiscoveryStatus, wait: bool =
             f"esta descoberta está em '{current.value}' e não pode passar "
             f"para '{new_status.value}'",
         )
+
+
+def _transition(ctx: DiscoveryContext, new_status: DiscoveryStatus, wait: bool = False) -> None:
+    """Muda o status da descoberta, validando a transição em ``TRANSITIONS`` (409).
+
+    Com ``wait``, grava a hora em que a espera por uma pessoa começou (``wait_since``);
+    senão, limpa a espera. Grava no banco e emite o estado novo.
+    """
+    _check_transition(ctx, new_status)
     now = time.time()
     wait_since = now if wait else None
     ctx.record.status = new_status
@@ -353,8 +363,13 @@ def start(ctx: DiscoveryContext) -> DiscoveryContext:
 
     Exige uma conexão de LLM que exista (409), grava ``started_at`` e marca a espera pela
     pessoa que vai responder a rodada.
+
+    A precondição de estado é conferida ANTES de qualquer escrita: um segundo start (duplo
+    clique ou retry do cliente) responde 409 sem reescrever ``started_at`` e sem abrir uma
+    rodada extra, que passaria a ser a "rodada atual" e impediria a resposta da rodada aberta.
     """
     record = ctx.record
+    _check_transition(ctx, DiscoveryStatus.PRD_ENTREVISTA)
     if not record.connection_id:
         raise DiscoveryError(409, _NO_CONNECTION)
     if database.get_connection(record.connection_id) is None:

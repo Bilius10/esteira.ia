@@ -325,6 +325,12 @@ class AgentRequest:
     anexadas pelo usuário, já copiadas para o workspace. A lista vem dos anexos da tarefa,
     nunca de uma varredura do repositório clonado. Só os provedores que anexam imagem ao
     pedido (ex.: ``codex_cli``) a usam; os demais a ignoram.
+
+    ``no_tools`` pede uma chamada SEM nenhuma ferramenta de leitura — nem Read/Grep/Glob, nem
+    comandos de shell — e sem o trecho de acesso ao repositório no system prompt. É o que o
+    agente de Produto da descoberta usa: ele só faz perguntas e não lê o repositório. Com
+    ``no_tools``, ``workspace`` pode ser ``None``. Não é segredo: entra na comparação e no
+    repr.
     """
 
     model: str
@@ -346,6 +352,7 @@ class AgentRequest:
         default=None, compare=False, repr=False)
     images: tuple[Path, ...] = field(default=(), compare=False, repr=False)
     resume_session: Optional[str] = field(default=None, compare=False, repr=False)
+    no_tools: bool = False
 
 
 # ──────────────────────────── conexões ────────────────────────────
@@ -443,7 +450,10 @@ class Provider(ABC):
           tokens das tentativas que falharam vão no resultado ou no erro final;
         * os provedores que fazem várias chamadas ao modelo informam cada uma em
           ``request.on_usage`` e aguardam ``request.before_call`` antes de cada uma; o total
-          do resultado (ou do erro) continua trazendo todos os tokens.
+          do resultado (ou do erro) continua trazendo todos os tokens;
+        * todo provedor respeita ``request.no_tools``: com ele a chamada roda sem nenhuma
+          ferramenta de leitura e sem o trecho de acesso ao repositório no system prompt, e
+          ``request.workspace`` pode ser ``None``.
         """
 
     async def test_connection(self, config: ConnectionConfig) -> ConnectionTestResult:

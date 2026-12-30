@@ -10,6 +10,7 @@ O registro em memória é próprio deste módulo: ``tests/conftest.py`` não o c
 fixture ``autouse`` daqui é quem esvazia ``DISCOVERIES`` antes e depois de cada teste.
 """
 import logging
+import re
 import uuid
 
 import pytest
@@ -19,8 +20,10 @@ import app.config as app_config
 from app import database
 from app.main import app
 from app.pipeline.engine import RUNS
-from app.processes import discoveries
-from tests.conftest import default_connection
+from app.processes import discoveries, prd_rubric
+from tests.conftest import (
+    ViaRunAgent, default_connection, product_answer, product_question,
+)
 
 
 @pytest.fixture
@@ -291,7 +294,8 @@ def test_kind_invalido_e_404_e_doc_fora_da_fase_e_409(client):
 
     response = client.put(f"/api/discoveries/{discovery_id}/docs/adr", json={"content": "x"})
     assert response.status_code == 409 and response.json()["detail"]
-    assert database.list_discovery_docs(discovery_id) == []
+    # O único documento gravado é o PRD que o agente de Produto gerou na rodada 1.
+    assert [d["kind"] for d in database.list_discovery_docs(discovery_id)] == ["prd"]
 
 
 # ── anexos ──
@@ -396,3 +400,440 @@ def test_descoberta_nao_entra_no_quadro_nem_ocupa_vaga(client):
     assert client.get("/api/health").json()["active_runs"] == 0
     assert client.get("/api/runs/summary").json()["awaiting"] == 0
     assert client.get(f"/api/runs/{discovery_id}").status_code == 404
+
+
+# ──────────────── fase 1: agente de Produto, rubrica e cálculo ────────────────
+# Nada aqui confia no que o modelo responde: o dublê manda scorecard e perguntas, e cada
+# teste confere o que o SERVIDOR calculou a partir das respostas gravadas no banco.
+PRD_TIPOS = ("texto", "numero", "data", "escolha")
+
+
+def _question(item, texto="", **over):
+    """Pergunta do agente para um item da rubrica, já com o tipo (e as opções) dele."""
+    question = dict(product_question(item, texto))
+    question.update(over)
+    return question
+
+
+def _payload(perguntas=(), respondidos=(), premissas=()):
+    """Resposta do agente de Produto: o PRD, os 24 registros do scorecard e as perguntas."""
+    estados = {item: "respondido" for item in respondidos}
+    estados.update({item: "premissa" for item in premissas})
+    scorecard = [{"item": item, "estado": estados.get(item, "aberto"),
+                  "porque": "" if estados.get(item) == "respondido" else "motivo de teste"}
+                 for item in prd_rubric.ITEM_IDS]
+    return {
+        "prd": {p["section"]: f"Conteúdo de {p['section']}." for p in prd_rubric.PILLAR_DEFS},
+        "scorecard": scorecard,
+        "perguntas": [dict(q) for q in perguntas],
+    }
+
+
+def _valor(question):
+    """Uma resposta que o tipo da pergunta aceita (o servidor só fecha o que converte)."""
+    tipo = question["tipo"]
+    if tipo == "numero":
+        return "42"
+    if tipo == "data":
+        return "2026-12-31"
+    if tipo == "escolha":
+        return (question["opcoes"] or ["A"])[0]
+    return f"resposta do item {question['item']}"
+
+
+def _round(client, discovery_id, n=None):
+    """A rodada ``n`` (ou a atual) como a API a devolve."""
+    detail = client.get(f"/api/discoveries/{discovery_id}").json()
+    n = detail["current_round"] if n is None else n
+    return next(r for r in detail["rounds"] if r["n"] == n)
+
+
+# ── a base cognitiva do 5º agente ──
+def test_base_do_agente_de_produto_existe_e_nao_cita_ferramenta_nenhuma():
+    """O agente de Produto não lê o repositório: a base dele não pode citar ferramenta."""
+    text = (app_config.AGENTS_DIR / "product" / "CLAUDE.md").read_text(encoding="utf-8")
+    assert text.startswith("# Base Cognitiva — Agent 5: Product")
+    # É por este trecho que o provedor (e o dublê dos testes) acham o agente.
+    assert "você é o **product**" in text.lower()
+    assert not re.search(r"\b(Read|Grep|Glob)\b", text)
+    lower = text.lower()
+    for forbidden in ("ler arquivo", "leitura de arquivo", "buscar conteúdo",
+                      "buscar arquivos", "ferramentas de leitura"):
+        assert forbidden not in lower, forbidden
+    assert "nenhuma ferramenta" in lower
+    assert "não** lê o repositório" in text or "não lê o repositório" in text
+
+
+# ── a rubrica ──
+def test_rubrica_tem_24_itens_em_6_pilares_de_4():
+    assert prd_rubric.TOTAL_ITEMS == len(prd_rubric.ITEM_DEFS) == 24
+    assert len(prd_rubric.PILLAR_DEFS) == 6
+    assert prd_rubric.ITEM_IDS == [f"{p}{letra}" for p in "123456" for letra in "abcd"]
+    assert prd_rubric.ITEM_IDS[0] == "1a" and prd_rubric.ITEM_IDS[-1] == "6d"
+    for pillar in prd_rubric.PILLAR_DEFS:
+        itens = prd_rubric.ITEMS_BY_PILLAR[pillar["id"]]
+        assert len(itens) == prd_rubric.ITEMS_PER_PILLAR == 4
+        assert all(item["title"].strip() and item["pillar"] == pillar["id"] for item in itens)
+        assert pillar["title"].strip() and pillar["section"].strip()
+    assert {item["tipo"] for item in prd_rubric.ITEM_DEFS} <= set(PRD_TIPOS)
+    assert prd_rubric.MIN_COVERAGE == 0.85 and prd_rubric.MIN_PER_PILLAR == 2
+    assert prd_rubric.MAX_QUESTIONS_PER_ROUND == 8
+    # Os pilares e os itens são os da descoberta, na ordem definida para a fase 1.
+    assert [p["title"] for p in prd_rubric.PILLAR_DEFS] == [
+        "Problema", "Público-alvo", "Dados de apoio", "Hipótese", "Solução", "Métricas"]
+    assert [i["title"] for i in prd_rubric.ITEMS_BY_PILLAR["1"]] == [
+        "qual é a dor", "como se resolve hoje", "o custo disso hoje",
+        "o que acontece se nada mudar"]
+    assert [i["title"] for i in prd_rubric.ITEMS_BY_PILLAR["3"]] == [
+        "que evidência existe", "de onde veio", "tamanho — quantos, quantas vezes",
+        "o que não se sabe"]
+    assert [i["title"] for i in prd_rubric.ITEMS_BY_PILLAR["6"]] == [
+        "métrica principal", "valor de hoje", "meta", "em quanto tempo"]
+
+
+def _entries(fechados):
+    """Scorecard já validado: os itens de ``fechados`` em ``respondido``, o resto ``aberto``."""
+    closed = set(fechados)
+    return [{"item": item, "estado": "respondido" if item in closed else "aberto",
+             "porque": ""} for item in prd_rubric.ITEM_IDS]
+
+
+def test_corte_com_21_de_24_depende_do_pilar_mais_fraco():
+    """21/24 passa na cobertura (87,5% ≥ 85%): quem decide é o pilar mais fraco."""
+    # Pilar 3 em 1/4 e os outros cinco cheios: 21 fechados, mas o corte NÃO é atingido.
+    fraco = ["3a"] + [item for item in prd_rubric.ITEM_IDS if not item.startswith("3")]
+    entries = _entries(fraco)
+    assert len(fraco) == 21
+    assert prd_rubric.coverage(entries) == 21 / 24 >= prd_rubric.MIN_COVERAGE
+    assert prd_rubric.pillar_scores(entries)["3"] == 1
+    assert prd_rubric.is_ready(entries) is False
+    assert [p["pilar"] for p in prd_rubric.weak_pillars(entries)] == ["3"]
+
+    # Os MESMOS 21/24, espalhados de outro jeito: o pilar mais fraco fica em 2/4 e libera.
+    espalhado = (["1a", "1b"] + [f"{p}{letra}" for p in "2345" for letra in "abcd"]
+                 + ["6a", "6b", "6c"])
+    entries = _entries(espalhado)
+    assert len(espalhado) == 21
+    assert prd_rubric.coverage(entries) == 21 / 24
+    assert min(prd_rubric.pillar_scores(entries).values()) == prd_rubric.MIN_PER_PILLAR
+    assert prd_rubric.is_ready(entries) is True
+    assert prd_rubric.weak_pillars(entries) == []
+
+
+# ── a rodada 1 e a chamada ao modelo ──
+def test_start_traz_a_rodada_1_com_perguntas_ligadas_a_itens(client, agents):
+    discovery = _started(client)
+    discovery_id = discovery["id"]
+    # Uma única chamada ao modelo na rodada.
+    assert agents.names() == ["product"]
+
+    round_ = _round(client, discovery_id, 1)
+    assert round_["questions"]
+    for question in round_["questions"]:
+        assert question["item"] in prd_rubric.ITEM_IDS
+        assert question["texto"] and question["tipo"] in PRD_TIPOS
+        if question["tipo"] == "escolha":
+            assert question["opcoes"]
+
+    # O vínculo pergunta↔item fica GRAVADO no banco, dentro de questions_json.
+    stored = database.get_discovery_round(discovery_id, 1)
+    assert [q["item"] for q in stored["questions"]] == [q["item"] for q in round_["questions"]]
+    assert [q["texto"] for q in stored["questions"]] == [q["texto"] for q in round_["questions"]]
+    # O PRD da rodada já nasce gravado (sem aprovação) e a cobertura vem do servidor.
+    assert [d["kind"] for d in database.list_discovery_docs(discovery_id)] == ["prd"]
+    assert discovery["prd_coverage"] == 0.0 and discovery["prd_ready"] is False
+    assert discovery["prd_blocked"] is False
+    assert set(discovery["prd_pillars"]) == {"1", "2", "3", "4", "5", "6"}
+
+
+def test_uma_chamada_por_rodada_com_qa_estruturado_e_o_prd_atual(client, agents):
+    discovery_id = _started(client)["id"]
+    first = agents.prompts("product")[-1]
+    assert "## A ideia" in first and "Checkout novo" in first
+    assert "## PRD atual" in first and "(ainda não existe)" in first
+    assert "## Perguntas e respostas das rodadas anteriores" in first
+    assert "## Rubrica e estado atual" in first
+    assert all(item in first for item in prd_rubric.ITEM_IDS)
+
+    questions = _round(client, discovery_id, 1)["questions"]
+    resposta = _valor(questions[0])
+    assert _answer(client, discovery_id, 1, resposta).status_code == 200
+    # Uma chamada ao modelo por rodada: a do start e a desta resposta.
+    assert agents.names() == ["product", "product"]
+
+    second = agents.prompts("product")[-1]
+    assert (f"- item {questions[0]['item']} (tipo {questions[0]['tipo']}) — pergunta: "
+            f"{questions[0]['texto']}") in second
+    assert f"resposta: {resposta}" in second
+    # O histórico é Q&A estruturado e o PRD da rodada anterior entra como documento.
+    assert "(ainda não existe)" not in second
+
+
+def test_agente_de_produto_roda_sem_ferramentas_e_sem_workspace(client):
+    _started(client)
+    request = ViaRunAgent.requests[-1]
+    assert request.no_tools is True
+    assert request.workspace is None
+    assert "você é o **product**" in request.system_prompt.lower()
+
+
+# ── a porcentagem é só do servidor ──
+def test_scorecard_inflado_pelo_modelo_nao_sobe_a_porcentagem(client, agents):
+    inflado = _payload(perguntas=[_question("1a")], respondidos=prd_rubric.ITEM_IDS)
+    inflado["porcentagem"] = 100          # campos extras: o contrato nem os conhece
+    inflado["prd_coverage"] = 1.0
+    agents.answers["product"] = lambda prompt: inflado
+
+    discovery = _started(client)
+    assert discovery["prd_coverage"] == 0.0 and discovery["prd_ready"] is False
+    scorecard = database.get_discovery_round(discovery["id"], 1)["scorecard"]
+    assert scorecard["porcentagem"] == 0.0 and scorecard["fechados"] == 0
+    assert {e["estado"] for e in scorecard["itens"]} == {"aberto"}
+    assert len(scorecard["itens"]) == 24
+    assert "porcentagem" not in {k for e in scorecard["itens"] for k in e}
+
+
+def test_nao_sei_deixa_aberto_e_decida_por_mim_vira_premissa(client, agents):
+    agents.sequence("product",
+                    _payload(perguntas=[_question("1a"), _question("1b")]),
+                    _payload(respondidos=["1a", "1b"]))
+    discovery_id = _started(client)["id"]
+
+    body = _answer(client, discovery_id, 1, "Não sei", "Decida por mim").json()
+    itens = {e["item"]: e for e in body["round"]["scorecard"]["itens"]}
+    assert itens["1a"]["estado"] == "aberto" and itens["1a"]["porque"] == ""
+    assert itens["1b"]["estado"] == "premissa" and itens["1b"]["porque"]
+    assert body["round"]["scorecard"]["fechados"] == 1
+    assert body["round"]["scorecard"]["porcentagem"] == round(1 / 24, 4)
+
+
+def test_item_de_numero_ou_data_so_fecha_com_valor_que_converte(client, agents):
+    perguntas = [_question("6b"), _question("6d"), _question("6c")]   # numero, data, numero
+    agents.sequence("product",
+                    _payload(perguntas=perguntas),
+                    _payload(respondidos=["6b", "6d", "6c"]))
+    discovery_id = _started(client)["id"]
+
+    body = _answer(client, discovery_id, 1,
+                   "umas trezentas", "semana que vem", "1200,50").json()
+    itens = {e["item"]: e["estado"] for e in body["round"]["scorecard"]["itens"]}
+    assert itens["6b"] == "aberto" and itens["6d"] == "aberto"
+    assert itens["6c"] == "respondido"        # 1200,50 converte (vírgula decimal)
+    assert body["round"]["scorecard"]["fechados"] == 1
+
+
+def test_item_reperguntado_volta_a_aberto_e_a_porcentagem_desce(client, agents):
+    agents.sequence(
+        "product",
+        _payload(perguntas=[_question("1a"), _question("1b"), _question("1c")]),
+        _payload(perguntas=[_question("2a")], respondidos=["1a", "1b", "1c"]),
+        _payload(perguntas=[_question("1a"), _question("1b")],
+                 respondidos=["1a", "1b", "1c", "2a"]),
+    )
+    discovery_id = _started(client)["id"]
+
+    first = _answer(client, discovery_id, 1, "p1", "p2", "p3").json()
+    assert first["discovery"]["status"] == "prd_entrevista"
+    assert first["discovery"]["current_round"] == 2
+    assert first["round"]["scorecard"]["porcentagem"] == round(3 / 24, 4)
+
+    second = _answer(client, discovery_id, 2, "p4").json()
+    itens = {e["item"]: e["estado"] for e in second["round"]["scorecard"]["itens"]}
+    assert itens["1a"] == "aberto" and itens["1b"] == "aberto"
+    assert itens["1c"] == "respondido" and itens["2a"] == "respondido"
+    assert second["round"]["scorecard"]["porcentagem"] == round(2 / 24, 4)
+    assert (second["round"]["scorecard"]["porcentagem"]
+            < first["round"]["scorecard"]["porcentagem"])
+
+
+# ── o corte da fase 2 ──
+def test_abaixo_do_corte_aprovar_o_prd_e_409_e_force_libera_com_as_lacunas(client, agents):
+    agents.sequence("product",
+                    _payload(perguntas=[_question("1a")]),
+                    _payload(respondidos=["1a"]))
+    discovery_id = _started(client)["id"]
+    _answer(client, discovery_id, 1, "o checkout trava no cartão")
+    assert database.get_discovery(discovery_id)["status"] == "prd_revisao"
+
+    recusa = client.put(f"/api/discoveries/{discovery_id}/docs/prd",
+                        json={"content": "# PRD", "approve": True})
+    assert recusa.status_code == 409
+    detail = recusa.json()["detail"]
+    assert "corte" in detail and "force" in detail
+    # A descoberta não passou para a fase do Arquiteto.
+    assert database.get_discovery(discovery_id)["status"] == "prd_revisao"
+    assert discoveries.DISCOVERIES[discovery_id].record.status.value == "prd_revisao"
+
+    liberado = client.put(f"/api/discoveries/{discovery_id}/docs/prd",
+                          json={"content": "# PRD", "approve": True, "force": True})
+    assert liberado.status_code == 200
+    assert liberado.json()["discovery"]["status"] == "adr_entrevista"
+    markdown = database.get_discovery_doc(discovery_id, "prd")["markdown"]
+    assert "## Perguntas em aberto" in markdown
+    assert "- 1b —" in markdown and "- 6d —" in markdown
+    assert "- 1a —" not in markdown          # 1a foi respondido: não é lacuna
+
+
+def test_prd_no_corte_avanca_para_a_fase_do_arquiteto(client):
+    discovery_id = _started(client)["id"]
+    questions = _round(client, discovery_id, 1)["questions"]
+    body = _answer(client, discovery_id, 1, *[_valor(q) for q in questions]).json()
+
+    assert body["discovery"]["status"] == "prd_revisao"
+    assert body["discovery"]["prd_ready"] is True
+    assert body["discovery"]["prd_coverage"] >= prd_rubric.MIN_COVERAGE
+    assert min(body["discovery"]["prd_pillars"].values()) >= prd_rubric.MIN_PER_PILLAR
+
+    approved = client.put(f"/api/discoveries/{discovery_id}/docs/prd",
+                          json={"content": "# PRD final", "approve": True})
+    assert approved.status_code == 200
+    assert approved.json()["doc"]["approved_at"]
+    assert approved.json()["discovery"]["status"] == "adr_entrevista"
+    assert "## Perguntas em aberto" not in database.get_discovery_doc(
+        discovery_id, "prd")["markdown"]
+
+
+def _fecha_em(client, agents, fechados):
+    """Leva a descoberta a ``prd_revisao`` com exatamente ``fechados`` itens fechados.
+
+    A rodada 1 pergunta um item de texto (``1a``); na rodada seguinte o agente fecha esse
+    item com a resposta da pessoa, assume os demais de ``fechados`` como premissa
+    justificada e não pergunta mais nada — sem pergunta nova, a entrevista é encerrada.
+    """
+    assert "1a" in fechados
+    agents.sequence("product",
+                    _payload(perguntas=[_question("1a")]),
+                    _payload(respondidos=["1a"],
+                             premissas=[item for item in fechados if item != "1a"]))
+    discovery_id = _started(client)["id"]
+    body = _answer(client, discovery_id, 1, "a dor é o checkout que trava no cartão").json()
+    assert body["discovery"]["status"] == "prd_revisao"
+    assert body["round"]["scorecard"]["fechados"] == len(fechados)
+    return discovery_id, body
+
+
+def test_21_de_24_com_um_pilar_em_1_de_4_nao_libera_a_fase_do_arquiteto(client, agents):
+    """A cobertura passa (21/24) e mesmo assim o pilar em 1/4 segura a aprovação."""
+    fechados = ["3a"] + [item for item in prd_rubric.ITEM_IDS if not item.startswith("3")]
+    discovery_id, body = _fecha_em(client, agents, fechados)
+
+    assert body["discovery"]["prd_coverage"] == round(21 / 24, 4)
+    assert body["discovery"]["prd_coverage"] >= prd_rubric.MIN_COVERAGE
+    assert body["discovery"]["prd_pillars"]["3"] == 1
+    assert body["discovery"]["prd_ready"] is False
+
+    recusa = client.put(f"/api/discoveries/{discovery_id}/docs/prd",
+                        json={"content": "# PRD", "approve": True})
+    assert recusa.status_code == 409
+    detail = recusa.json()["detail"]
+    # O 409 mostra que a cobertura está acima do mínimo e nomeia o pilar que trava.
+    assert f"{round(21 / 24 * 100)}% de cobertura" in detail
+    assert "Dados de apoio (1/4)" in detail and "force" in detail
+    assert database.get_discovery(discovery_id)["status"] == "prd_revisao"
+    assert discoveries.DISCOVERIES[discovery_id].record.status.value == "prd_revisao"
+
+
+def test_21_de_24_com_todos_os_pilares_em_2_ou_mais_libera_a_fase_do_arquiteto(client, agents):
+    """Os mesmos 21/24, agora sem nenhum pilar abaixo de 2/4: a aprovação passa."""
+    fechados = (["1a", "1b"] + [f"{p}{letra}" for p in "2345" for letra in "abcd"]
+                + ["6a", "6b", "6c"])
+    discovery_id, body = _fecha_em(client, agents, fechados)
+
+    assert body["discovery"]["prd_coverage"] == round(21 / 24, 4)
+    assert min(body["discovery"]["prd_pillars"].values()) == prd_rubric.MIN_PER_PILLAR
+    assert body["discovery"]["prd_ready"] is True
+
+    aprovado = client.put(f"/api/discoveries/{discovery_id}/docs/prd",
+                          json={"content": "# PRD", "approve": True})
+    assert aprovado.status_code == 200
+    assert aprovado.json()["doc"]["approved_at"]
+    assert aprovado.json()["discovery"]["status"] == "adr_entrevista"
+    # Sem `force`: nada de seção de lacunas no documento aprovado.
+    assert "## Perguntas em aberto" not in database.get_discovery_doc(
+        discovery_id, "prd")["markdown"]
+
+
+# ── trava, teto de tokens e falha do modelo ──
+def test_duas_rodadas_sem_a_porcentagem_subir_encerram_a_entrevista(client, agents):
+    # O agente insiste no mesmo item e nunca fecha nada: a porcentagem não sai do lugar.
+    agents.answers["product"] = lambda prompt: _payload(perguntas=[_question("1a")])
+    discovery_id = _started(client)["id"]
+
+    first = _answer(client, discovery_id, 1, "sei lá").json()
+    assert first["discovery"]["status"] == "prd_entrevista"
+    assert first["discovery"]["prd_blocked"] is False
+    assert first["round"]["scorecard"]["travada"] is False
+
+    second = _answer(client, discovery_id, 2, "sei lá de novo").json()
+    assert second["discovery"]["status"] == "prd_revisao"
+    assert second["discovery"]["prd_blocked"] is True
+    assert second["round"]["scorecard"]["travada"] is True
+    abertos = second["round"]["scorecard"]["abertos"]
+    assert {a["item"] for a in abertos} == set(prd_rubric.ITEM_IDS)
+    assert any(a["ultima_pergunta"] for a in abertos)
+    # Uma chamada por rodada: o start e as duas respostas.
+    assert agents.names().count("product") == 3
+
+
+def test_teto_de_tokens_encerra_a_entrevista_sem_chamar_o_modelo(client, agents):
+    discovery = _started(client, token_budget=10)
+    discovery_id = discovery["id"]
+    assert discovery["tokens"] > 0            # o start já gastou mais que o teto
+    chamadas = len(agents.prompts("product"))
+
+    body = _answer(client, discovery_id, 1, "resposta").json()
+    assert len(agents.prompts("product")) == chamadas      # nenhuma chamada nova
+    assert body["discovery"]["status"] == "prd_revisao"
+    assert body["discovery"]["prd_blocked"] is True
+    assert body["round"]["scorecard"]["travada"] is True
+    assert body["round"]["scorecard"]["abertos"]
+
+
+def test_resposta_fora_do_formato_vira_erro_em_portugues_sem_fechar_a_rodada(client, agents):
+    discovery_id = _started(client)["id"]
+    antes = len(agents.prompts("product"))
+    agents.answers["product"] = lambda prompt: "isto não é json nenhum"
+
+    response = _answer(client, discovery_id, 1, "resposta")
+    assert response.status_code == 502
+    assert "formato" in response.json()["detail"].lower()
+    # A chamada original mais as duas correções de formato.
+    assert len(agents.prompts("product")) - antes == 3
+    assert "Correção de formato" in agents.prompts("product")[-1]
+
+    # A rodada continua aberta: dá para responder de novo.
+    stored = database.get_discovery_round(discovery_id, 1)
+    assert stored["answered_at"] is None and stored["answers"] == []
+    ctx = discoveries.DISCOVERIES[discovery_id]
+    assert ctx.current_round().n == 1
+    assert ctx.record.status.value == "prd_entrevista"
+
+    agents.answers["product"] = product_answer
+    assert _answer(client, discovery_id, 1, "agora vai").status_code == 200
+    assert database.get_discovery_round(discovery_id, 1)["answers"] == ["agora vai"]
+
+
+def test_rodada_so_aceita_uma_resposta_e_n_inexistente_e_404(client, agents):
+    agents.answers["product"] = lambda prompt: _payload(perguntas=[_question("1a")])
+    discovery_id = _started(client)["id"]
+
+    assert _answer(client, discovery_id, 1, "primeira").status_code == 200
+    # A rodada 2 abriu: a 1 não aceita resposta nova e um ``n`` inexistente continua 404.
+    assert _answer(client, discovery_id, 1, "segunda").status_code == 409
+    assert _answer(client, discovery_id, 99, "x").status_code == 404
+    assert database.get_discovery_round(discovery_id, 1)["answers"] == ["primeira"]
+
+
+def test_restore_abre_descoberta_com_perguntas_antigas_como_strings(client):
+    """Banco antigo (perguntas gravadas como texto) continua abrindo sem erro de validação."""
+    discovery_id = _started(client)["id"]
+    database.save_discovery_round(discovery_id, 1, "prd", ["Qual o problema?"], 10.0)
+
+    discoveries.DISCOVERIES.clear()
+    discoveries.restore_discoveries()
+
+    ctx = discoveries.DISCOVERIES[discovery_id]
+    round_ = next(r for r in ctx.rounds if r.n == 1)
+    assert [q.texto for q in round_.questions] == ["Qual o problema?"]
+    assert round_.questions[0].item == "" and round_.questions[0].tipo.value == "texto"
+    assert client.get(f"/api/discoveries/{discovery_id}").status_code == 200

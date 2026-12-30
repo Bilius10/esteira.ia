@@ -50,6 +50,40 @@ def test_sem_workspace_o_agente_nao_roda_em_outra_pasta(tmp_path):
             asyncio.run(REAL_RUN_AGENT("default", "s", "u", workspace=workspace))
 
 
+def test_chamada_sem_ferramentas_roda_em_pasta_vazia_e_sem_acesso_ao_repositorio(
+        monkeypatch, tmp_path):
+    """``no_tools``: lista de ferramentas vazia, pasta vazia e nada de acesso ao repositório."""
+    cli = tmp_path / "claude"
+    # O CLI falso devolve o diretório de trabalho e quantos arquivos havia nele.
+    cli.write_text(
+        "#!/bin/sh\n"
+        "printf '{\"subtype\":\"success\",\"result\":\"%s|%s\","
+        "\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}' "
+        "\"$PWD\" \"$(ls -A | wc -l | tr -d ' ')\"\n"
+    )
+    cli.chmod(0o755)
+    monkeypatch.setattr(claude_cli, "claude_cli_path", lambda: str(cli))
+
+    args, _ = claude_cli._build_agent_args("opus", "prompt", "high", no_tools=True)
+    assert args[args.index("--tools") + 1] == ""
+    assert "--restricted" in args and "--strict-mcp-config" in args
+    system = args[args.index("--system-prompt") + 1]
+    assert system == "prompt"
+    assert not system.endswith(claude_cli._REPOSITORY_ACCESS)
+    assert "Read" not in system and "Grep" not in system and "Glob" not in system
+
+    result = asyncio.run(REAL_RUN_AGENT("default", "s", "u", workspace=None, no_tools=True))
+    cwd, entries = result.text.split("|")
+    assert entries == "0"                      # a pasta estava vazia durante a chamada
+    assert cwd and cwd != str(tmp_path)
+    assert not os.path.exists(cwd)             # e foi apagada no fim
+    assert result.total_tokens == 3
+
+    # Sem ``no_tools``, a exigência de um workspace existente continua igual.
+    with pytest.raises(RuntimeError, match="não existe mais"):
+        asyncio.run(REAL_RUN_AGENT("default", "s", "u", workspace=None))
+
+
 def test_build_args_usa_stream_json(monkeypatch):
     monkeypatch.setattr(claude_cli, "claude_cli_path", lambda: "/opt/bin/claude")
     args, env = claude_cli._build_agent_args("opus", "prompt", "high")

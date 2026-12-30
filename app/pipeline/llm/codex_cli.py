@@ -527,10 +527,18 @@ async def run_agent_async(request: AgentRequest,
     (terminate, 5 s, kill). O arquivo temporário das instruções é apagado em todos os
     caminhos: sucesso, erro, cancelamento e falha antes de o processo iniciar. O mesmo vale
     para as cópias temporárias de imagens (``_without_comma``).
+
+    Com ``request.no_tools`` e sem workspace, a chamada roda numa pasta temporária VAZIA,
+    apagada no mesmo ``finally`` dos arquivos temporários, e as instruções vão SEM o trecho
+    de acesso ao repositório. O Codex sempre pode executar comandos, então aqui o isolamento
+    da chamada sem leitura é a pasta vazia mais a ausência desse trecho no prompt;
+    ``--sandbox read-only`` e todos os outros argumentos continuam iguais. Com
+    ``no_tools=False`` nada muda.
     """
     workspace = request.workspace
-    if workspace is None or not Path(workspace).is_dir():
-        raise PermanentError(_WORKSPACE_GONE)
+    if not (request.no_tools and workspace is None):
+        if workspace is None or not Path(workspace).is_dir():
+            raise PermanentError(_WORKSPACE_GONE)
     codex = codex_cli_path()
     if not codex:
         raise PermanentError(_NOT_INSTALLED)
@@ -553,13 +561,21 @@ async def run_agent_async(request: AgentRequest,
                 pass
 
     temporary: list[Path] = []
+    empty: Optional[tempfile.TemporaryDirectory] = None
     try:
-        instructions = _write_instructions(request.system_prompt + _REPOSITORY_ACCESS)
+        prompt = (request.system_prompt if request.no_tools
+                  else request.system_prompt + _REPOSITORY_ACCESS)
+        instructions = _write_instructions(prompt)
         temporary.append(instructions)
         images = [_without_comma(image, temporary) for image in _existing_images(request.images)]
         args = _build_args(codex, request.model, request.effort, instructions, images)
+        if workspace is None:
+            empty = tempfile.TemporaryDirectory(prefix="esteira-codex-vazio-")
+            cwd = empty.name
+        else:
+            cwd = str(workspace)
         try:
-            out = await run_process(args, env=cli_env(codex), cwd=str(workspace),
+            out = await run_process(args, env=cli_env(codex), cwd=cwd,
                                     stdin_data=request.user_message.encode(),
                                     on_line=handle_line)
         except (FileNotFoundError, PermissionError):
@@ -569,6 +585,8 @@ async def run_agent_async(request: AgentRequest,
         for path in temporary:
             with contextlib.suppress(OSError):
                 path.unlink()
+        if empty is not None:
+            empty.cleanup()
 
 
 # ──────────────────────────── teste da conexão e modelos ────────────────────────────

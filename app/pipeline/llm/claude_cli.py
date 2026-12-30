@@ -57,6 +57,7 @@ import json
 import re
 import os
 import shutil
+import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -284,6 +285,11 @@ _VALID_EFFORT = {"low", "medium", "high", "xhigh", "max"}
 # hooks que ele trouxer e limita a leitura ao diretório de trabalho.
 _ISOLATION = ["--restricted", "--strict-mcp-config", "--tools", "Read,Grep,Glob"]
 
+# Chamada sem nenhuma leitura (``AgentRequest.no_tools``, usada pelo agente de Produto da
+# descoberta): a lista VAZIA de ferramentas é o que faz a chamada rodar sem Read/Grep/Glob.
+# Junto com a pasta de trabalho vazia, é todo o isolamento dessa chamada.
+_ISOLATION_NO_TOOLS = ["--restricted", "--strict-mcp-config", "--tools", ""]
+
 _REPOSITORY_ACCESS = """
 
 ## Acesso ao repositório
@@ -432,11 +438,17 @@ def claude_cli_path() -> Optional[str]:
 
 def _build_agent_args(model: str, system_prompt: str, effort: str,
                       partial: bool = False,
-                      resume: Optional[str] = None) -> tuple[list[str], dict[str, str]]:
+                      resume: Optional[str] = None,
+                      no_tools: bool = False) -> tuple[list[str], dict[str, str]]:
     """Argumentos e ambiente da chamada ao CLI.
 
     Com ``resume``, a chamada continua a sessão daquele id (``--resume``) e mantém os mesmos
     argumentos de isolamento, system prompt, modelo e esforço.
+
+    Com ``no_tools``, o isolamento vira ``_ISOLATION_NO_TOOLS`` (lista de ferramentas vazia:
+    nada de Read/Grep/Glob) e o system prompt vai SEM ``_REPOSITORY_ACCESS``, porque o agente
+    não pode sequer ser instruído a ler o repositório. Junto com a pasta de trabalho vazia de
+    ``run_agent_async``, é o isolamento da chamada sem leitura.
     """
     claude = claude_cli_path()
     if not claude:
@@ -444,10 +456,12 @@ def _build_agent_args(model: str, system_prompt: str, effort: str,
     args = [claude, "-p"]
     if resume:
         args += ["--resume", resume]
-    args += [*_ISOLATION, "--output-format", "stream-json", "--verbose"]
+    isolation = _ISOLATION_NO_TOOLS if no_tools else _ISOLATION
+    args += [*isolation, "--output-format", "stream-json", "--verbose"]
     if partial:
         args.append("--include-partial-messages")
-    args += ["--system-prompt", system_prompt + _REPOSITORY_ACCESS]
+    prompt = system_prompt if no_tools else system_prompt + _REPOSITORY_ACCESS
+    args += ["--system-prompt", prompt]
     # "default" => sem --model: o CLI usa o modelo padrão da conta. Os aliases
     # (opus/sonnet/haiku) sempre apontam para a versão atual de cada modelo.
     if model and model != "default":
@@ -540,6 +554,7 @@ async def run_agent_async(
     workspace: Optional[Path] = None,
     on_activity: Optional[ActivityCallback] = None,
     resume_session: Optional[str] = None,
+    no_tools: bool = False,
 ) -> AgentResult:
     """Invoca um agente dentro de ``workspace`` e lê o stream-json do CLI em tempo real.
 
@@ -549,15 +564,23 @@ async def run_agent_async(
 
     ``resume_session`` (opcional) continua a sessão daquele id, e aí ``user_message`` é só o
     texto novo da conversa. Sem ele, a chamada é uma sessão nova, como sempre.
+
+    ``no_tools`` (opcional) é a chamada sem nenhuma leitura: a lista de ferramentas vai vazia
+    e o system prompt não leva o trecho de acesso ao repositório. Só nesse caso ``workspace``
+    pode ser ``None``; a chamada roda então numa pasta temporária VAZIA, apagada no fim em
+    todos os caminhos (sucesso, erro e cancelamento) — pasta vazia mais lista de ferramentas
+    vazia é o isolamento dessa chamada. Com ``no_tools=False`` a exigência de um workspace
+    existente continua exatamente como antes.
     """
-    if workspace is None or not workspace.is_dir():
-        raise PermanentError("o repositório clonado desta tarefa não existe mais")
+    if not (no_tools and workspace is None):
+        if workspace is None or not workspace.is_dir():
+            raise PermanentError("o repositório clonado desta tarefa não existe mais")
     claude = claude_cli_path()
     if not claude:
         raise PermanentError(_NOT_INSTALLED)
     partial = await _partial_messages_supported(claude)
     args, env = _build_agent_args(model, system_prompt, effort, partial=partial,
-                                  resume=resume_session)
+                                  resume=resume_session, no_tools=no_tools)
     parser = StreamParser()
 
     def handle_line(raw: bytes) -> None:
@@ -576,8 +599,15 @@ async def run_agent_async(
             except Exception:
                 pass
 
-    out = await run_process(args, env=env, cwd=str(workspace),
-                            stdin_data=user_message.encode(), on_line=handle_line)
+    empty = tempfile.TemporaryDirectory(prefix="esteira-sem-ferramentas-") \
+        if workspace is None else None
+    try:
+        cwd = empty.name if empty is not None else str(workspace)
+        out = await run_process(args, env=env, cwd=cwd,
+                                stdin_data=user_message.encode(), on_line=handle_line)
+    finally:
+        if empty is not None:
+            empty.cleanup()
     return _result_from_stream(
         parser.result,
         out.stderr_head,
@@ -754,6 +784,10 @@ class ClaudeCliProvider(Provider):
 
     A sessão nova continua sendo o padrão: a retomada (``--resume``) só acontece quando o
     pedido traz ``resume_session``, e aí ``user_message`` é só o texto novo da conversa.
+
+    Um pedido com ``no_tools`` roda sem nenhuma ferramenta de leitura: lista de ferramentas
+    vazia, system prompt sem o trecho de acesso ao repositório e, sem workspace, uma pasta
+    temporária vazia como diretório de trabalho.
     """
 
     kind = "claude_cli"
@@ -773,6 +807,7 @@ class ClaudeCliProvider(Provider):
             request.model, request.system_prompt, request.user_message,
             request.effort, request.workspace, on_activity,
             resume_session=request.resume_session,
+            no_tools=request.no_tools,
         )
 
     async def test_connection(self, config: ConnectionConfig) -> ConnectionTestResult:

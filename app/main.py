@@ -598,9 +598,14 @@ async def delete_discovery_endpoint(discovery_id: str) -> JSONResponse:
 
 @app.post("/api/discoveries/{discovery_id}/start")
 async def start_discovery_endpoint(discovery_id: str) -> JSONResponse:
-    """Inicia a descoberta: rascunho → ``prd_entrevista``, com a rodada 1 da fase de PRD."""
+    """Inicia a descoberta: rascunho → ``prd_entrevista``, com a rodada 1 da fase de PRD.
+
+    A rodada 1 já vem com as perguntas do agente de Produto (uma chamada ao modelo acontece
+    aqui, por isso o ``await``). Uma falha do provedor responde 502 e deixa a descoberta em
+    ``rascunho``, sem rodada aberta.
+    """
     ctx = discoveries.require(discovery_id)
-    return JSONResponse({"ok": True, "discovery": discoveries.start(ctx).summary()})
+    return JSONResponse({"ok": True, "discovery": (await discoveries.start(ctx)).summary()})
 
 
 @app.get("/api/discoveries/{discovery_id}/events")
@@ -613,16 +618,27 @@ async def discovery_events_endpoint(discovery_id: str, request: Request,
 @app.post("/api/discoveries/{discovery_id}/rounds/{n}/answers")
 async def answer_discovery_round_endpoint(discovery_id: str, n: int,
                                           body: DiscoveryAnswersRequest) -> JSONResponse:
-    """Grava as respostas da rodada aberta. Rodada que não é a atual responde 409."""
+    """Grava as respostas da rodada aberta. Rodada que não é a atual responde 409.
+
+    Na fase do PRD isto faz UMA chamada ao modelo (por isso o ``await``) e pode abrir a rodada
+    seguinte — a descoberta continua em ``prd_entrevista`` — ou encerrar a entrevista e ir para
+    ``prd_revisao`` (corte atingido, teto de tokens ou duas rodadas sem a porcentagem subir). O
+    ``round`` devolvido traz o scorecard do servidor, com o que ficou em aberto.
+    """
     ctx = discoveries.require(discovery_id)
-    round_ = discoveries.answer_round(ctx, n, body)
+    round_ = await discoveries.answer_round(ctx, n, body)
     return JSONResponse({"ok": True, "round": round_, "discovery": ctx.summary()})
 
 
 @app.put("/api/discoveries/{discovery_id}/docs/{kind}")
 async def write_discovery_doc_endpoint(discovery_id: str, kind: str,
                                        body: DiscoveryDocRequest) -> JSONResponse:
-    """Escreve (ou aprova) o PRD ou o ADR da descoberta. ``kind`` fora de prd|adr é 404."""
+    """Escreve (ou aprova) o PRD ou o ADR da descoberta. ``kind`` fora de prd|adr é 404.
+
+    Aprovar o PRD abaixo do corte de cobertura (≥ 85% e nenhum pilar abaixo de 2 de 4) responde
+    409 e a descoberta fica em ``prd_revisao``; com ``force: true`` no corpo o usuário libera
+    manualmente e as lacunas são gravadas como 'Perguntas em aberto' dentro do PRD.
+    """
     ctx = discoveries.require(discovery_id)
     doc = discoveries.write_doc(ctx, kind, body)
     return JSONResponse({"ok": True, "doc": doc, "discovery": ctx.summary()})

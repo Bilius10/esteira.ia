@@ -28,6 +28,11 @@ depois de reiniciar o servidor. A UI funciona no computador e no celular.
   - **API e local**: o **loop do harness** (`app/pipeline/llm/loop.py`) conversa com o
     modelo e executa por ele as ferramentas Read, Grep e Glob
     (`app/pipeline/llm/tools.py`), só de leitura e presas ao repositório clonado.
+  - **Sem ferramenta nenhuma**: um pedido com `AgentRequest.no_tools` roda a chamada inteira
+    sem ferramenta de leitura e sem o trecho de acesso ao repositório no system prompt, e
+    dispensa workspace. É o caminho do **agente de Produto** da descoberta, que só faz
+    perguntas e não lê o repositório; todos os provedores (CLI, API e local) respeitam a
+    flag — nos CLIs, o isolamento é a pasta vazia mais a lista de ferramentas vazia.
 - O **handoff** entre agentes usa arquivos `.md` de contexto (artefato canônico,
   legível e exibido na UI): o orquestrador lê o `.md` e injeta seu conteúdo no
   prompt do próximo agente, citando o arquivo de origem para rastreabilidade.
@@ -463,7 +468,13 @@ app/
     connections.py     conexões de LLM: cadastro, teste, modelos, remoção e migração inicial
     keystore.py        chaves das conexões (ESTEIRA_KEYS_DIR, 0700/0600)
     discoveries.py     descobertas: máquina de estados, rodadas, PRD/ADR e retomada
+    prd_rubric.py      rubrica dos 24 itens do PRD e o cálculo determinístico (cobertura,
+                       pilares, corte, validação das perguntas e markdown do documento)
+    product_agent.py   prompt da rodada (ideia + PRD atual + Q&A estruturado + rubrica) e a
+                       chamada única ao agente de Produto, sem ferramentas
 agents/<agente>/CLAUDE.md   bases cognitivas isoladas (mesmo nome para todos os provedores)
+agents/product/CLAUDE.md    base do 5º agente (Produto, da descoberta): roda sem nenhuma
+                            ferramenta de leitura e só faz perguntas de produto
 web/
   index.html           topo fixo + a tela da rota atual
   styles.css           tema, tipografia, botões, campos e as janelas
@@ -623,10 +634,10 @@ repositório cadastrado, e continua funcionando sem vínculo quando não é.
 | `GET /api/discoveries/{id}` | Uma descoberta com `rounds`, `docs` e `tasks`. |
 | `PUT /api/discoveries/{id}` | Edita os dados. Depois de iniciada responde 409. |
 | `DELETE /api/discoveries/{id}` | Remove o registro, as linhas filhas e os arquivos de `data/runs/<id>`. |
-| `POST /api/discoveries/{id}/start` | Inicia: `rascunho` → `prd_entrevista`, com a rodada 1 da fase de PRD. Sem conexão responde 409. |
+| `POST /api/discoveries/{id}/start` | Inicia: `rascunho` → `prd_entrevista`. Chama o agente de Produto e já devolve a rodada 1 com as perguntas dele, cada uma ligada a um item da rubrica. Sem conexão responde 409; se o modelo falhar, responde 502 e a descoberta continua em `rascunho`, sem rodada aberta. |
 | `GET /api/discoveries/{id}/events` | SSE da descoberta, a partir de `last_id` (mesmo formato do stream das tarefas). |
-| `POST /api/discoveries/{id}/rounds/{n}/answers` | Responde a rodada de entrevista aberta e avança para a revisão do documento. |
-| `PUT /api/discoveries/{id}/docs/{prd\|adr}` | Grava o PRD ou o ADR; com `approve`, congela a versão e avança a fase. |
+| `POST /api/discoveries/{id}/rounds/{n}/answers` | Responde a rodada de entrevista aberta. Na fase de PRD faz **uma única** chamada ao modelo, regrava o PRD e abre a rodada seguinte — ou encerra a entrevista e vai para `prd_revisao`. Na fase de ADR continua avançando direto para `adr_revisao`. |
+| `PUT /api/discoveries/{id}/docs/{prd\|adr}` | Grava o PRD ou o ADR; com `approve`, congela a versão e avança a fase. Aprovar o PRD abaixo do corte responde 409, a não ser com `force: true` no corpo. |
 | `POST /api/discoveries/{id}/attachments` | Anexa arquivos de contexto (mesmos limites de `ESTEIRA_ATTACHMENTS_*` das tarefas). |
 
 São oito status, nesta ordem: `rascunho` → `prd_entrevista` → `prd_revisao` →
@@ -646,6 +657,45 @@ antiga para a mais nova). O `awaiting` de `GET /api/runs/summary` continua conta
 tarefas**.
 
 Uma descoberta **não é uma run**: não grava linha em `runs`, não aparece no quadro nem em
-`GET /api/runs`, não entra nos contadores de fase/status e não ocupa vaga de execução. Nesta
-versão **nada é gerado por LLM** — as perguntas das entrevistas, o PRD, o ADR e a quebra em
-tarefas do backlog chegam nas próximas entregas.
+`GET /api/runs`, não entra nos contadores de fase/status e não ocupa vaga de execução. A
+**fase de PRD já é gerada por LLM** — as perguntas das entrevistas e o próprio PRD saem do
+agente de Produto; o ADR e a quebra em tarefas do backlog chegam nas próximas entregas.
+
+#### A fase de PRD (agente de Produto)
+
+A entrevista do PRD é conduzida pelo **agente de Produto** (`agents/product/CLAUDE.md`), que
+roda **sem nenhuma ferramenta de leitura**: ele só faz perguntas de produto (problema,
+usuário, valor, escopo, métrica e restrição de negócio) e nunca lê o repositório. Cada rodada
+é **uma única chamada ao modelo**, com a ideia, o PRD atual e as rodadas anteriores
+remontadas como **Q&A estruturado** (pergunta, item e resposta), nunca como transcrição crua.
+
+O estado da descoberta é medido por uma **rubrica fixa em código**
+(`app/processes/prd_rubric.py`): **6 pilares × 4 itens = 24 itens**, com ids de `1a` a `6d` e
+`tipo` em `texto`, `numero`, `data` ou `escolha`. Cada pergunta nasce ligada a um item, e esse
+vínculo é gravado junto da rodada em `discovery_rounds` (dentro de `questions_json`, sem
+coluna nova): na rodada seguinte ele vem do banco, nunca da afirmação do modelo. Bancos
+antigos, com as perguntas gravadas como strings, continuam abrindo normalmente.
+
+A **porcentagem é calculada só no servidor**, como
+`(respondido + premissa + nao_se_aplica) / 24`, a partir do scorecard já validado: uma
+porcentagem que venha na resposta do modelo é ignorada. As regras são determinísticas:
+
+- um item só fecha com pergunta ligada a ele e resposta não vazia;
+- **'Não sei'** deixa o item `aberto`;
+- **'Decida por mim'** vira `premissa`;
+- itens de tipo `numero` e `data` só fecham com um valor que converte (vírgula decimal aceita
+  nos números; `aaaa-mm-dd` ou `dd/mm/aaaa` nas datas);
+- `premissa` e `nao_se_aplica` exigem um `porque`; sem ele o item volta a `aberto`;
+- um item **reperguntado** na rodada volta a `aberto` e a porcentagem desce.
+
+A entrevista termina quando o corte é atingido, quando o **teto de tokens** é alcançado (sem
+nova chamada ao modelo) ou pela **trava de duas rodadas seguidas sem a porcentagem subir** —
+nos três casos a descoberta vai para `prd_revisao` devolvendo o que ficou em aberto.
+
+O **corte para a fase 2** é **≥ 85% de cobertura e nenhum pilar abaixo de 2/4**. Aprovar o PRD
+abaixo disso responde **409** e a descoberta continua em `prd_revisao`. Com `force: true` no
+corpo do `PUT /api/discoveries/{id}/docs/prd` o usuário **libera manualmente**: o documento é
+gravado com as lacunas anexadas na seção **'Perguntas em aberto'** e a fase avança para
+`adr_entrevista`. O resumo da descoberta traz `prd_coverage` (fração 0..1), `prd_pillars`
+(fechados por pilar), `prd_ready` (corte atingido) e `prd_blocked` (entrevista encerrada pela
+trava ou pelo teto), sempre lidos do scorecard validado pelo servidor.

@@ -7,8 +7,11 @@ import pytest
 from app import database
 from app.models import (
     DiscoveryPhase,
+    DiscoveryQuestion,
+    DiscoveryRound,
     DiscoveryStatus,
     IssueInfo,
+    QuestionType,
     LogLevel,
     LogLine,
     RunState,
@@ -1118,6 +1121,43 @@ def test_answer_discovery_round_so_responde_a_rodada_aberta():
     assert database.current_discovery_round("disc-1")["n"] == 2
     assert [r["n"] for r in database.list_discovery_rounds("disc-1")] == [1, 2]
     assert database.get_discovery_round("disc-1", 9) is None
+
+
+def test_perguntas_da_rodada_vao_e_voltam_como_objetos():
+    """O vínculo pergunta↔item mora dentro de ``questions_json``: sem coluna nova e sem migração.
+
+    A camada de banco é neutra: ela grava e devolve a lista exatamente como veio. Quem
+    normaliza as duas formas (objeto novo e string antiga) é ``DiscoveryQuestion``.
+    """
+    database.save_discovery(_discovery_data())
+    perguntas = [
+        {"item": "2b", "texto": "Quantas pessoas vão usar?", "tipo": "numero",
+         "opcoes": [], "sugestao": "umas 300"},
+        {"item": "1d", "texto": "Com que frequência acontece?", "tipo": "escolha",
+         "opcoes": ["todo dia", "toda semana"], "sugestao": ""},
+    ]
+    saved = database.save_discovery_round("disc-1", 1, DiscoveryPhase.PRD, perguntas, 10.0)
+    assert saved["questions"] == perguntas
+    row = database.get_discovery_round("disc-1", 1)
+    assert row["questions"] == perguntas
+
+    round_ = DiscoveryRound(**row)
+    assert [q.item for q in round_.questions] == ["2b", "1d"]
+    assert round_.questions[0].tipo == QuestionType.NUMERO
+    assert round_.questions[0].sugestao == "umas 300"
+    assert round_.questions[1].tipo == QuestionType.ESCOLHA
+    assert round_.questions[1].opcoes == ["todo dia", "toda semana"]
+
+    # Linha antiga, com perguntas gravadas como strings: o banco devolve as strings como
+    # estão e o modelo as aceita, com ``item`` vazio e tipo ``texto``.
+    old = database.save_discovery_round("disc-1", 2, DiscoveryPhase.PRD,
+                                        ["Qual o problema?"], 20.0)
+    assert old["questions"] == ["Qual o problema?"]
+    assert database.get_discovery_round("disc-1", 2)["questions"] == ["Qual o problema?"]
+    legado = DiscoveryRound(**database.get_discovery_round("disc-1", 2))
+    assert legado.questions == [DiscoveryQuestion(texto="Qual o problema?")]
+    assert legado.questions[0].item == "" and legado.questions[0].tipo == QuestionType.TEXTO
+    assert legado.questions[0].opcoes == [] and legado.questions[0].sugestao == ""
 
 
 def test_write_discovery_doc_versiona():

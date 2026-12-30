@@ -7,7 +7,9 @@ estado de execução/etapa usados pela UI de acompanhamento.
 Os contratos da descoberta assistida também ficam aqui: ``DiscoveryRequest`` (o corpo,
 sem ``status``), ``Discovery`` (o registro do servidor), ``DiscoveryRound`` e
 ``DiscoveryAnswersRequest`` (as rodadas de entrevista) e ``DiscoveryDoc`` /
-``DiscoveryDocRequest`` (o PRD e o ADR versionados).
+``DiscoveryDocRequest`` (o PRD e o ADR versionados). A rodada de Produto tem ainda
+``DiscoveryQuestion`` (a pergunta ligada a um item da rubrica), ``DiscoveryScoreEntry`` e
+``ProductRoundOutput`` (o contrato de saída do agente de Produto).
 
 Os contratos de handoff entre as etapas (analyst_output, plan_output, ...) também
 ficam aqui.
@@ -64,6 +66,24 @@ class DiscoveryPhase(str, Enum):
 
     PRD = "prd"
     ADR = "adr"
+
+
+class QuestionType(str, Enum):
+    """Tipo do valor esperado por uma pergunta da entrevista (e por um item da rubrica)."""
+
+    TEXTO = "texto"
+    NUMERO = "numero"
+    DATA = "data"
+    ESCOLHA = "escolha"
+
+
+class ScoreState(str, Enum):
+    """Estado de um item da rubrica do PRD. Quem decide o estado final é só o servidor."""
+
+    RESPONDIDO = "respondido"
+    PREMISSA = "premissa"
+    NAO_SE_APLICA = "nao_se_aplica"
+    ABERTO = "aberto"
 
 
 # ──────────────────────── entrada (task-01) ────────────────────────
@@ -278,6 +298,66 @@ class Discovery(DiscoveryRequest):
     ended_at: Optional[float] = None
 
 
+class DiscoveryQuestion(BaseModel):
+    """Uma pergunta da rodada, ligada a um item da rubrica do PRD.
+
+    ``item`` é o vínculo pergunta↔item que fica gravado em ``discovery_rounds.questions_json``:
+    é por ele que a rodada seguinte sabe a que item cada resposta pertence, sem depender do
+    que o modelo afirma.
+
+    Uma string pura também é aceita (``mode='before'``): bancos antigos, com perguntas
+    gravadas como texto, continuam abrindo sem erro de validação — a pergunta vira
+    ``{'texto': <string>}`` e fica com ``item`` vazio.
+    """
+
+    item: str = ""
+    texto: str
+    tipo: QuestionType = QuestionType.TEXTO
+    opcoes: list[str] = Field(default_factory=list)
+    sugestao: str = ""
+
+    @model_validator(mode="before")
+    @classmethod
+    def accept_plain_text(cls, data: Any) -> Any:
+        if isinstance(data, str):
+            return {"texto": data}
+        return data
+
+
+class DiscoveryScoreEntry(BaseModel):
+    """Um item da rubrica do PRD avaliado: ``item``, ``estado`` e o motivo.
+
+    ``porque`` é obrigatório quando o estado não é ``respondido``: premissa, item que não se
+    aplica e item em aberto precisam dizer por quê (o servidor rebaixa para ``aberto`` o que
+    chegar sem motivo, em ``app/processes/prd_rubric.py``).
+    """
+
+    item: str
+    estado: ScoreState
+    porque: str = ""
+
+    @model_validator(mode="after")
+    def check_porque(self) -> "DiscoveryScoreEntry":
+        if self.estado != ScoreState.RESPONDIDO and not self.porque.strip():
+            raise ValueError(
+                f"o item '{self.item}' precisa de 'porque' quando o estado é "
+                f"'{self.estado.value}'")
+        return self
+
+
+class ProductRoundOutput(BaseModel):
+    """Resposta do agente de Produto em uma rodada da descoberta.
+
+    Qualquer porcentagem, progresso ou cobertura que venha na resposta é IGNORADA (entra como
+    campo extra e o pydantic descarta): quem calcula isso é o servidor, a partir do scorecard
+    validado e das respostas gravadas no banco.
+    """
+
+    prd: dict[str, str] = Field(default_factory=dict)
+    scorecard: list[DiscoveryScoreEntry] = Field(default_factory=list)
+    perguntas: list[DiscoveryQuestion] = Field(default_factory=list)
+
+
 class DiscoveryRound(BaseModel):
     """Rodada de entrevista: as perguntas da fase e as respostas da pessoa.
 
@@ -286,10 +366,12 @@ class DiscoveryRound(BaseModel):
 
     n: int = Field(..., ge=1)
     phase: DiscoveryPhase
-    questions: list[str] = Field(default_factory=list)
+    questions: list[DiscoveryQuestion] = Field(default_factory=list)
     answers: list[str] = Field(default_factory=list)
-    # Avaliação da rodada pelo agente. ``None`` enquanto ninguém a preencheu (nesta versão
-    # nenhum agente escreve aqui): ``None`` não é o mesmo que "avaliada e vazia".
+    # Avaliação da rodada, preenchida pelo SERVIDOR com
+    # ``{itens, porcentagem, pilares, fechados, pronto, travada, abertos}`` (ver
+    # ``app/processes/prd_rubric.py``). ``None`` enquanto ninguém a preencheu: ``None`` não é
+    # o mesmo que "avaliada e vazia".
     scorecard: Optional[dict[str, Any]] = None
     notes: str = ""
     asked_at: Optional[float] = None
@@ -315,6 +397,9 @@ class DiscoveryDocRequest(BaseModel):
     content: str = Field(..., min_length=1)
     # Aprovar congela a versão atual: a próxima edição nasce como uma versão nova.
     approve: bool = False
+    # Só vale ao aprovar o PRD: é a liberação manual do usuário abaixo do corte de cobertura,
+    # que grava as lacunas como perguntas em aberto dentro do próprio documento.
+    force: bool = False
 
 
 class DiscoveryDoc(BaseModel):

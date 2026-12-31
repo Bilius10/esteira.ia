@@ -8,6 +8,7 @@
  */
 import * as api from './api.js';
 import { confirmAction } from './confirm-modal.js';
+import { navigate } from './router.js';
 import { connectDiscoverySSE, disconnectDiscoverySSE } from './sse.js';
 import { el, formatTokens, showToast } from './utils.js';
 
@@ -31,6 +32,9 @@ const TOTAL_ITEMS = 24;
 const UNKNOWN = 'Não sei';
 const DECIDE = 'Decida por mim';
 
+// A fase 2 tem tela própria: nestes dois status esta tela entrega a pessoa ao ADR.
+const ADR_STATUSES = ['adr_entrevista', 'adr_revisao'];
+
 const RECONNECT_MS = 3000;
 
 let _root = null;
@@ -41,6 +45,18 @@ let _draft = [];       // uma posição por pergunta da rodada aberta
 let _busy = false;     // chamada ao modelo em voo (start / respostas / aprovação)
 let _leaving = false;
 let _savedAt = null;   // hora do último rascunho gravado neste navegador
+
+/** Leva a pessoa para a tela do ADR quando o servidor já moveu a descoberta para a fase 2.
+ *
+ * O ``_leaving`` é o mesmo truque do ``_send()``: sem ele o ``canLeave()`` seguraria este
+ * redirecionamento programático. Devolve ``true`` quando navegou.
+ */
+function _toAdr(d) {
+  if (!d || !ADR_STATUSES.includes(d.status)) return false;
+  _leaving = true;
+  navigate(`#/descobertas/${_id}/adr`);
+  return true;
+}
 
 /* ── leitura do detalhe ── */
 
@@ -496,6 +512,8 @@ function _onEvent(discovery) {
   _detail = { ...previous, ...discovery };
   // O evento é o fim da chamada ao modelo quando ele chega antes da resposta do POST.
   _busy = false;
+  // PRD aprovado (ou conflito aceito): a fase 2 é a tela certa.
+  if (_toAdr(_detail)) return;
   _paintHead();
   _paintSide();
   if (moved) {
@@ -518,6 +536,8 @@ async function _load() {
   }
   if (!_root || _id !== id) return;
   _detail = detail;
+  // A descoberta já está na fase 2: segue direto para a tela do ADR.
+  if (_toAdr(detail)) return;
   const round = _openRound(detail);
   if (round) _loadDraft(round);
   else _draft = [];

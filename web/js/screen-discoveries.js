@@ -13,6 +13,7 @@ import { el, reconcile } from './utils.js';
 // ``WAITING_STATUSES`` e a máquina de estados de app/processes/discoveries.py.
 const WAITING = ['prd_entrevista', 'prd_revisao', 'adr_entrevista', 'adr_revisao'];
 const PRD_STATUSES = ['prd_entrevista', 'prd_revisao'];
+const ADR_STATUSES = ['adr_entrevista', 'adr_revisao'];
 
 let _root = null;
 let _list = null;
@@ -25,7 +26,7 @@ function _situation(d) {
   let text;
   if (status === 'rascunho') text = 'rascunho, ainda não começou';
   else if (PRD_STATUSES.includes(status)) text = `PRD ${Math.round((d.prd_coverage || 0) * 100)}%`;
-  else if (status === 'adr_entrevista' || status === 'adr_revisao') text = 'ADR';
+  else if (ADR_STATUSES.includes(status)) text = 'ADR';
   else if (status === 'quebra') text = 'Quebra';
   else if (status === 'concluida') text = 'concluída';
   else if (status === 'abandonada') text = 'abandonada';
@@ -40,10 +41,14 @@ function _item(d) {
   const situation = _situation(d);
   info.appendChild(el('span', { class: situation.waiting ? 'why' : 'small', text: situation.text }));
 
+  // Cada fase tem a sua tela: na 2, 'Continuar' já vai para o ADR, sem passar pela do PRD.
+  const href = ADR_STATUSES.includes(String(d.status || ''))
+    ? `#/descobertas/${d.id}/adr`
+    : `#/descobertas/${d.id}`;
   // Uma ação só por linha, e sem ``.btn.main``: o único botão cheio da área é o do topo.
   const open = el('a', {
     class: 'btn',
-    href: `#/descobertas/${d.id}`,
+    href,
     'data-focus-key': `open:${d.id}`,
     'aria-label': `Continuar a descoberta ${d.title || ''}`.trim(),
     text: 'Continuar',

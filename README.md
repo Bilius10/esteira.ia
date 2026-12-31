@@ -447,7 +447,11 @@ app/
   models.py            contratos (entrada da tarefa + repositórios + conexões + estado da execução)
   events.py            eventos ao vivo (de cada run e do quadro)
   database.py          persistência SQLite (repositórios, conexões, runs, steps, logs e as
-                       descobertas: discoveries, discovery_rounds, discovery_docs, discovery_tasks)
+                       descobertas: discoveries, discovery_rounds, discovery_docs, discovery_tasks);
+                       as colunas novas entram por `_ensure_column`, de forma aditiva e
+                       idempotente — como `discovery_docs.manual_at` e `discoveries.join_tasks`
+                       (a chave 'juntar numa tarefa só') —, então bancos antigos continuam
+                       abrindo sem recriar tabela
   pipeline/
     engine.py          estado da run, vagas de execução e laço das etapas
     lifecycle.py       iniciar, tentar de novo, restaurar, excluir e retenção
@@ -486,12 +490,23 @@ app/
                        estruturado do ADR + árvore e arquivos-chave do clone), validação
                        dos trechos lidos e a chamada única ao agente de Arquitetura, com
                        as ferramentas de leitura presas ao clone
+    breakdown_rubric.py regras determinísticas da quebra (fase 3): renumeração 1..N,
+                       validação do `depende_de` (só tarefa anterior, sem ciclo), tamanho,
+                       contagem de critérios, a descrição final da tarefa, o título 'N de M',
+                       o aviso de paralelismo e a junção numa tarefa só — puro, sem I/O e
+                       sem LLM
+    breakdown_agent.py prompt da quebra (ideia + PRD aprovado + ADR aprovado + escopo/fora
+                       de escopo) e a chamada única ao agente de Quebra, sem workspace e
+                       sem ferramenta nenhuma, com os tokens contados mesmo na falha
 agents/<agente>/CLAUDE.md   bases cognitivas isoladas (mesmo nome para todos os provedores)
 agents/product/CLAUDE.md    base do 5º agente (Produto, da descoberta): roda sem nenhuma
                             ferramenta de leitura e só faz perguntas de produto
 agents/architect/CLAUDE.md  base do 6º agente (Arquiteto, da descoberta): lê o clone só
                             leitura com Read/Grep/Glob, só faz perguntas técnicas e
                             registra a decisão num ADR no formato MADR
+agents/breakdown/CLAUDE.md  base do 7º agente (Quebra, da descoberta): roda **sem
+                            ferramenta nenhuma** e sem workspace (o clone da fase 2 já foi
+                            apagado) e devolve as tarefas do backlog na ordem de execução
 data/workspaces/<run_id>        clone de trabalho da run (branch nova, commit e push)
 data/workspaces/<discovery_id>  clone **raso e só leitura** da descoberta, criado quando a
                                 fase 2 começa, reaproveitado entre as rodadas do Arquiteto
@@ -505,7 +520,7 @@ web/
   task.css             detalhe da tarefa e 'Tarefa criada'
   form.css             formulários de tarefa, repositório e conexão
   repos-connections.css  listas de Repositórios e de Conexões
-  discovery.css        telas de descoberta (lista, formulário, fase 1 e fase 2)
+  discovery.css        telas de descoberta (lista, formulário, fase 1, fase 2 e fase 3)
   js/app.js            bootstrap: topo, rotas e fluxo ao vivo
   js/router.js         roteador por hash (uma URL por tela)
   js/api.js            funções fetch para a API REST
@@ -534,6 +549,7 @@ web/
   js/screen-discovery-prd.js    fase 1 da descoberta (PRD)
   js/screen-discovery-adr.js    fase 2 da descoberta (entrevista do ADR)
   js/screen-discovery-docs.js   fase 2: revisão do PRD e do ADR lado a lado
+  js/screen-discovery-quebra.js fase 3: a quebra em tarefas (marcar, reordenar e cadastrar)
   js/connection-meta.js       textos e dados dos tipos de conexão
   js/plan-modal.js     janela de aprovação do plano
   js/budget-modal.js   janela do teto de tokens
@@ -564,6 +580,7 @@ no histórico e o Voltar fecha só a janela.
 | `#/descobertas/<id>` | Fase 1 (PRD): cobertura, pilares e as perguntas da rodada |
 | `#/descobertas/<id>/adr` | Fase 2 (ADR): as perguntas técnicas do Arquiteto, as seções, as opções, os conflitos com o PRD e os trechos lidos |
 | `#/descobertas/<id>/documentos` | Fase 2: o PRD e o ADR lado a lado, com edição na própria tela, 'Baixar .md' e 'Aprovar e quebrar' |
+| `#/descobertas/<id>/quebra` | Fase 3: a lista de tarefas na ordem de execução, com marcação, reordenação (arrastando ou pelos botões Subir/Descer), 'Juntar numa tarefa só' e 'Cadastrar no backlog' |
 
 Uma tarefa espera pelo usuário em quatro casos (`RunContext.attention`): plano
 esperando aprovação, teto de tokens atingido, Pull Request esperando revisão e
@@ -672,6 +689,9 @@ repositório cadastrado, e continua funcionando sem vínculo quando não é.
 | `PUT /api/discoveries/{id}/docs/{prd\|adr}` | Grava o PRD ou o ADR; com `approve`, congela a versão e avança a fase. Aprovar o PRD abaixo do corte responde 409, a não ser com `force: true` no corpo; aprovar o PRD **chama o agente de Arquitetura** e já devolve a rodada 1 do ADR (falha do provedor responde 502 e deixa a descoberta em `prd_revisao`, com o PRD ainda não aprovado). Aprovar o ADR com seção obrigatória vazia ou com menos de duas opções com prós **e** contras responde 409 (não há `force`: o caminho é responder mais uma rodada). Com `manual: true` (a edição feita à mão na tela de revisão) o documento é gravado como uma **versão nova**, a anterior fica guardada intacta e o texto é marcado como editado à mão — as rodadas seguintes do agente deixam de sobrescrevê-lo —, sem aprovar nada. O **PRD também pode ser escrito em `adr_revisao`, mas só com `manual: true`** (sem ele a resposta é 409 em português), sem chamar o Arquiteto e sem mudar o status. Aprovar o ADR grava `approved_at` **nos dois documentos** (o PRD é carimbado na própria versão corrente, sem criar versão nova) e leva a descoberta para `quebra`. |
 | `POST /api/discoveries/{id}/conflicts` | Decide um **conflito com o PRD** apontado pelo Arquiteto: `{pilar, decisao}` com `decisao` em `reabrir` (volta a `prd_entrevista` com uma rodada nova só com os 4 itens daquele pilar) ou `aceitar` (segue no Arquiteto). Fora das fases do Arquiteto, ou sem conflito em aberto naquele pilar, responde 409. |
 | `POST /api/discoveries/{id}/attachments` | Anexa arquivos de contexto (mesmos limites de `ESTEIRA_ATTACHMENTS_*` das tarefas). |
+| `POST /api/discoveries/{id}/breakdown` | Gera a quebra em tarefas: **uma única** chamada ao agente de Quebra, sem workspace e sem ferramenta nenhuma. Numeração 1..N, ordem, validade do `depende_de` (só aponta para tarefa anterior), tamanho, contagem de critérios e o texto da descrição são calculados pelo **servidor** — o que o modelo afirmar é ignorado. Fora de `quebra`, com a descoberta já cadastrada no backlog ou com o teto de tokens atingido (sem chamar o modelo) responde 409; falha do provedor responde 502 em português, sem vazar a chave, e a descoberta continua em `quebra`. |
+| `PUT /api/discoveries/{id}/breakdown` | Salva a lista editada (`{tarefas, juntar}`): texto, marcação, **reordenação** — a *posição* na lista é a ordem nova, e o servidor renumera e revalida as dependências — e a chave 'juntar numa tarefa só'. Não existe campo `status` no corpo, como nos demais corpos da descoberta. |
+| `POST /api/discoveries/{id}/backlog` | Cadastra as tarefas **marcadas** no backlog: uma run por tarefa (ou **uma só**, com `juntar` ligado), **paradas**, com título `N de M — <título>` e `PRD.md`/`ADR.md` nos próprios anexos da run, herdando repositório, branch base, conexão, modelo, effort e teto de tokens da descoberta. A descoberta vai para `concluida`. Sem lista gerada, sem nenhuma tarefa marcada, fora de `quebra` ou **cadastrando duas vezes** responde 409 em português, sem duplicar run. Nenhuma issue é aberta no GitHub. |
 
 São oito status, nesta ordem: `rascunho` → `prd_entrevista` → `prd_revisao` →
 `adr_entrevista` → `adr_revisao` → `quebra` → `concluida`, com `abandonada` reservada para
@@ -701,8 +721,9 @@ tarefas**.
 Uma descoberta **não é uma run**: não grava linha em `runs`, não aparece no quadro nem em
 `GET /api/runs`, não entra nos contadores de fase/status e não ocupa vaga de execução. As
 **fases de PRD e de ADR já são geradas por LLM** — as perguntas das entrevistas, o PRD e o
-ADR saem dos agentes de Produto e de Arquitetura, e as telas das duas fases já estão na
-interface; a **quebra em tarefas do backlog** chega nas próximas entregas.
+ADR saem dos agentes de Produto e de Arquitetura, e a **quebra em tarefas do backlog** sai do
+agente de Quebra; as telas das três fases já estão na interface. As runs só nascem **no fim**,
+quando as tarefas marcadas da quebra são cadastradas no backlog — e nascem paradas.
 
 #### A fase de PRD (agente de Produto)
 
@@ -814,4 +835,43 @@ da versão 1 do ADR + slug do título) e chega pronto em `adr_filename`, no deta
 O **Baixar .md** gera os dois arquivos no próprio navegador, com o texto que está na tela, e o
 **Aprovar e quebrar** grava `approved_at` nos dois documentos e leva a descoberta para `quebra`.
 
-A **quebra em tarefas do backlog** continua nas próximas entregas.
+#### A fase de quebra (agente de Quebra)
+
+Aprovar o ADR abre a **fase 3**, conduzida pelo **agente de Quebra**
+(`agents/breakdown/CLAUDE.md`), o 7º agente da esteira. Ele roda **sem workspace e sem
+ferramenta nenhuma**: o clone só leitura da fase 2 já foi apagado na aprovação do ADR, então o
+que não estiver no prompt (a ideia, o PRD aprovado, o ADR aprovado e o escopo/fora de escopo)
+vira **premissa explícita escrita na própria tarefa**. A geração é **uma única chamada ao
+modelo**: falha do provedor responde **502** em português, sem vazar a chave, com os tokens
+gastos somados e a descoberta intacta em `quebra`; o teto de tokens atingido responde **409**
+antes de chamar o modelo.
+
+**Nada do que o modelo afirma decide estado.** A numeração 1..N, a ordem, a validade do
+`depende_de` (só pode apontar para uma tarefa **anterior**, então não existe ciclo possível), o
+tamanho, a contagem de critérios e o texto final da descrição (`## Contexto`, `## O que fazer`
+e `## Pronto quando`) são recalculados pelo módulo puro
+`app/processes/breakdown_rubric.py`, no mesmo espírito de `prd_rubric` e `adr_rubric`.
+Dependência inválida — para a própria tarefa, para a frente ou para uma tarefa inexistente — é
+**descartada com log** e nunca derruba a rodada; a lista é cortada em `MAX_TASKS` (20) e tarefa
+sem título é descartada.
+
+Na tela `#/descobertas/<id>/quebra` a pessoa revisa o texto, **marca** o que entra e
+**reordena** (arrastando ou pelos botões **Subir**/**Descer**, a alternativa por teclado). A
+renumeração que aparece enquanto se arrasta é provisória: ao salvar, a *posição* de cada tarefa
+na lista enviada é a ordem nova, e o servidor renumera e revalida as dependências (a que passou
+a apontar para a frente vira nula).
+
+**'Juntar numa tarefa só'**: com a chave ligada, todas as tarefas marcadas viram **uma única
+run**, com as descrições concatenadas na ordem e na numeração e os critérios somados — e os
+mesmos anexos.
+
+Em **Cadastrar no backlog**, cada tarefa marcada vira uma run pelo **mesmo caminho de
+`POST /api/runs`**, herdando repositório, branch base, conexão, modelo, effort e teto de tokens
+da descoberta, com o título numerado `N de M — <título>` e **PRD.md e ADR.md nos próprios
+anexos** da run. As runs e o vínculo em `discovery_tasks.run_id` são gravados numa **transação
+só** (nenhuma run fica sem vínculo) e só então publicadas; por fim a descoberta vai para
+`concluida`. Cadastrar de novo responde **409** em português, sem duplicar run.
+
+**O que está fora:** nenhuma issue é aberta no GitHub e **nenhuma run inicia sozinha** — elas
+nascem **paradas** em *A fazer*, sem `started_at`, sem ocupar vaga de execução, esperando o seu
+**Iniciar**.

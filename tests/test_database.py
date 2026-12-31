@@ -928,6 +928,9 @@ _DISCOVERY_COLUMNS = {
     "connection_id", "connection_name", "connection_kind", "model", "effort",
     "attachments_json", "token_budget", "tokens", "wait_since", "created_at", "updated_at",
     "started_at", "ended_at",
+    # Coluna aditiva da fase 3 (_ensure_column): a chave 'juntar numa tarefa só' da
+    # tela da quebra, gravada pelo servidor. Banco antigo continua abrindo.
+    "join_tasks",
 }
 
 

@@ -13,6 +13,7 @@ import { discoveryAdrScreen } from './screen-discovery-adr.js';
 import { discoveryDocsScreen } from './screen-discovery-docs.js';
 import { discoveryFormScreen } from './screen-discovery-form.js';
 import { discoveryPrdScreen } from './screen-discovery-prd.js';
+import { discoveryQuebraScreen } from './screen-discovery-quebra.js';
 import { notificationsScreen } from './screen-notifications.js';
 import { repoFormScreen } from './screen-repo-form.js';
 import { reposScreen } from './screen-repos.js';
@@ -27,8 +28,9 @@ import { formatAgo, formatElapsed } from './utils.js';
 const RECONNECT_MS = 3000;
 
 // A ordem importa: '#/tarefas/nova' precisa vir antes de '#/tarefas/:id', e
-// '#/descobertas/nova', '#/descobertas/:id/adr' e '#/descobertas/:id/documentos' antes de
-// '#/descobertas/:id' — sem isso a revisão dos documentos cairia na tela da fase 1.
+// '#/descobertas/nova', '#/descobertas/:id/adr', '#/descobertas/:id/documentos' e
+// '#/descobertas/:id/quebra' antes de '#/descobertas/:id' — sem isso a revisão dos documentos
+// e a quebra em tarefas cairiam na tela da fase 1.
 const ROUTES = [
   ['#/', boardScreen],
   ['#/notificacoes', notificationsScreen],
@@ -46,6 +48,7 @@ const ROUTES = [
   ['#/descobertas/nova', discoveryFormScreen],
   ['#/descobertas/:id/adr', discoveryAdrScreen],
   ['#/descobertas/:id/documentos', discoveryDocsScreen],
+  ['#/descobertas/:id/quebra', discoveryQuebraScreen],
   ['#/descobertas/:id', discoveryPrdScreen],
 ];
 

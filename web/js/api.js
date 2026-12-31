@@ -318,3 +318,29 @@ export async function uploadDiscoveryAttachments(discoveryId, files) {
   for (const file of files) fd.append('files', file, file.name);
   return _fetch(`/discoveries/${discoveryId}/attachments`, { method: 'POST', body: fd });
 }
+
+/**
+ * Gera a quebra em tarefas (uma única chamada ao modelo): ``{ ok, discovery, tasks }``.
+ *
+ * Numeração, ordem, dependência e contagem de critérios vêm todas do servidor.
+ */
+export async function generateDiscoveryBreakdown(discoveryId) {
+  return _fetch(`/discoveries/${discoveryId}/breakdown`, { method: 'POST' });
+}
+
+/**
+ * Salva a quebra: ``tarefas`` na ordem da tela (a posição é a ordem nova) e a chave ``juntar``
+ * ('juntar numa tarefa só'). Devolve ``{ ok, discovery, tasks }``.
+ */
+export async function saveDiscoveryBreakdown(discoveryId, { tarefas, juntar }) {
+  return _fetch(`/discoveries/${discoveryId}/breakdown`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ tarefas, juntar }),
+  });
+}
+
+/** Cadastra as tarefas marcadas no backlog (as runs nascem paradas): ``{ ok, discovery, tasks }``. */
+export async function registerDiscoveryBacklog(discoveryId) {
+  return _fetch(`/discoveries/${discoveryId}/backlog`, { method: 'POST' });
+}

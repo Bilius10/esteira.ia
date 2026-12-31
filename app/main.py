@@ -24,6 +24,7 @@ from app.models import (
     ConnectionCreateRequest,
     ConnectionUpdateRequest,
     DiscoveryAnswersRequest,
+    DiscoveryBreakdownRequest,
     DiscoveryConflictRequest,
     DiscoveryDocRequest,
     DiscoveryRequest,
@@ -708,6 +709,71 @@ async def discovery_attachments_endpoint(
         items.append((upload.filename or "", data))
     names = discoveries.add_attachments(ctx, items)
     return JSONResponse({"ok": True, "attachments": names})
+
+
+@app.post("/api/discoveries/{discovery_id}/breakdown")
+async def generate_discovery_breakdown_endpoint(discovery_id: str) -> JSONResponse:
+    """Gera a quebra em tarefas da descoberta (fase 3) com UMA chamada ao modelo.
+
+    Só vale com o PRD e o ADR aprovados (status ``quebra``): fora disso a resposta é 409 em
+    português. Uma falha do provedor responde 502 e deixa a descoberta **intacta em 'quebra'**,
+    com os tokens gastos já somados — é só pedir de novo.
+
+    Nada do que o modelo afirma decide estado: **numeração, ordem, validade da dependência (que
+    só aponta para tarefa anterior), contagem de critérios e o texto final de cada tarefa são do
+    servidor** (``app/processes/breakdown_rubric.py``). Dependência inválida é descartada com
+    log, sem derrubar a rodada.
+
+    Devolve ``{ok, discovery, tasks}``, o mesmo envelope das rotas irmãs.
+    """
+    ctx = discoveries.require(discovery_id)
+    tasks = await discoveries.generate_breakdown(ctx)
+    return JSONResponse({"ok": True, "discovery": ctx.summary(), "tasks": tasks})
+
+
+@app.put("/api/discoveries/{discovery_id}/breakdown")
+async def save_discovery_breakdown_endpoint(
+    discovery_id: str, body: DiscoveryBreakdownRequest,
+) -> JSONResponse:
+    """Salva a lista da quebra revisada na tela: texto, marcação, reordenação e 'juntar'.
+
+    ``tarefas`` vem **na ordem da tela**: a POSIÇÃO de cada item é a ordem nova (não existe campo
+    ``ordem`` no corpo, nem ``run_id``). O servidor renumera tudo de 1 a N, revalida as
+    dependências (a que passou a apontar para a frente vira nula), conta os critérios de novo e
+    reescreve a descrição. ``juntar`` é a chave 'juntar numa tarefa só', gravada na descoberta.
+
+    Como em todo corpo da descoberta, **não existe campo ``status``**: quem muda o estado é só o
+    servidor. Nenhuma chamada ao modelo acontece aqui.
+
+    Erros: 404 quando a descoberta não existe e 409 quando ela não está em 'quebra' ou já foi
+    cadastrada no backlog. Devolve ``{ok, discovery, tasks}``.
+    """
+    ctx = discoveries.require(discovery_id)
+    tasks = discoveries.save_breakdown(ctx, body)
+    return JSONResponse({"ok": True, "discovery": ctx.summary(), "tasks": tasks})
+
+
+@app.post("/api/discoveries/{discovery_id}/backlog")
+async def register_discovery_backlog_endpoint(discovery_id: str) -> JSONResponse:
+    """Cadastra as tarefas marcadas no backlog e conclui a descoberta.
+
+    Cada tarefa marcada vira uma run pelo mesmo caminho de ``POST /api/runs``, herdando o
+    repositório, a branch base, a conexão, o modelo, o esforço e o teto de tokens da descoberta.
+    O título é o numerado pelo servidor ('N de M — título') e **PRD.md e ADR.md entram nos
+    anexos da própria run**. Com a chave 'juntar numa tarefa só' ligada, as marcadas viram UMA
+    run só.
+
+    **As runs nascem PARADAS no backlog**: nada inicia sozinho e nenhuma issue é aberta no
+    GitHub. A descoberta passa para 'concluida'.
+
+    Erros: 404 quando a descoberta não existe e 409 em português quando ela não está em
+    'quebra', quando a quebra ainda não foi gerada, quando nenhuma tarefa está marcada ou quando
+    ela **já foi cadastrada** — cadastrar duas vezes não duplica run nenhuma. Devolve
+    ``{ok, discovery, tasks}``.
+    """
+    ctx = discoveries.require(discovery_id)
+    tasks = await discoveries.register_backlog(ctx)
+    return JSONResponse({"ok": True, "discovery": ctx.summary(), "tasks": tasks})
 
 
 app.mount("/", StaticFiles(directory=str(WEB_DIR), html=True), name="web")

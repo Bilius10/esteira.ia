@@ -330,3 +330,162 @@
   .disc-doc-foot .small { flex: 1 1 100%; }
   .disc-doc-foot .btn { width: 100%; }
 }
+
+/* ── Fase 3: quebra em tarefas ───────────────────────────────────────────────
+   A tela #/descobertas/:id/quebra: a lista das tarefas na ordem de execução à
+   esquerda e o painel fixo à direita (a grade .disc-prd invertida). Reusa a
+   .disc-side, o .disc-card, o .disc-foot, as migalhas .disc-steps e as etiquetas
+   .tags/.tag da base. Só variáveis de styles.css: nenhuma cor literal, e todo
+   controle clicável com 44 px.                                                 */
+
+/* A grade invertida: a lista estica e o painel fica fixo à direita. */
+.disc-prd.disc-quebra { grid-template-columns: minmax(0, 1fr) 300px; }
+
+.disc-tasks { display: flex; flex-direction: column; gap: 10px; }
+
+/* O anúncio da posição nova para o leitor de tela (e para quem só olha). */
+.disc-live { min-height: 18px; font-size: 13px; color: var(--muted); }
+
+/* ── Cartão de uma tarefa: caixa de marcar, número, título e etiquetas ── */
+.disc-task {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 12px 16px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--panel);
+}
+.disc-task > input[type=checkbox] {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  margin-top: 3px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.disc-task .num {
+  flex: none;
+  font: 600 15px/1.5 var(--font-display);
+  color: var(--accent-text);
+}
+.disc-task .main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.disc-task h2 { font-size: 15px; font-weight: 600; }
+
+/* 'depende da N' é a etiqueta amarela: a dependência já validada pelo servidor. */
+.disc-task .tags .tag.dep {
+  border: 1px solid var(--yellow-line);
+  background: var(--yellow-bg);
+  color: var(--yellow);
+}
+
+/* Tarefa desmarcada: tracejada e apagada — ela não vira run no cadastro. */
+.disc-task.off { border-style: dashed; border-color: var(--field); opacity: .7; }
+
+/* Arrasto: o cartão que saiu e o alvo onde ele entra. */
+.disc-task.dragging { opacity: .5; border-color: var(--accent-text); }
+.disc-task.over { border-color: var(--accent-text); background: var(--panel2); }
+
+/* 'Subir', 'Descer' e 'Editar': a alternativa por teclado ao arrasto, com 44 px. */
+.disc-task .acts { flex: none; display: flex; flex-wrap: wrap; gap: 6px; }
+.disc-task .acts .btn { min-height: 44px; font-size: 13px; }
+
+/* ── Edição no próprio cartão: título, contexto, o que fazer e os critérios ── */
+.disc-task-edit { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
+.disc-task-edit .key { font-size: 12px; color: var(--dim); }
+.disc-task-edit input[type=text],
+.disc-task-edit textarea {
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid var(--field);
+  border-radius: 8px;
+  background: var(--panel2);
+  color: var(--text);
+  font-size: 14px;
+  line-height: 1.5;
+}
+.disc-task-edit input[type=text] { min-height: 44px; padding: 0 12px; }
+.disc-task-edit textarea { resize: vertical; }
+.disc-task-edit input:focus, .disc-task-edit textarea:focus { border-color: var(--accent); }
+.disc-task-edit .btn { min-height: 44px; align-self: flex-start; margin-top: 4px; }
+
+/* ── Painel lateral: as três linhas fixas, a chave e o aviso ── */
+.disc-facts {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.disc-quebra .disc-side .rule { height: 1px; background: var(--border); }
+
+/* 'Juntar numa tarefa só': um botão com aria-pressed, não um checkbox escondido. */
+.disc-switch {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+.disc-switch .knob {
+  position: relative;
+  flex: 0 0 34px;
+  width: 34px;
+  height: 20px;
+  border-radius: 999px;
+  background: var(--field);
+}
+.disc-switch .knob::after {
+  content: '';
+  position: absolute;
+  left: 2px;
+  top: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--text);
+}
+.disc-switch[aria-pressed="true"] { color: var(--accent-text); }
+.disc-switch[aria-pressed="true"] .knob { background: var(--accent); }
+.disc-switch[aria-pressed="true"] .knob::after { left: 16px; }
+.disc-switch[disabled] { opacity: .55; cursor: default; }
+
+/* O aviso de paralelismo, no mesmo amarelo de .disc-card.conflict. */
+.disc-par {
+  margin-top: auto;
+  padding: 11px 13px;
+  border: 1px solid var(--yellow-line);
+  border-radius: 10px;
+  background: var(--yellow-bg);
+  color: var(--yellow);
+  font-size: 13px;
+}
+.disc-par .small { display: block; margin-top: 3px; color: var(--muted); }
+
+/* Rodapé: 'N marcadas' estica e os dois botões ficam à direita. */
+.disc-quebra .disc-foot .count { flex: 1; }
+.disc-quebra .disc-foot .btn { flex: none; min-height: 44px; }
+
+/* ── Estreito: uma coluna só, com o painel depois da lista ── */
+@media (max-width: 760px) {
+  .disc-prd.disc-quebra { grid-template-columns: minmax(0, 1fr); }
+  .disc-quebra .disc-side { order: 1; }
+  .disc-quebra .disc-side .disc-par { margin-top: 0; }
+  .disc-task { flex-wrap: wrap; }
+  .disc-task .acts { width: 100%; }
+  .disc-task .acts .btn { flex: 1 1 0; }
+  .disc-quebra .disc-foot .count { flex: 1 1 100%; }
+  .disc-quebra .disc-foot .btn { width: 100%; }
+}

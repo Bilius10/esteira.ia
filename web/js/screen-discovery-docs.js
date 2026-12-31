@@ -247,8 +247,9 @@ function _build(root) {
   const status = el('p', { class: 'small' });
   page.appendChild(status);
 
-  // ── migalhas das fases: só spans. Em ``adr_revisao`` as telas das fases 1 e 2 redirecionam
-  // de volta para cá, então um link para elas só daria a volta.
+  // ── migalhas das fases: as telas das fases 1 e 2 redirecionam de volta para cá enquanto o
+  // status é ``adr_revisao``, então um link para elas só daria a volta; 'Quebra' é link porque
+  // a fase 3 tem tela própria (a rota só abre depois da aprovação, que muda o status).
   page.appendChild(el('nav', { class: 'disc-steps', 'aria-label': 'Fases da descoberta' },
     el('span', { text: 'Contexto ✓' }),
     el('span', { class: 'sep', text: '›' }),
@@ -256,7 +257,7 @@ function _build(root) {
     el('span', { class: 'sep', text: '›' }),
     el('span', { class: 'on', 'aria-current': 'page', text: 'ADR' }),
     el('span', { class: 'sep', text: '›' }),
-    el('span', { class: 'next', text: 'Quebra' }),
+    el('a', { class: 'next', href: `#/descobertas/${_id}/quebra`, text: 'Quebra' }),
     el('span', { class: 'sep', text: '›' }),
     el('span', { class: 'next', text: 'Backlog' })));
 
@@ -506,8 +507,11 @@ function _syncRoute(d) {
   } else if (status === 'rascunho' || status.startsWith('prd_')) {
     // Pilar reaberto (ou PRD ainda em aberto): a fase 1 é a tela certa.
     _goTo(`#/descobertas/${_id}`);
+  } else if (status === 'quebra') {
+    // ADR aprovado: a quebra em tarefas é a tela da fase 3.
+    _goTo(`#/descobertas/${_id}/quebra`);
   } else {
-    // 'quebra', 'concluida', 'abandonada': a fase 3 ainda não tem tela.
+    // 'concluida', 'abandonada': não há mais documento para revisar aqui.
     _goTo('#/descobertas');
   }
   return true;
@@ -578,8 +582,8 @@ async function _approve() {
   try {
     await api.writeDiscoveryDoc(_id, 'adr', { content: markdown, approve: true });
     showToast('PRD e ADR aprovados. A descoberta seguiu para a quebra em tarefas.');
-    // A fase 3 ainda não tem tela: a lista é o destino.
-    _goTo('#/descobertas');
+    // A fase 3 tem tela própria: a quebra em tarefas é o destino.
+    _goTo(`#/descobertas/${_id}/quebra`);
   } catch (err) {
     // Inclui o 409 do corte do ADR (seção vazia ou menos de duas opções completas).
     showToast(err.message);

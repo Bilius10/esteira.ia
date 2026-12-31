@@ -44,7 +44,9 @@ coluna das tabelas antigas muda), que um banco já existente ganha sem perder na
 ``discoveries`` (o registro, com o status controlado por um CHECK), ``discovery_rounds`` (as
 rodadas de entrevista, ``n`` sequencial por descoberta), ``discovery_docs`` (o PRD e o ADR
 versionados; a versão corrente é a de maior ``version`` e ``approved_at`` preenchido a
-congela) e ``discovery_tasks`` (as tarefas geradas pela quebra, que nasce vazia). As chaves
+congela) e ``discovery_tasks`` (as tarefas geradas pela quebra, uma linha por tarefa, com o
+payload calculado pelo servidor e o ``run_id`` preenchido quando a tarefa vira run no cadastro
+do backlog). As chaves
 estrangeiras usam ``ON DELETE CASCADE`` (linhas filhas) e ``ON DELETE SET NULL``
 (repositório, conexão e run), para apagar um deles nunca quebrar com
 ``PRAGMA foreign_keys = ON``.
@@ -221,6 +223,9 @@ CREATE TABLE IF NOT EXISTS discoveries (
     attachments_json TEXT,
     token_budget     INTEGER,
     tokens           INTEGER NOT NULL DEFAULT 0,
+    -- A chave 'juntar numa tarefa só' da tela da quebra, marcada pela pessoa e gravada pelo
+    -- servidor: com ela ligada, as tarefas marcadas viram UMA run só no backlog.
+    join_tasks       INTEGER NOT NULL DEFAULT 0,
     wait_since       REAL,
     created_at       REAL NOT NULL,
     updated_at       REAL,
@@ -270,14 +275,16 @@ CREATE TABLE IF NOT EXISTS discovery_docs (
     UNIQUE (discovery_id, kind, version)
 );
 
--- Tarefas do backlog geradas pela quebra da descoberta. A tabela nasce vazia: a criação
--- efetiva das tarefas vem numa tarefa posterior; aqui só existe o lugar delas.
+-- Tarefas do backlog geradas pela quebra da descoberta. A tabela nasce vazia e é preenchida
+-- pela fase 3: ``replace_discovery_tasks`` regrava a lista inteira (``ordem`` de 1 a N pela
+-- posição) e ``save_discovery_task_runs`` liga cada linha à run criada no cadastro.
 CREATE TABLE IF NOT EXISTS discovery_tasks (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     discovery_id TEXT NOT NULL REFERENCES discoveries(id) ON DELETE CASCADE,
     ordem        INTEGER NOT NULL,
-    -- Payload inteiro da tarefa do backlog (título, descrição e o que mais a quebra gerar):
-    -- título e descrição soltos não comportariam o que as próximas entregas gravam aqui.
+    -- Payload inteiro da tarefa do backlog, calculado pelo SERVIDOR em breakdown_rubric
+    -- (ordem, titulo, contexto, o_que_fazer, criterios, criterios_total, depende_de, tamanho,
+    -- marcada e a descrição pronta): título e descrição soltos não comportariam tudo isso.
     payload_json TEXT,
     run_id       TEXT REFERENCES runs(id) ON DELETE SET NULL,
     created_at   REAL NOT NULL,
@@ -332,7 +339,10 @@ def init_db(db_path: str | None = None) -> sqlite3.Connection:
     versão intermediária ganhá-las sem recriar a tabela. A coluna ``discovery_docs.manual_at``
     (marca da edição manual do documento na tela de revisão) entra pelo mesmo caminho: a
     migração é estritamente aditiva e idempotente — nada é recriado, nada é apagado e rodar
-    ``init_db`` de novo sobre o mesmo banco não muda coisa alguma. A fase do ADR não exigiu migração
+    ``init_db`` de novo sobre o mesmo banco não muda coisa alguma. A coluna
+    ``discoveries.join_tasks`` (a chave 'juntar numa tarefa só' da tela da quebra, desligada nas
+    descobertas já gravadas) entra pelo mesmo caminho: migração estritamente aditiva e
+    idempotente, e um banco existente continua abrindo sem nada recriado. A fase do ADR não exigiu migração
     nenhuma: o card do ADR (seções, opções, conflitos com a decisão do usuário, trechos e
     perguntas pendentes) mora em ``discovery_rounds.scorecard_json``, a mesma coluna que a
     fase do PRD já usava para o scorecard da rubrica.
@@ -372,6 +382,9 @@ def init_db(db_path: str | None = None) -> sqlite3.Connection:
             _ensure_column(conn, "discoveries", "base_branch", "TEXT NOT NULL DEFAULT 'main'")
             # Marca da edição manual do documento (NULL nos documentos já gravados pelo agente).
             _ensure_column(conn, "discovery_docs", "manual_at", "REAL")
+            # Chave 'juntar numa tarefa só' da tela da quebra (desligada nas descobertas já
+            # gravadas): aditiva e idempotente, como as colunas acima.
+            _ensure_column(conn, "discoveries", "join_tasks", "INTEGER NOT NULL DEFAULT 0")
         _conn = conn
     return conn
 
@@ -1182,9 +1195,14 @@ _DISCOVERY_FINAL_STATUSES = (DiscoveryStatus.CONCLUIDA.value, DiscoveryStatus.AB
 
 
 def _discovery_row_to_dict(row: sqlite3.Row) -> dict:
-    """Linha de ``discoveries`` como dict, com ``attachments`` desserializado ([] quando NULL)."""
+    """Linha de ``discoveries`` como dict, com ``attachments`` desserializado ([] quando NULL).
+
+    ``join_tasks`` volta como booleano: no banco ela é um inteiro (0/1) e quem a lê é o registro
+    em memória da descoberta.
+    """
     data = dict(row)
     data["attachments"] = _loads(data.pop("attachments_json")) or []
+    data["join_tasks"] = bool(data.get("join_tasks"))
     return data
 
 
@@ -1240,6 +1258,8 @@ def save_discovery(data: dict) -> None:
         "attachments_json": _dumps(list(data.get("attachments") or [])),
         "token_budget": data.get("token_budget"),
         "tokens": int(data.get("tokens") or 0),
+        # A chave 'juntar numa tarefa só' é gravada como inteiro (0/1).
+        "join_tasks": 1 if data.get("join_tasks") else 0,
         "wait_since": data.get("wait_since"),
         "started_at": data.get("started_at"),
         "ended_at": data.get("ended_at"),
@@ -1499,10 +1519,78 @@ def adr_number(discovery_id: str) -> int:
 
 
 def list_discovery_tasks(discovery_id: str) -> list[dict]:
-    """Tarefas geradas pela descoberta, por ``ordem``. Só leitura: a tabela nasce vazia."""
+    """Tarefas da quebra da descoberta, por ``ordem``, com o ``payload`` desserializado."""
     rows = _fetchall("SELECT * FROM discovery_tasks WHERE discovery_id = ? ORDER BY ordem",
                      (discovery_id,))
     return [_discovery_task_to_dict(r) for r in rows]
+
+
+def replace_discovery_tasks(discovery_id: str, payloads: Sequence[Any]) -> list[dict]:
+    """Regrava a lista inteira de tarefas da descoberta, numa ÚNICA transação.
+
+    Apaga as linhas da descoberta e insere uma por payload, com ``ordem`` de 1 a N **pela
+    posição na lista** — é o que faz a reordenação feita na tela virar numeração nova — e o
+    payload serializado por ``_dumps`` em ``payload_json``, com ``created_at``/``updated_at``
+    no horário atual. Devolve a lista relida por ``list_discovery_tasks``.
+
+    **Só serve para a lista ainda NÃO cadastrada no backlog:** apagar as linhas descarta o
+    vínculo ``run_id``, então quem confere se alguma tarefa já virou run é o chamador (ver
+    ``count_registered_discovery_tasks``).
+    """
+    conn = _get_conn()
+    now = time.time()
+    with _lock, conn:
+        conn.execute("DELETE FROM discovery_tasks WHERE discovery_id = ?", (discovery_id,))
+        for index, payload in enumerate(payloads or ()):
+            conn.execute(
+                "INSERT INTO discovery_tasks (discovery_id, ordem, payload_json, created_at, "
+                "updated_at) VALUES (?, ?, ?, ?, ?)",
+                (discovery_id, index + 1, _dumps(payload), now, now),
+            )
+    return list_discovery_tasks(discovery_id)
+
+
+def count_registered_discovery_tasks(discovery_id: str) -> int:
+    """Quantas tarefas da descoberta já viraram run (``run_id`` preenchido).
+
+    É a precondição de idempotência do cadastro no backlog: maior que zero significa que a
+    descoberta já foi cadastrada, e um segundo pedido responde 409 sem duplicar run nenhuma.
+    """
+    rows = _fetchall(
+        "SELECT COUNT(*) FROM discovery_tasks WHERE discovery_id = ? AND run_id IS NOT NULL",
+        (discovery_id,),
+    )
+    return int(rows[0][0])
+
+
+def save_discovery_task_runs(
+    discovery_id: str, items: Sequence[tuple[int, RunState, TaskInput]]
+) -> None:
+    """Grava as runs da quebra e liga cada tarefa à sua run, numa ÚNICA transação.
+
+    Cada item é ``(ordem, run, task_input)``: a run é gravada com o mesmo ``_write_run`` das
+    demais (nasce parada, em ``backlog``, sem ``started_at``) e ``discovery_tasks.run_id`` é
+    preenchido pela chave ``discovery_id`` + ``ordem``, junto de ``updated_at``. A mesma run
+    pode aparecer em mais de uma ordem — é a chave 'juntar numa tarefa só' — e nesse caso ela é
+    gravada uma vez só e vinculada a todas elas.
+
+    Mesmo padrão de ``create_repo_with_issues``: **nada é publicado aqui**. Quem chama publica
+    as runs (``engine.publish_run``) depois do commit, para nunca sobrar metade das runs no ar
+    sem o vínculo com a tarefa da descoberta.
+    """
+    conn = _get_conn()
+    now = time.time()
+    written: set[str] = set()
+    with _lock, conn:
+        for ordem, run, task_input in items:
+            if run.task_id not in written:
+                _write_run(conn, run, task_input)
+                written.add(run.task_id)
+            conn.execute(
+                "UPDATE discovery_tasks SET run_id = ?, updated_at = ? "
+                "WHERE discovery_id = ? AND ordem = ?",
+                (run.task_id, now, discovery_id, int(ordem)),
+            )
 
 
 def get_discovery_full(discovery_id: str) -> dict | None:

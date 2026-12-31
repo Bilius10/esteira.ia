@@ -1,10 +1,15 @@
 # Esteira.IA Local
 
-Ferramenta local que automatiza um fluxo de desenvolvimento como uma **esteira de
-agentes de IA**: recebe uma tarefa, passa por 4 agentes isolados
-(**Analyst → Planner → Coder → Reviewer**), intercala passos determinísticos
-(clonar repo, criar branch, rodar testes, lint, abrir Pull Request, monitorar CI)
-e acompanha tudo em um **Kanban board em tempo real**.
+Ferramenta local que automatiza desenvolvimento com **agentes de IA**, em dois fluxos:
+
+- **Da tarefa ao Pull Request.** A tarefa passa por 4 agentes isolados
+  (**Analyst → Planner → Coder → Reviewer**), intercalados com passos determinísticos
+  (clonar repo, criar branch, rodar testes, lint, abrir Pull Request, monitorar CI),
+  e você acompanha tudo em um **Kanban board em tempo real**.
+- **Da ideia ao backlog.** A **Descoberta** começa de uma ideia ainda vaga: o agente de
+  **Produto** pergunta até o PRD fechar, o de **Arquitetura** lê o repositório e escreve o
+  ADR, e o de **Quebra** divide o resultado em tarefas que entram no backlog — de onde
+  seguem pelo fluxo de cima.
 
 Os agentes funcionam com **o provedor de LLM que você cadastrar na tela de Conexões**: um
 programa CLI com a assinatura que você já tem (Claude ou Codex), uma API paga por uso

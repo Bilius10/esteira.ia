@@ -350,7 +350,7 @@ async function _loadTask(taskId) {
   _issue = input.issue || null;
   _completing = Boolean(input.issue && input.needs_completion);
   _nodes.heading.textContent = _completing ? 'Completar os dados da tarefa' : 'Editar tarefa';
-  document.title = `${_nodes.heading.textContent} · Esteira Agêntica`;
+  document.title = `${_nodes.heading.textContent} · Esteira.IA`;
   _nodes.submit.textContent = _completing ? 'Salvar' : 'Salvar';
   if (_issue) {
     _nodes.issueHint.textContent = `Título e descrição vieram da issue #${Number(_issue.number)}.`
@@ -392,7 +392,7 @@ export const taskFormScreen = {
     _initial = null;
     _leaving = false;
     _build(root, { editing: Boolean(_taskId) });
-    document.title = `${_taskId ? 'Editar tarefa' : 'Nova tarefa'} · Esteira Agêntica`;
+    document.title = `${_taskId ? 'Editar tarefa' : 'Nova tarefa'} · Esteira.IA`;
     window.addEventListener('beforeunload', _onBeforeUnload);
     api.fetchHealth()
       .then((health) => { _limits = (health && health.attachments) || null; })

@@ -455,7 +455,7 @@ export const connectionFormScreen = {
     _autoName = '';
     _leaving = false;
     _initial = null;
-    document.title = `${_connId ? 'Editar conexão' : 'Nova conexão'} · Esteira Agêntica`;
+    document.title = `${_connId ? 'Editar conexão' : 'Nova conexão'} · Esteira.IA`;
     _build(root);
     try {
       const { kinds } = await api.fetchConnectionKinds();

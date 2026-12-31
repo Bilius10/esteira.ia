@@ -643,7 +643,7 @@ async function _load() {
   if (round) _loadDraft(round);
   else _draft = [];
   _leaving = false;
-  document.title = `${detail.title || 'Descoberta'} · Esteira Agêntica`;
+  document.title = `${detail.title || 'Descoberta'} · Esteira.IA`;
   _paint();
 
   // Descoberta encerrada e lida do banco não tem eventos para acompanhar.
@@ -670,7 +670,7 @@ export const discoveryAdrScreen = {
     _busy = false;
     _leaving = false;
     _savedAt = null;
-    document.title = 'Descoberta · Esteira Agêntica';
+    document.title = 'Descoberta · Esteira.IA';
     _build(root);
     _paint();
     _load();

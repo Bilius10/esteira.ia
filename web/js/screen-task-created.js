@@ -11,7 +11,7 @@ let _taskId = null;
 export const taskCreatedScreen = {
   async mount(root, params) {
     _taskId = params.id;
-    document.title = 'Tarefa criada · Esteira Agêntica';
+    document.title = 'Tarefa criada · Esteira.IA';
     const page = el('main', { class: 'page mid' });
     const box = el('div', { class: 'empty' });
     box.appendChild(el('h1', { text: 'Tarefa criada' }));

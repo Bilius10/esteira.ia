@@ -1,3 +1,3 @@
-"""Esteira Agêntica Local — pacote da aplicação."""
+"""Esteira.IA Local — pacote da aplicação."""
 
 __version__ = "0.1.0"

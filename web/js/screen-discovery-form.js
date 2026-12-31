@@ -385,7 +385,7 @@ export const discoveryFormScreen = {
     _leaving = false;
     _createdId = null;
     _build(root);
-    document.title = 'Nova descoberta · Esteira Agêntica';
+    document.title = 'Nova descoberta · Esteira.IA';
     window.addEventListener('beforeunload', _onBeforeUnload);
     api.fetchHealth()
       .then((health) => { _limits = (health && health.attachments) || null; })

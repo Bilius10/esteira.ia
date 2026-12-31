@@ -472,7 +472,7 @@ function _subText() {
 function _paint() {
   if (!_run || !_nodes) return;
   _nodes.title.textContent = _run.title || 'Tarefa';
-  document.title = `${_run.title || 'Tarefa'} · Esteira Agêntica`;
+  document.title = `${_run.title || 'Tarefa'} · Esteira.IA`;
   _nodes.sub.textContent = _subText();
   _paintSituation();
   const done = progress(_run);

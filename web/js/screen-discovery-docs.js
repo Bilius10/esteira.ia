@@ -642,7 +642,7 @@ async function _load() {
   // A descoberta pode ter saído de ``adr_revisao`` antes desta leitura.
   if (_syncRoute(detail)) return;
   _leaving = false;
-  document.title = `${detail.title || 'Descoberta'} · Esteira Agêntica`;
+  document.title = `${detail.title || 'Descoberta'} · Esteira.IA`;
   _paint();
 
   // Descoberta encerrada e lida do banco não tem eventos para acompanhar.
@@ -669,7 +669,7 @@ export const discoveryDocsScreen = {
     _leaving = false;
     _editing = { prd: false, adr: false };
     _drafts = { prd: '', adr: '' };
-    document.title = 'PRD e ADR · Esteira Agêntica';
+    document.title = 'PRD e ADR · Esteira.IA';
     _build(root);
     _paint();
     _load();

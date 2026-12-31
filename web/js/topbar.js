@@ -58,7 +58,7 @@ export function renderTopbar(root, { repoOf = () => null } = {}) {
   _root = root;
   _repoOf = repoOf;
   root.textContent = '';
-  root.appendChild(el('a', { class: 'logo', href: '#/', text: 'Esteira Agêntica' }));
+  root.appendChild(el('a', { class: 'logo', href: '#/', text: 'Esteira.IA' }));
 
   const nav = el('nav', { class: 'nav', 'aria-label': 'Principal' });
   for (const link of LINKS) {

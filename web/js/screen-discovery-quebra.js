@@ -664,7 +664,7 @@ async function _load() {
   _editing.clear();
   _dirty = false;
   _leaving = false;
-  document.title = `${detail.title || 'Descoberta'} · Esteira Agêntica`;
+  document.title = `${detail.title || 'Descoberta'} · Esteira.IA`;
   _paint();
 
   // Descoberta encerrada e lida do banco não tem eventos para acompanhar.
@@ -694,7 +694,7 @@ export const discoveryQuebraScreen = {
     _dirty = false;
     _editing = new Set();
     _dragKey = null;
-    document.title = 'Quebra em tarefas · Esteira Agêntica';
+    document.title = 'Quebra em tarefas · Esteira.IA';
     _build(root);
     _paint();
     _load();

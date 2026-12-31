@@ -433,7 +433,7 @@ export const boardScreen = {
     init();
     _root = root;
     _selected = _selected === null ? _readStored() : _selected;
-    document.title = 'Quadro · Esteira Agêntica';
+    document.title = 'Quadro · Esteira.IA';
     if (_loaded) _render();
     else _start();
   },

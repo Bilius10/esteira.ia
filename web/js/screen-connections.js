@@ -172,7 +172,7 @@ async function _load() {
 export const connectionsScreen = {
   mount(root) {
     _root = root;
-    document.title = 'Conexões · Esteira Agêntica';
+    document.title = 'Conexões · Esteira.IA';
     const page = el('main', { class: 'page mid' });
     page.appendChild(el('h1', { text: 'Conexões' }));
     page.appendChild(el('div', { class: 'skel', style: 'height: 80px' }));

@@ -89,7 +89,7 @@ async def _lifespan(_: FastAPI):
         await asyncio.gather(*loops, return_exceptions=True)
 
 
-app = FastAPI(title="Esteira Agêntica Local", version="0.3.0", lifespan=_lifespan)
+app = FastAPI(title="Esteira.IA Local", version="0.3.0", lifespan=_lifespan)
 
 
 class NoCacheStatic(BaseHTTPMiddleware):

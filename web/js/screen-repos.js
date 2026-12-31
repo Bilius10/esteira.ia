@@ -129,7 +129,7 @@ async function _load() {
 export const reposScreen = {
   mount(root) {
     _root = root;
-    document.title = 'Repositórios · Esteira Agêntica';
+    document.title = 'Repositórios · Esteira.IA';
     const page = el('main', { class: 'page mid' });
     page.appendChild(el('h1', { text: 'Repositórios' }));
     page.appendChild(el('div', { class: 'skel', style: 'height: 80px' }));

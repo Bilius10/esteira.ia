@@ -330,7 +330,7 @@ export const repoFormScreen = {
     _issues = [];
     _initial = null;
     _leaving = false;
-    document.title = `${_repoId ? 'Editar repositório' : 'Cadastrar repositório'} · Esteira Agêntica`;
+    document.title = `${_repoId ? 'Editar repositório' : 'Cadastrar repositório'} · Esteira.IA`;
     _build(root);
     await _config.reloadConnections();
     if (!_repoId) {

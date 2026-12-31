@@ -61,10 +61,14 @@ function _item(d) {
   return el('li', {}, info, open);
 }
 
-function _head() {
+// O botão do topo só aparece com a lista cheia: no estado vazio o da caixa já é a
+// chamada da tela, e dois botões iguais na mesma dobra competem entre si.
+function _head(withButton) {
   const head = el('div', { class: 'row between' });
   head.appendChild(el('h1', { text: 'Descobertas' }));
-  head.appendChild(el('a', { class: 'btn main', href: '#/descobertas/nova', text: 'Nova descoberta' }));
+  if (withButton) {
+    head.appendChild(el('a', { class: 'btn main', href: '#/descobertas/nova', text: 'Nova descoberta' }));
+  }
   return head;
 }
 
@@ -85,7 +89,7 @@ function _paint(items) {
   }
   _root.textContent = '';
   const page = el('main', { class: 'page mid' });
-  page.appendChild(_head());
+  page.appendChild(_head(items.length > 0));
 
   if (!items.length) {
     _list = null;
@@ -135,9 +139,9 @@ export const discoveriesScreen = {
     _root = root;
     _items = [];
     _list = null;
-    document.title = 'Descobertas · Esteira Agêntica';
+    document.title = 'Descobertas · Esteira.IA';
     const page = el('main', { class: 'page mid' });
-    page.appendChild(_head());
+    page.appendChild(_head(false));   // carregando: ainda não se sabe se a lista tem item
     page.appendChild(el('div', { class: 'skel', style: 'height: 80px' }));
     root.appendChild(page);
     _load();

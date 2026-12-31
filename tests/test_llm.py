@@ -467,7 +467,7 @@ def test_provedor_do_claude_repassa_o_pedido(monkeypatch, tmp_path):
     seen = {}
 
     async def fake_run(model, system_prompt, user_message, effort, workspace, on_activity,
-                       resume_session=None):
+                       resume_session=None, no_tools=False):
         seen.update(model=model, system=system_prompt, user=user_message, effort=effort,
                     workspace=workspace, on_activity=on_activity)
         return llm_base.AgentResult("pronto", 4, 5)
@@ -595,7 +595,7 @@ def test_claude_cli_continua_com_o_retry_do_call_agent(monkeypatch, tmp_path):
     requests = []
 
     async def fake_run(model, system_prompt, user_message, effort, workspace, on_activity,
-                       resume_session=None):
+                       resume_session=None, no_tools=False):
         requests.append(user_message)
         item = outcomes.pop(0)
         if isinstance(item, BaseException):
@@ -674,7 +674,7 @@ def _cli_answers(monkeypatch, *texts):
     seen = []
 
     async def fake_run(model, system_prompt, user_message, effort, workspace, on_activity,
-                       resume_session=None):
+                       resume_session=None, no_tools=False):
         seen.append(user_message)
         text = queue.pop(0) if len(queue) > 1 else queue[0]
         return llm_base.AgentResult(text, 4, 5)
@@ -1244,7 +1244,7 @@ def test_provedor_passa_a_sessao_pedida(monkeypatch, tmp_path):
     seen = {}
 
     async def fake_run(model, system_prompt, user_message, effort, workspace, on_activity,
-                       resume_session=None):
+                       resume_session=None, no_tools=False):
         seen["resume"] = resume_session
         return llm_base.AgentResult("pronto", 1, 1)
     monkeypatch.setattr(claude_cli, "run_agent_async", fake_run)

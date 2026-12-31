@@ -130,7 +130,7 @@ export const notificationsScreen = {
   mount(root) {
     _root = root;
     _list = null;
-    document.title = 'Notificações · Esteira Agêntica';
+    document.title = 'Notificações · Esteira.IA';
     _render();
     _load();
     _unsubscribe = attention.subscribe(_render);

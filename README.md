@@ -1,4 +1,4 @@
-# Esteira Agêntica Local
+# Esteira.IA Local
 
 Ferramenta local que automatiza um fluxo de desenvolvimento como uma **esteira de
 agentes de IA**: recebe uma tarefa, passa por 4 agentes isolados

@@ -9,7 +9,10 @@ sem ``status``), ``Discovery`` (o registro do servidor), ``DiscoveryRound`` e
 ``DiscoveryAnswersRequest`` (as rodadas de entrevista) e ``DiscoveryDoc`` /
 ``DiscoveryDocRequest`` (o PRD e o ADR versionados). A rodada de Produto tem ainda
 ``DiscoveryQuestion`` (a pergunta ligada a um item da rubrica), ``DiscoveryScoreEntry`` e
-``ProductRoundOutput`` (o contrato de saída do agente de Produto).
+``ProductRoundOutput`` (o contrato de saída do agente de Produto). A rodada de Arquitetura
+acrescenta ``AdrOption`` e ``AdrConflict`` (as opções do ADR e o conflito com o PRD),
+``ArchitectRoundOutput`` (o contrato de saída do agente de Arquitetura) e
+``DiscoveryConflictRequest`` (a decisão da pessoa sobre um conflito).
 
 Os contratos de handoff entre as etapas (analyst_output, plan_output, ...) também
 ficam aqui.
@@ -18,7 +21,7 @@ from __future__ import annotations
 
 import uuid
 from enum import Enum
-from typing import Any, Optional, Union
+from typing import Any, Literal, Optional, Union
 
 from pydantic import BaseModel, Field, SecretStr, model_validator
 
@@ -368,10 +371,16 @@ class DiscoveryRound(BaseModel):
     phase: DiscoveryPhase
     questions: list[DiscoveryQuestion] = Field(default_factory=list)
     answers: list[str] = Field(default_factory=list)
-    # Avaliação da rodada, preenchida pelo SERVIDOR com
-    # ``{itens, porcentagem, pilares, fechados, pronto, travada, abertos}`` (ver
-    # ``app/processes/prd_rubric.py``). ``None`` enquanto ninguém a preencheu: ``None`` não é
-    # o mesmo que "avaliada e vazia".
+    # Avaliação da rodada, preenchida pelo SERVIDOR — nunca pelo modelo. O conteúdo depende da
+    # fase da rodada:
+    #  * fase ``prd``: o scorecard da rubrica, com
+    #    ``{itens, porcentagem, pilares, fechados, pronto, travada, abertos}``
+    #    (ver ``app/processes/prd_rubric.py``);
+    #  * fase ``adr``: o **card do ADR**, com
+    #    ``{secoes, opcoes, conflitos, trechos, perguntas_pendentes, faltando, pronto, travada}``
+    #    (ver ``app/processes/adr_rubric.py``).
+    # Nos dois casos quem calcula ``pronto``, ``faltando`` e ``travada`` é o servidor.
+    # ``None`` enquanto ninguém a preencheu: ``None`` não é o mesmo que "avaliada e vazia".
     scorecard: Optional[dict[str, Any]] = None
     notes: str = ""
     asked_at: Optional[float] = None
@@ -427,6 +436,84 @@ class Excerpt(BaseModel):
     start: int
     end: int
     why: str = ""
+
+
+# ──────────────────── contratos da fase do ADR (Arquiteto) ────────────────────
+class AdrOption(BaseModel):
+    """Uma alternativa avaliada na seção 'Opções consideradas' do ADR.
+
+    O ADR só fecha com pelo menos duas opções e **cada uma com prós E contras**: opção sem
+    contras não é alternativa, é propaganda. Quem conta as opções completas é o servidor, em
+    ``app/processes/adr_rubric.py`` (``options_without_pros_and_cons`` e ``is_ready``) — a
+    resposta do modelo não decide se o documento está pronto.
+
+    As duas listas nascem vazias de propósito: uma opção pela metade continua entrando no
+    card da rodada, para o 409 da aprovação poder dizer exatamente qual delas está incompleta.
+    """
+
+    titulo: str
+    pros: list[str] = Field(default_factory=list)
+    contras: list[str] = Field(default_factory=list)
+
+
+class AdrConflict(BaseModel):
+    """Uma dúvida de PRODUTO levantada pelo Arquiteto contra o PRD já aprovado.
+
+    O agente de Arquitetura só pode fazer perguntas técnicas. Quando ele esbarra em algo de
+    produto — uma seção vaga, contraditória ou incompatível com o que leu no repositório — ele
+    **não pergunta**: emite um conflito apontando o pilar do PRD. ``pergunta`` guarda
+    justamente a dúvida que ele não podia perguntar, para a pessoa ler na hora de decidir.
+
+    ``pilar`` é o id do pilar da rubrica (``1`` a ``6``) e ``secao`` é o rótulo da seção
+    correspondente, **sempre preenchido pelo servidor** a partir de ``prd_rubric.PILLARS_BY_ID``
+    (o modelo não escolhe o rótulo). Note que a decisão da pessoa (``reabrir`` ou ``aceitar``)
+    não existe aqui: ela é gravada no card da rodada pelo servidor, nunca proposta na resposta.
+    """
+
+    pilar: str
+    secao: str = ""
+    descricao: str
+    pergunta: str = ""
+
+
+class ArchitectRoundOutput(BaseModel):
+    """Resposta do agente de Arquitetura em uma rodada da descoberta.
+
+    ``adr`` é um markdown por seção do MADR (com ``consequencias_boas`` e
+    ``consequencias_ruins`` separadas), ``opcoes`` são as alternativas estruturadas,
+    ``perguntas`` são técnicas e carregam em ``item`` a chave da seção do ADR a que servem,
+    ``conflitos`` são as dúvidas de produto e ``trechos`` são as linhas lidas no clone — o
+    modelo indica ``file``/``start``/``end``/``why`` em vez de copiar código na resposta.
+
+    Qualquer porcentagem, progresso, cobertura ou "pronto" que venha na resposta é IGNORADA
+    (entra como campo extra e o pydantic descarta): isso simplesmente não existe no contrato.
+    Quem monta o documento, conta as opções, descobre as seções vazias e decide se o ADR pode
+    ser aprovado é o servidor, em ``app/processes/adr_rubric.py``.
+    """
+
+    adr: dict[str, str] = Field(default_factory=dict)
+    opcoes: list[AdrOption] = Field(default_factory=list)
+    perguntas: list[DiscoveryQuestion] = Field(default_factory=list)
+    conflitos: list[AdrConflict] = Field(default_factory=list)
+    trechos: list[Excerpt] = Field(default_factory=list)
+
+
+class DiscoveryConflictRequest(BaseModel):
+    """Corpo de ``POST /api/discoveries/{id}/conflicts``: a decisão sobre um conflito do PRD.
+
+    ``pilar`` é o pilar do PRD em conflito e ``decisao`` é a escolha da pessoa entre as duas
+    saídas possíveis:
+
+    * ``reabrir`` — volta para ``prd_entrevista`` com perguntas **apenas dos 4 itens daquele
+      pilar**, preservando as respostas já gravadas das outras seções;
+    * ``aceitar`` — segue na fase do Arquiteto com o PRD como está.
+
+    Não existe campo ``status`` aqui, como em nenhum corpo de requisição da descoberta: quem
+    muda o estado é o servidor, pela máquina de transições.
+    """
+
+    pilar: str = Field(..., min_length=1)
+    decisao: Literal["reabrir", "aceitar"]
 
 
 class AnalystOutput(BaseModel):

@@ -6,8 +6,25 @@ responde rodadas de perguntas e, dessas respostas, nascem um PRD (o que será fe
 
 Na fase de Produto (``prd_entrevista``/``prd_revisao``) as perguntas e o PRD **são gerados**
 pelo 5º agente (``agents/product/CLAUDE.md``, chamado por ``app/processes/product_agent.py``,
-uma única chamada ao modelo por rodada). O ADR e a quebra em tarefas é que continuam nas
-próximas entregas.
+uma única chamada ao modelo por rodada).
+
+Na fase de Arquitetura (``adr_entrevista``/``adr_revisao``) quem responde é o 6º agente
+(``agents/architect/CLAUDE.md``, chamado por ``app/processes/architect_agent.py``, também uma
+única chamada por rodada). Ela tem três coisas que a fase 1 não tem:
+
+* um **clone só leitura** do repositório vinculado em ``data/workspaces/<discovery_id>``: raso,
+  de uma branch só, sem branch nova, sem commit, sem push e sem Docker. Ele nasce quando a
+  fase 2 começa, é reaproveitado entre as rodadas e é apagado ao fim da fase e no DELETE. É
+  com ele que o Arquiteto roda COM as ferramentas de leitura do harness (Read/Grep/Glob);
+  sem repositório vinculado, a rodada vai sem ferramenta nenhuma;
+* o **ADR em formato MADR**, montado e validado pelo servidor em
+  ``app/processes/adr_rubric.py``: sete seções obrigatórias e pelo menos duas opções com prós
+  **e** contras, senão aprovar o documento responde 409;
+* o **conflito com o PRD**: dúvida de produto não vira pergunta, vira um conflito apontando o
+  pilar do PRD. A pessoa decide entre reabrir só aquela seção — e aí a descoberta volta para
+  ``prd_entrevista`` com perguntas apenas dos 4 itens do pilar, preservando as respostas das
+  outras seções — ou aceitar e seguir. A quebra em tarefas é que continua nas próximas
+  entregas.
 
 O que o modelo responde nunca decide sozinho: o vínculo pergunta↔item vem das perguntas
 gravadas em ``discovery_rounds.questions_json``, e a porcentagem de cobertura, os pilares, o
@@ -48,13 +65,17 @@ from __future__ import annotations
 
 import logging
 import time
+from datetime import date
+from pathlib import Path
 from typing import Any, Optional
 
-from app import database
+from app import config, database
+from app.config import settings
 from app.events import EventBus, global_bus
 from app.models import (
     Discovery,
     DiscoveryAnswersRequest,
+    DiscoveryConflictRequest,
     DiscoveryDoc,
     DiscoveryDocRequest,
     DiscoveryPhase,
@@ -63,7 +84,18 @@ from app.models import (
     DiscoveryStatus,
 )
 from app.pipeline.llm.errors import FormatNotDeliveredError, ProviderError
-from app.processes import attachments, connections, prd_rubric, product_agent, repos, storage
+from app.pipeline.retry import retry_git
+from app.processes import (
+    adr_rubric,
+    architect_agent,
+    attachments,
+    connections,
+    git_ops,
+    prd_rubric,
+    product_agent,
+    repos,
+    storage,
+)
 from app.processes.runner import offload
 
 logger = logging.getLogger(__name__)
@@ -87,8 +119,12 @@ TRANSITIONS: dict[str, tuple[str, ...]] = {
     _S.PRD_ENTREVISTA.value: (_S.PRD_REVISAO.value, _S.ABANDONADA.value),
     _S.PRD_REVISAO.value: (_S.PRD_ENTREVISTA.value, _S.ADR_ENTREVISTA.value,
                            _S.ABANDONADA.value),
-    _S.ADR_ENTREVISTA.value: (_S.ADR_REVISAO.value, _S.ABANDONADA.value),
-    _S.ADR_REVISAO.value: (_S.ADR_ENTREVISTA.value, _S.QUEBRA.value, _S.ABANDONADA.value),
+    # ``prd_entrevista`` é destino das DUAS fases do Arquiteto: é a reabertura de uma seção do
+    # PRD pedida pelo usuário diante de um conflito (ver ``decide_conflict``).
+    _S.ADR_ENTREVISTA.value: (_S.ADR_REVISAO.value, _S.PRD_ENTREVISTA.value,
+                              _S.ABANDONADA.value),
+    _S.ADR_REVISAO.value: (_S.ADR_ENTREVISTA.value, _S.QUEBRA.value, _S.PRD_ENTREVISTA.value,
+                           _S.ABANDONADA.value),
     _S.QUEBRA.value: (_S.CONCLUIDA.value, _S.ABANDONADA.value),
     _S.CONCLUIDA.value: (),
     # 'abandonada' não é alcançável por nenhuma rota desta entrega: ela fica na máquina de
@@ -133,6 +169,18 @@ _PRD_BELOW_CUT = (
     "(mínimo {minimo}%){pilares}. Responda mais uma rodada de perguntas ou libere "
     "manualmente com 'force', que grava as lacunas como perguntas em aberto no próprio PRD."
 )
+_ADR_AGENT_FAILED = "o agente de Arquitetura não conseguiu responder esta rodada"
+_CLONE_FAILED = ("não foi possível clonar o repositório desta descoberta para o Arquiteto ler: "
+                 "confira a URL e a branch base e tente aprovar o PRD de novo")
+# Mensagem do 409 de quem tenta aprovar o ADR incompleto. Ao contrário do PRD, aqui não há
+# 'force': o caminho é responder mais uma rodada de perguntas do Arquiteto.
+_ADR_BELOW_CUT = (
+    "O ADR ainda não pode ser aprovado.{faltando}{opcoes} Responda mais uma rodada de "
+    "perguntas do Arquiteto antes de aprovar o ADR."
+)
+_NO_CONFLICT = "esta descoberta não tem conflito em aberto nesse pilar do PRD"
+_CONFLICT_WRONG_STATUS = ("esta descoberta está em '{status}': a decisão sobre o conflito só "
+                          "vale nas fases do Arquiteto")
 
 
 class DiscoveryError(Exception):
@@ -194,6 +242,10 @@ class DiscoveryContext:
         # Cobertura do PRD sempre do scorecard VALIDADO da última rodada processada, nunca do
         # que o modelo afirmou na resposta.
         entries = _current_entries(self)
+        # O card do ADR é igualmente validado pelo servidor: o que o Arquiteto afirmou sobre
+        # estar 'pronto' não entra aqui. As chaves novas não quebram o front atual, que ignora
+        # o que não conhece.
+        card = _last_adr_card(self)
         return {
             # ``task_id`` repete o ``id``: é o que faz a notificação e a chave ``task_id || id``
             # do front funcionarem sem nenhuma mudança na tela.
@@ -225,6 +277,11 @@ class DiscoveryContext:
             "prd_pillars": prd_rubric.pillar_scores(entries),
             "prd_ready": prd_rubric.is_ready(entries),
             "prd_blocked": bool(_last_scorecard(self).get("travada")),
+            # Fase do ADR: se o documento já pode ser aprovado, se a fase foi travada pelo teto
+            # de tokens e os conflitos com o PRD ainda sem decisão da pessoa.
+            "adr_ready": bool(card.get("pronto")),
+            "adr_blocked": bool(card.get("travada")),
+            "adr_conflitos": adr_rubric.open_conflicts(card.get("conflitos")),
             # Os três campos a seguir existem só para a notificação reusar _NOTIFICATION_KEYS.
             "phase": PHASE_LABEL,
             "pr_url": "",
@@ -381,8 +438,9 @@ def _new_round(ctx: DiscoveryContext, phase: DiscoveryPhase, asked_at: float,
     ``questions`` são as perguntas já validadas por ``prd_rubric.validate_questions``: cada uma
     é um objeto ``{item, texto, tipo, opcoes, sugestao}`` e é o ``item`` dela, gravado em
     ``questions_json``, que liga a resposta da pessoa ao item da rubrica na rodada seguinte.
-    ``scorecard`` é a avaliação calculada pelo servidor. A rodada da fase do ADR continua
-    nascendo sem perguntas: aquela fase chega numa entrega posterior.
+    ``scorecard`` é a avaliação calculada pelo servidor: o scorecard da rubrica nas rodadas de
+    fase ``prd`` e o **card do ADR** nas de fase ``adr``, cujas perguntas vêm validadas por
+    ``adr_rubric.validate_questions`` e têm como ``item`` a chave da seção do ADR.
     """
     n = max((r.n for r in ctx.rounds), default=0) + 1
     row = database.save_discovery_round(ctx.record.id, n, phase, list(questions or []), asked_at,
@@ -458,9 +516,39 @@ def _questions_by_item(rounds: list[DiscoveryRound]) -> dict[str, str]:
     return out
 
 
+def _asked_questions_by_item(rounds: list[DiscoveryRound]) -> dict[str, dict[str, Any]]:
+    """Item da rubrica → a última pergunta GRAVADA para ele, inteira.
+
+    Ao contrário de ``_questions_by_item``, que devolve só o texto para montar a lista de
+    lacunas, aqui volta o objeto completo (``item``, ``texto``, ``tipo``, ``opcoes`` e
+    ``sugestao``). É o que permite reabrir uma seção do PRD **sem nenhuma chamada ao modelo**:
+    as perguntas dos 4 itens do pilar são as que já foram feitas, com o mesmo tipo e as mesmas
+    opções de escolha (ver ``decide_conflict``).
+    """
+    out: dict[str, dict[str, Any]] = {}
+    for round_ in _prd_rounds(rounds):
+        for question in round_.questions:
+            item = (question.item or "").strip()
+            if not item:
+                continue
+            out[item] = {
+                "item": item,
+                "texto": question.texto,
+                "tipo": getattr(question.tipo, "value", question.tipo),
+                "opcoes": list(question.opcoes or []),
+                "sugestao": question.sugestao,
+            }
+    return out
+
+
 def _last_scorecard(ctx: DiscoveryContext) -> dict[str, Any]:
-    """O scorecard da última rodada processada pelo servidor, ou ``{}``."""
-    for round_ in sorted(ctx.rounds, key=lambda r: r.n, reverse=True):
+    """O scorecard da última rodada **da fase de PRD** processada pelo servidor, ou ``{}``.
+
+    Só as rodadas de fase ``prd`` são percorridas (mais o filtro por ``itens``): o card do ADR
+    mora na mesma coluna ``scorecard_json``, e deixá-lo entrar aqui contaminaria a cobertura, os
+    pilares, o corte da fase 2 e o ``prd_blocked`` com dados de outra fase.
+    """
+    for round_ in reversed(_prd_rounds(ctx.rounds)):
         scorecard = round_.scorecard
         if isinstance(scorecard, dict) and scorecard.get("itens"):
             return scorecard
@@ -542,6 +630,124 @@ def _below_cut_message(entries: list[dict[str, Any]]) -> str:
     )
 
 
+# ─────────────────── dados e cálculo da rodada do Arquiteto ───────────────────
+# Os itens do PRD que descrevem o escopo e o fora de escopo da solução. São eles que o
+# Arquiteto precisa ler para decidir COMO fazer sem extrapolar o que foi combinado.
+_SCOPE_ITEMS: tuple[str, ...] = ("5a", "5b", "5c", "5d")
+_NO_SCOPE_ANSWER = "(sem resposta gravada para este item)"
+
+
+def _adr_rounds(rounds: list[DiscoveryRound]) -> list[DiscoveryRound]:
+    """As rodadas da fase do ADR, da primeira para a última."""
+    return sorted((r for r in rounds if r.phase == DiscoveryPhase.ADR), key=lambda r: r.n)
+
+
+def _last_adr_card(ctx: DiscoveryContext) -> dict[str, Any]:
+    """O card da última rodada de ADR processada pelo servidor, ou ``{}``.
+
+    'Processada' é a rodada de maior ``n`` cujo ``scorecard`` é um dict com ``secoes``: é essa
+    chave que distingue o card do ADR do scorecard da rubrica, já que os dois dividem a coluna
+    ``discovery_rounds.scorecard_json``. É daqui que o card é remontado depois de reiniciar o
+    servidor — inclusive os conflitos com a decisão que a pessoa já tomou.
+    """
+    round_ = _last_adr_round(ctx)
+    card = round_.scorecard if round_ is not None else None
+    return card if isinstance(card, dict) else {}
+
+
+def _last_adr_round(ctx: DiscoveryContext) -> Optional[DiscoveryRound]:
+    """A rodada de ADR que carrega o card validado pelo servidor, ou ``None``.
+
+    Mesma regra de ``_last_adr_card`` (a de maior ``n`` cujo ``scorecard`` é um dict com
+    ``secoes``), mas devolvendo a RODADA: a decisão de um conflito precisa regravar o card
+    exatamente na linha em que ele está, para a escolha da pessoa sobreviver ao reinício do
+    servidor (ver ``decide_conflict``).
+    """
+    for round_ in reversed(_adr_rounds(ctx.rounds)):
+        card = round_.scorecard
+        if isinstance(card, dict) and "secoes" in card:
+            return round_
+    return None
+
+
+def _adr_card(sections: Any, options: Any, conflicts: Any, excerpts: Any, questions: Any,
+              travada: bool = False) -> dict[str, Any]:
+    """O card da rodada do ADR, inteiramente calculado pelo servidor.
+
+    Guarda o conteúdo validado (``secoes``, ``opcoes``, ``conflitos``, ``trechos`` e as
+    ``perguntas_pendentes``) e, junto dele, o que **só o servidor** decide: as seções
+    obrigatórias vazias (``faltando``), as opções sem prós e contras (``opcoes_incompletas``),
+    se o ADR já pode ser aprovado (``pronto``) e se a fase foi travada pelo teto de tokens
+    (``travada``). Nada do que o modelo afirmou sobre progresso entra aqui.
+    """
+    return {
+        "secoes": dict(sections or {}),
+        "opcoes": [dict(option) for option in (options or [])],
+        "conflitos": [dict(conflict) for conflict in (conflicts or [])],
+        "trechos": [dict(excerpt) for excerpt in (excerpts or [])],
+        "perguntas_pendentes": [dict(question) for question in (questions or [])],
+        "faltando": adr_rubric.missing_sections(sections),
+        "opcoes_incompletas": adr_rubric.options_without_pros_and_cons(options),
+        "pronto": adr_rubric.is_ready(sections, options),
+        "travada": bool(travada),
+    }
+
+
+def _adr_scope(ctx: DiscoveryContext) -> str:
+    """O bloco 'escopo e fora de escopo' do prompt do Arquiteto.
+
+    Montado a partir das respostas GRAVADAS dos itens ``5a``/``5b``/``5c``/``5d`` do PRD (o
+    vínculo pergunta↔item vem do banco, via ``_answers_by_item``) com os títulos de
+    ``prd_rubric.ITEMS_BY_ID``. Item sem resposta aparece com um aviso em vez de sumir: o
+    Arquiteto precisa saber o que ainda não foi combinado.
+    """
+    answers = _answers_by_item(ctx.rounds)
+    lines: list[str] = []
+    for item_id in _SCOPE_ITEMS:
+        definition = prd_rubric.ITEMS_BY_ID.get(item_id) or {}
+        title = definition.get("title") or item_id
+        answer = (answers.get(item_id) or "").strip()
+        lines.append(f"- {item_id} — {title}: {answer or _NO_SCOPE_ANSWER}")
+    return "\n".join(lines)
+
+
+def _approved_prd_markdown(ctx: DiscoveryContext) -> str:
+    """O markdown do PRD **aprovado** de maior versão, ou ``''``.
+
+    Quando nenhuma versão foi aprovada ainda (o Arquiteto é chamado dentro da própria aprovação,
+    antes de o documento ser gravado como aprovado), cai na versão corrente: é o mesmo texto que
+    a pessoa acabou de revisar.
+    """
+    docs = [d for d in ctx.docs if d.kind == DiscoveryPhase.PRD]
+    chosen = [d for d in docs if d.approved_at] or docs
+    if not chosen:
+        return ""
+    return max(chosen, key=lambda d: d.version).markdown or ""
+
+
+def _adr_below_cut_message(card: dict[str, Any]) -> str:
+    """Mensagem do 409 de aprovar o ADR incompleto, a partir do card validado pelo servidor.
+
+    Lista as seções obrigatórias ainda vazias (``faltando``) e, quando faltam alternativas de
+    verdade, avisa que o ADR precisa de ao menos duas opções com prós e contras, citando as que
+    estão pela metade (``opcoes_incompletas``).
+    """
+    faltando = [str(title).strip() for title in (card.get("faltando") or []) if str(title).strip()]
+    incompletas = [str(title).strip() for title in (card.get("opcoes_incompletas") or [])
+                   if str(title).strip()]
+    completas = len(adr_rubric.complete_options(card.get("opcoes")))
+    missing_text = ""
+    if faltando:
+        missing_text = (" Estas seções obrigatórias ainda estão vazias: "
+                        + ", ".join(faltando) + ".")
+    options_text = ""
+    if completas < adr_rubric.MIN_OPTIONS:
+        options_text = " O ADR precisa de ao menos duas opções com prós e contras"
+        options_text += (f" (estas estão incompletas: {', '.join(incompletas)})." if incompletas
+                         else f", e hoje há {completas}.")
+    return _ADR_BELOW_CUT.format(faltando=missing_text, opcoes=options_text)
+
+
 def _wait_again(ctx: DiscoveryContext) -> None:
     """Regrava ``wait_since`` para uma espera NOVA dentro do mesmo status.
 
@@ -610,6 +816,176 @@ async def _product_round(ctx: DiscoveryContext,
     return questions, _scorecard(entries, questions_by_item)
 
 
+# ─────────────── o clone só leitura e a rodada do Arquiteto ───────────────
+def _today() -> str:
+    """A data de hoje em ``aaaa-mm-dd``, o formato que o cabeçalho MADR exige."""
+    return date.today().isoformat()
+
+
+def _store_doc(ctx: DiscoveryContext, row: dict[str, Any]) -> DiscoveryDoc:
+    """Guarda em ``ctx.docs`` a versão recém-gravada de um documento e a devolve.
+
+    A versão regravada substitui a que estava em memória (mesmo ``kind`` e mesma ``version``),
+    para a memória nunca divergir do banco entre duas rodadas.
+    """
+    doc = DiscoveryDoc(**row)
+    ctx.docs = [d for d in ctx.docs if not (d.kind == doc.kind and d.version == doc.version)]
+    ctx.docs.append(doc)
+    ctx.docs.sort(key=lambda d: (d.kind.value, d.version))
+    return doc
+
+
+def _close_round(ctx: DiscoveryContext, round_: DiscoveryRound,
+                 scorecard: Optional[dict[str, Any]] = None) -> None:
+    """Fecha no banco uma rodada que não tem o que perguntar, guardando o card nela.
+
+    Acontece quando o Arquiteto já entregou o ADR inteiro (ou o teto de tokens travou a fase)
+    logo na primeira rodada: a rodada nasce só para carregar o card validado pelo servidor —
+    é de ``discovery_rounds.scorecard_json`` que ele é remontado depois — e é encerrada sem
+    resposta nenhuma, em vez de ficar aberta esperando alguém que não tem o que responder.
+    """
+    now = time.time()
+    database.answer_discovery_round(ctx.record.id, round_.n, [], "", now, scorecard=scorecard)
+    round_.answers = []
+    round_.answered_at = now
+    if scorecard is not None:
+        round_.scorecard = scorecard
+
+
+def _clone_path(record: Discovery) -> Path:
+    """Onde mora o clone só leitura desta descoberta: ``data/workspaces/<discovery_id>``."""
+    return config.WORKSPACES_DIR / record.id
+
+
+async def _ensure_clone(ctx: DiscoveryContext) -> Optional[Path]:
+    """Garante o clone **só leitura** do repositório da descoberta e devolve o caminho.
+
+    Sem ``repo_url`` não há o que clonar: devolve ``None`` e a fase 2 roda assim mesmo, com o
+    Arquiteto **sem ferramenta nenhuma** (``architect_agent.run_round`` manda ``no_tools``).
+
+    Com URL, o clone é raso e de uma branch só (``git_ops.clone_readonly``): ele existe apenas
+    para o agente LER o código com Read/Grep/Glob. Nunca ganha branch nova, nunca recebe commit
+    ou push e nunca vira imagem Docker. Ele é **reaproveitado** entre as rodadas da mesma
+    descoberta — já havendo ``.git`` na pasta, nada é clonado de novo — e é apagado ao fim da
+    fase 2 (aprovação do ADR) e no DELETE da descoberta, por ``_drop_clone``/``delete``.
+
+    Uma falha de clone vira ``DiscoveryError(502, _CLONE_FAILED)`` depois das tentativas de
+    ``retry_git``: o erro é de rede ou de URL/branch, e a mensagem em português diz o que fazer.
+    """
+    record = ctx.record
+    if not (record.repo_url or "").strip():
+        return None
+    dest = _clone_path(record)
+    if (dest / ".git").is_dir():
+        return dest
+
+    def on_retry(attempt: int, maximum: int, wait: float) -> None:
+        logger.warning("descoberta %s: falha passageira ao clonar — aguardando %.0fs "
+                       "(tentativa %d/%d)", record.id, wait, attempt, maximum)
+
+    ok, out = await retry_git(
+        lambda: git_ops.clone_readonly(record.repo_url, dest,
+                                       branch=record.base_branch or "main"),
+        max_attempts=settings.max_retries,
+        wait_s=settings.retry_git_wait_s,
+        on_retry=on_retry,
+    )
+    if not ok:
+        logger.warning("descoberta %s: clone só leitura falhou: %s", record.id, out)
+        raise DiscoveryError(502, _CLONE_FAILED)
+    return dest
+
+
+async def _drop_clone(ctx: DiscoveryContext) -> None:
+    """Apaga o clone só leitura da descoberta (fim da fase 2), fora do event loop.
+
+    Usa ``storage.remove_discovery_workspace``, que não chama ``docker_ops``: a descoberta
+    nunca teve imagem nem container para recuperar.
+    """
+    await offload(storage.remove_discovery_workspace, ctx.record.id)
+
+
+def _merge_conflicts(previous: Any, fresh: Any) -> list[dict[str, Any]]:
+    """Os conflitos desta rodada, com as decisões que a pessoa JÁ tomou preservadas.
+
+    O que a pessoa decidiu não volta atrás porque o modelo repetiu (ou esqueceu) o conflito na
+    rodada seguinte: os conflitos já decididos do card anterior entram primeiro, com a decisão
+    intacta, e dos novos (que nascem sempre sem decisão, por ``adr_rubric.normalize_conflicts``)
+    só passam os que ainda não existem — mesmo pilar e mesma descrição contam como o mesmo
+    conflito.
+    """
+    out = [dict(conflict) for conflict in adr_rubric.decided_conflicts(previous)]
+    seen = {(str(c.get("pilar")), str(c.get("descricao"))) for c in out}
+    for conflict in fresh or []:
+        key = (str(conflict.get("pilar")), str(conflict.get("descricao")))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(dict(conflict))
+    return out
+
+
+async def _architect_round(ctx: DiscoveryContext,
+                           answers_now: dict[int, list[str]]) -> tuple[list[dict], dict[str, Any]]:
+    """Uma rodada do agente de Arquitetura: UMA chamada ao modelo e todo o cálculo no servidor.
+
+    Espelho exato de ``_product_round``, com a mesma economia: o teto de tokens é conferido
+    ANTES de qualquer chamada e, no teto, a função devolve o card atual marcado como
+    ``travada`` sem gastar nada (é por isso que ``architect_agent.run_round`` não recebe
+    ``before_call``). O clone só leitura é garantido (ou dispensado, quando não há repositório
+    vinculado) e o prompt é montado dentro de ``offload``, porque ele lê o disco.
+
+    Depois da chamada, NADA do que o modelo afirmou é aceito direto: as seções passam por
+    ``adr_rubric.normalize_sections``, as opções por ``normalize_options``, os conflitos por
+    ``normalize_conflicts`` (com as decisões já tomadas preservadas por ``_merge_conflicts``),
+    as perguntas por ``adr_rubric.validate_questions`` e os trechos são conferidos contra o
+    clone por ``architect_agent.validate_excerpts``. O ADR é gravado como versão corrente, sem
+    aprovar, no MADR que o **servidor** monta (``adr_rubric.adr_markdown``).
+
+    Devolve ``(perguntas, card)``. Os tokens entram em ``record.tokens`` assim que são contados,
+    inclusive quando a chamada falha; a falha do provedor vira ``DiscoveryError(502, ...)`` com
+    a mensagem em português do próprio provedor (que nunca leva a chave da conexão).
+    """
+    record = ctx.record
+    previous = _last_adr_card(ctx)
+    if _budget_reached(record):
+        logger.info("descoberta %s: %s", record.id, _BUDGET_REACHED)
+        return [], _adr_card(previous.get("secoes"), previous.get("opcoes"),
+                             previous.get("conflitos"), previous.get("trechos"),
+                             previous.get("perguntas_pendentes"), travada=True)
+
+    workspace = await _ensure_clone(ctx)
+    prompt = await offload(architect_agent.build_prompt, record, _approved_prd_markdown(ctx),
+                           _adr_scope(ctx), _rounds_with(ctx, answers_now), workspace)
+
+    def count(amount: int) -> None:
+        record.tokens = (record.tokens or 0) + max(0, int(amount or 0))
+
+    try:
+        data, _tokens = await architect_agent.run_round(record, prompt, workspace,
+                                                        on_tokens=count)
+    except (FormatNotDeliveredError, ProviderError) as exc:
+        # Os tokens gastos na tentativa que falhou não se perdem.
+        _persist(ctx)
+        ctx.emit()
+        raise DiscoveryError(502, str(exc) or _ADR_AGENT_FAILED) from exc
+    _persist(ctx)
+
+    secoes = adr_rubric.normalize_sections(data.get("adr"))
+    opcoes = adr_rubric.normalize_options(data.get("opcoes"))
+    conflitos = _merge_conflicts(previous.get("conflitos"),
+                                 adr_rubric.normalize_conflicts(data.get("conflitos")))
+    perguntas = adr_rubric.validate_questions(data.get("perguntas"))
+    trechos = await offload(architect_agent.validate_excerpts, workspace, data.get("trechos"))
+    _store_doc(ctx, database.write_discovery_doc(
+        record.id,
+        DiscoveryPhase.ADR.value,
+        adr_rubric.adr_markdown(secoes, opcoes, conflitos,
+                                status=adr_rubric.STATUS_PROPOSTA, date=_today()),
+    ))
+    return perguntas, _adr_card(secoes, opcoes, conflitos, trechos, perguntas)
+
+
 async def start(ctx: DiscoveryContext) -> DiscoveryContext:
     """Inicia a descoberta: rascunho → ``prd_entrevista``, com a rodada 1 da fase de PRD.
 
@@ -658,7 +1034,13 @@ async def answer_round(ctx: DiscoveryContext, n: int, body: DiscoveryAnswersRequ
     senão, a rodada ``n+1`` é aberta na mesma fase com as perguntas novas e ``wait_since`` é
     regravado por ``_wait_again`` (o status continua ``prd_entrevista``).
 
-    Na fase do ADR nada é gerado ainda: a rodada respondida leva a ``adr_revisao`` como antes.
+    Na fase do ADR quem responde é o agente de Arquitetura (também uma única chamada) e o
+    servidor valida tudo. Havendo **conflito com o PRD em aberto**, a rodada é fechada com o
+    card, nenhuma rodada nova é aberta e a descoberta CONTINUA em ``adr_entrevista``: as
+    perguntas ficam guardadas em ``card['perguntas_pendentes']`` até a pessoa decidir o
+    conflito (``decide_conflict``). Sem conflito, a fase é encerrada em ``adr_revisao`` quando
+    o ADR já está pronto, quando o teto de tokens chegou ou quando não sobrou pergunta; senão,
+    a rodada ``n+1`` nasce na mesma fase com as perguntas novas e o card.
 
     Devolve o ``model_dump`` da rodada respondida: é nele que vai o scorecard com ``abertos``,
     ou seja, o que ficou em aberto.
@@ -676,8 +1058,11 @@ async def answer_round(ctx: DiscoveryContext, n: int, body: DiscoveryAnswersRequ
             409, f"esta descoberta não está em uma rodada de entrevista: '{record.status.value}'")
     answers = list(body.answers)
     is_prd = record.status == DiscoveryStatus.PRD_ENTREVISTA
+    phase = DiscoveryPhase.PRD if is_prd else DiscoveryPhase.ADR
     questions: list[dict] = []
     scorecard: Optional[dict[str, Any]] = None
+    # Conflitos com o PRD ainda sem decisão da pessoa: eles SEGURAM a fase do Arquiteto.
+    held: list[dict[str, Any]] = []
     ended = True
     if is_prd:
         questions, scorecard = await _product_round(ctx, {n: answers})
@@ -687,6 +1072,15 @@ async def answer_round(ctx: DiscoveryContext, n: int, body: DiscoveryAnswersRequ
             logger.info("descoberta %s: %s", record.id, _BUDGET_REACHED)
         scorecard["travada"] = bool(budget or stalled)
         ended = bool(scorecard.get("pronto")) or budget or stalled or not questions
+    else:
+        questions, card = await _architect_round(ctx, {n: answers})
+        budget = _budget_reached(record)
+        if budget:
+            logger.info("descoberta %s: %s", record.id, _BUDGET_REACHED)
+        card["travada"] = bool(budget)
+        scorecard = card
+        held = adr_rubric.open_conflicts(card.get("conflitos"))
+        ended = not held and (bool(card.get("pronto")) or budget or not questions)
     answered_at = time.time()
     if not database.answer_discovery_round(record.id, n, answers, body.notes, answered_at,
                                           scorecard=scorecard):
@@ -696,28 +1090,47 @@ async def answer_round(ctx: DiscoveryContext, n: int, body: DiscoveryAnswersRequ
     target.answered_at = answered_at
     if scorecard is not None:
         target.scorecard = scorecard
-    if ended:
+    if held:
+        # Conflito com o PRD esperando a decisão da pessoa: a rodada fecha com o card e a
+        # descoberta continua em ``adr_entrevista``, sem abrir rodada nova. As perguntas desta
+        # rodada ficam em ``card['perguntas_pendentes']`` até ``decide_conflict``.
+        _wait_again(ctx)
+    elif ended:
         _transition(ctx, next_status, wait=True)
     else:
-        _new_round(ctx, DiscoveryPhase.PRD, time.time(), questions=questions)
+        _new_round(ctx, phase, time.time(), questions=questions,
+                   scorecard=scorecard if phase == DiscoveryPhase.ADR else None)
         _wait_again(ctx)
     return target.model_dump(mode="json")
 
 
-def write_doc(ctx: DiscoveryContext, kind: str, body: DiscoveryDocRequest) -> dict:
+async def write_doc(ctx: DiscoveryContext, kind: str, body: DiscoveryDocRequest) -> dict:
     """Escreve (ou aprova) o PRD ou o ADR da descoberta.
 
     ``kind`` fora de ``prd``/``adr`` responde 404 e um documento fora da fase atual responde
     409. A versão corrente é editada até ser aprovada; depois disso a próxima edição nasce
-    como versão nova (ver ``database.write_discovery_doc``). Aprovar o PRD na revisão leva a
-    ``adr_entrevista`` abrindo a rodada seguinte, e aprovar o ADR na revisão leva a
-    ``quebra``, que não espera por ninguém.
+    como versão nova (ver ``database.write_discovery_doc``). Aprovar o ADR na revisão leva a
+    ``quebra``, que não espera por ninguém, e apaga o clone só leitura (fim da fase 2).
 
     **O corte da fase 2:** aprovar o PRD só passa para ``adr_entrevista`` com a cobertura
     mínima (``prd_rubric.is_ready``: ≥ 85% e nenhum pilar abaixo de 2 de 4). Abaixo disso a
     resposta é 409 e a descoberta continua em ``prd_revisao``. Com ``force`` no corpo (a
     liberação manual do usuário), o documento é gravado com as lacunas anexadas como a seção
     'Perguntas em aberto', para nada se perder ao seguir mesmo assim.
+
+    **Aprovar o PRD chama o Arquiteto** (por isso a função é assíncrona): a rodada 1 do ADR é
+    gerada ANTES de o documento ser gravado como aprovado, de propósito — uma falha do provedor
+    (502) deixa a descoberta em ``prd_revisao`` com o PRD ainda NÃO aprovado, em vez de pela
+    metade. Só depois da resposta do agente o PRD é aprovado, a rodada do ADR é aberta com as
+    perguntas e o card, e a descoberta passa para ``adr_entrevista``.
+
+    **O corte do ADR:** aprovar o ADR exige ``adr_rubric.is_ready`` sobre o card validado pelo
+    servidor (nenhuma das sete seções obrigatórias vazia e pelo menos duas opções com prós E
+    contras). Abaixo disso a resposta é 409 em português — e aqui não há ``force``: o caminho é
+    responder mais uma rodada de perguntas do Arquiteto. Aprovando, o que é gravado não é o
+    conteúdo cru e sim ``adr_rubric.finalize_markdown``, que põe ``status: aceita`` e a data no
+    cabeçalho MADR e garante as decisões de conflito registradas em 'Mais informações', sem
+    apagar o texto que a pessoa editou.
     """
     allowed = _DOC_STATUSES.get(str(kind))
     if allowed is None:
@@ -730,8 +1143,11 @@ def write_doc(ctx: DiscoveryContext, kind: str, body: DiscoveryDocRequest) -> di
             f"o {kind} agora",
         )
     content = body.content
-    if (body.approve and kind == DiscoveryPhase.PRD.value
-            and record.status == DiscoveryStatus.PRD_REVISAO):
+    approved_prd = (body.approve and kind == DiscoveryPhase.PRD.value
+                    and record.status == DiscoveryStatus.PRD_REVISAO)
+    approved_adr = (body.approve and kind == DiscoveryPhase.ADR.value
+                    and record.status == DiscoveryStatus.ADR_REVISAO)
+    if approved_prd:
         entries = _current_entries(ctx)
         if not prd_rubric.is_ready(entries):
             if not body.force:
@@ -741,23 +1157,149 @@ def write_doc(ctx: DiscoveryContext, kind: str, body: DiscoveryDocRequest) -> di
                 prd_rubric.open_entries(entries, _questions_by_item(ctx.rounds)))
             if lacunas:
                 content = content.rstrip() + "\n\n" + lacunas
-    row = database.write_discovery_doc(record.id, kind, content, body.approve)
-    doc = DiscoveryDoc(**row)
-    ctx.docs = [d for d in ctx.docs if not (d.kind == doc.kind and d.version == doc.version)]
-    ctx.docs.append(doc)
-    ctx.docs.sort(key=lambda d: (d.kind.value, d.version))
-    approved_prd = (body.approve and kind == DiscoveryPhase.PRD.value
-                    and record.status == DiscoveryStatus.PRD_REVISAO)
-    approved_adr = (body.approve and kind == DiscoveryPhase.ADR.value
-                    and record.status == DiscoveryStatus.ADR_REVISAO)
+    card: dict[str, Any] = {}
+    questions: list[dict] = []
+    if approved_adr:
+        # O corte do ADR é conferido ANTES de gravar: nada é aprovado pela metade.
+        card = _last_adr_card(ctx)
+        if not adr_rubric.is_ready(card.get("secoes"), card.get("opcoes")):
+            raise DiscoveryError(409, _adr_below_cut_message(card))
+        content = adr_rubric.finalize_markdown(content, adr_rubric.STATUS_ACEITA, _today(),
+                                               card.get("conflitos"))
     if approved_prd:
-        _new_round(ctx, DiscoveryPhase.ADR, time.time())
+        # O Arquiteto responde antes de a aprovação ser gravada: 502 aqui deixa a descoberta
+        # em ``prd_revisao`` com o PRD ainda não aprovado e sem nenhuma rodada de ADR.
+        questions, card = await _architect_round(ctx, {})
+    row = database.write_discovery_doc(record.id, kind, content, body.approve)
+    doc = _store_doc(ctx, row)
+    if approved_prd:
+        budget = _budget_reached(record)
+        if budget:
+            logger.info("descoberta %s: %s", record.id, _BUDGET_REACHED)
+        card["travada"] = bool(budget)
+        held = adr_rubric.open_conflicts(card.get("conflitos"))
+        round_ = _new_round(ctx, DiscoveryPhase.ADR, time.time(), questions=questions,
+                            scorecard=card)
         _transition(ctx, DiscoveryStatus.ADR_ENTREVISTA, wait=True)
+        if not held and (bool(card.get("pronto")) or budget or not questions):
+            # Não há o que perguntar: a rodada nasce só para guardar o card validado e já se
+            # fecha, e a descoberta segue direto para a revisão do ADR.
+            _close_round(ctx, round_, card)
+            _transition(ctx, DiscoveryStatus.ADR_REVISAO, wait=True)
     elif approved_adr:
         _transition(ctx, DiscoveryStatus.QUEBRA)
+        # Fim da fase 2: o clone só leitura não tem mais para que existir.
+        await _drop_clone(ctx)
     else:
         ctx.emit()
     return doc.model_dump(mode="json")
+
+
+def _pillar_questions(ctx: DiscoveryContext, pilar: str) -> list[dict[str, Any]]:
+    """As perguntas dos 4 itens de um pilar do PRD, montadas **sem chamar o modelo**.
+
+    Reabrir uma seção por causa de um conflito não gasta token nenhum: cada item do pilar
+    volta com a última pergunta já gravada para ele (com o mesmo tipo e as mesmas opções de
+    escolha, via ``_asked_questions_by_item``) e, quando o item nunca foi perguntado, com uma
+    pergunta de tipo ``texto`` derivada do título dele em ``prd_rubric.ITEMS_BY_ID``.
+
+    A lista ainda passa por ``prd_rubric.validate_questions``, para o vínculo pergunta↔item
+    gravado em ``questions_json`` ter exatamente o mesmo formato das rodadas do agente.
+    """
+    asked = _asked_questions_by_item(ctx.rounds)
+    questions: list[dict[str, Any]] = []
+    for definition in prd_rubric.ITEMS_BY_PILLAR.get(pilar, []):
+        item = definition["id"]
+        previous = asked.get(item)
+        if previous is not None:
+            questions.append(dict(previous))
+            continue
+        questions.append({
+            "item": item,
+            "texto": (f"Revisando o item {item} do PRD — {definition['title']}: o que vale "
+                      f"agora?"),
+            "tipo": prd_rubric.TIPO_TEXTO,
+            "opcoes": [],
+            "sugestao": "",
+        })
+    return prd_rubric.validate_questions(questions, _current_entries(ctx))
+
+
+async def decide_conflict(ctx: DiscoveryContext, body: DiscoveryConflictRequest) -> dict:
+    """Registra a decisão da pessoa sobre um conflito entre o ADR e o PRD.
+
+    O Arquiteto não pergunta coisa de produto: ele emite um conflito apontando o pilar do PRD,
+    e a fase fica parada até alguém escolher um dos dois caminhos:
+
+    * ``reabrir`` — a descoberta volta para ``prd_entrevista`` com uma rodada nova contendo
+      **apenas os 4 itens daquele pilar**. Nada das outras seções é apagado: as rodadas e as
+      respostas já gravadas continuam no banco e só os itens reperguntados voltam a ``aberto``
+      (``prd_rubric`` faz isso pelos ``asked_now``);
+    * ``aceitar`` — segue na fase do Arquiteto: havendo perguntas guardadas no card, elas viram
+      a rodada de ADR seguinte; não havendo, a descoberta vai para ``adr_revisao``.
+
+    Erros, nesta ordem: 409 quando a descoberta não está em ``adr_entrevista`` nem em
+    ``adr_revisao`` e 409 quando não há conflito EM ABERTO naquele pilar.
+
+    Nos dois caminhos a escolha é gravada no card da rodada de ADR (``scorecard_json``) **e**
+    no próprio ADR, em 'Mais informações': ela sobrevive ao reinício do servidor sem coluna
+    nova. Nenhuma chamada ao modelo acontece aqui.
+    """
+    record = ctx.record
+    if record.status.value not in (_S.ADR_ENTREVISTA.value, _S.ADR_REVISAO.value):
+        raise DiscoveryError(409, _CONFLICT_WRONG_STATUS.format(status=record.status.value))
+    round_ = _last_adr_round(ctx)
+    card = dict(round_.scorecard) if round_ is not None and isinstance(round_.scorecard, dict) \
+        else {}
+    pilar = (body.pilar or "").strip()
+    pending = [c for c in adr_rubric.open_conflicts(card.get("conflitos"))
+               if str(c.get("pilar") or "").strip() == pilar]
+    if round_ is None or not pending:
+        raise DiscoveryError(409, _NO_CONFLICT)
+
+    now = time.time()
+    conflitos: list[dict[str, Any]] = []
+    for raw in card.get("conflitos") or []:
+        conflict = dict(raw)
+        decided = str(conflict.get("decisao") or "").strip()
+        if not decided and str(conflict.get("pilar") or "").strip() == pilar:
+            conflict["decisao"] = body.decisao
+            conflict["decidido_em"] = now
+        conflitos.append(conflict)
+    card["conflitos"] = conflitos
+    database.save_discovery_round(
+        record.id, round_.n, round_.phase,
+        [q.model_dump(mode="json") for q in round_.questions],
+        round_.asked_at or now, scorecard=card)
+    round_.scorecard = card
+    # A escolha fica escrita no próprio documento, não só no card.
+    _store_doc(ctx, database.write_discovery_doc(
+        record.id,
+        DiscoveryPhase.ADR.value,
+        adr_rubric.adr_markdown(card.get("secoes"), card.get("opcoes"), conflitos,
+                                status=adr_rubric.STATUS_PROPOSTA, date=_today()),
+    ))
+
+    opened: Optional[DiscoveryRound] = None
+    if body.decisao == adr_rubric.DECISION_REOPEN:
+        opened = _new_round(ctx, DiscoveryPhase.PRD, time.time(),
+                            questions=_pillar_questions(ctx, pilar))
+        _transition(ctx, DiscoveryStatus.PRD_ENTREVISTA, wait=True)
+    else:
+        pendentes = [dict(q) for q in card.get("perguntas_pendentes") or []]
+        if pendentes:
+            opened = _new_round(ctx, DiscoveryPhase.ADR, time.time(), questions=pendentes,
+                                scorecard=card)
+            _wait_again(ctx)
+        elif record.status == DiscoveryStatus.ADR_REVISAO:
+            # Já estava na revisão: só a espera é renovada (não há transição para si mesmo).
+            _wait_again(ctx)
+        else:
+            _transition(ctx, DiscoveryStatus.ADR_REVISAO, wait=True)
+    return {
+        "discovery": ctx.summary(),
+        "round": opened.model_dump(mode="json") if opened is not None else None,
+    }
 
 
 def add_attachments(ctx: DiscoveryContext, files: list[tuple[str, bytes]]) -> list[str]:
@@ -782,15 +1324,17 @@ def add_attachments(ctx: DiscoveryContext, files: list[tuple[str, bytes]]) -> li
 async def delete(discovery_id: str) -> bool:
     """Exclui a descoberta, as linhas filhas e o que ela deixou em disco. False se não existe.
 
-    A descoberta não tem workspace nem imagem Docker: ``storage.remove_run`` é reusada só
-    para limpar ``data/runs/<id>`` (os anexos).
+    A descoberta pode ter o **clone só leitura** da fase 2 em ``data/workspaces/<id>`` e sempre
+    tem os anexos em ``data/runs/<id>``, mas nunca teve imagem Docker nem container: por isso
+    quem limpa é ``storage.remove_discovery`` (que apaga os dois diretórios sem chamar
+    ``docker_ops``) e não ``storage.remove_run``.
     """
     if database.get_discovery(discovery_id) is None:
         return False
     DISCOVERIES.pop(discovery_id, None)
     database.delete_discovery(discovery_id)
     global_bus.publish({"type": "discovery_deleted", "discovery_id": discovery_id})
-    await offload(storage.remove_run, discovery_id)
+    await offload(storage.remove_discovery, discovery_id)
     return True
 
 

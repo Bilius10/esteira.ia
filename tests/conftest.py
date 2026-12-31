@@ -181,6 +181,84 @@ def product_answer(prompt):
     return {"prd": prd, "scorecard": scorecard, "perguntas": []}
 
 
+# ── Agente de Arquitetura (6º agente, da fase 2 da descoberta) ──
+# As sete seções do MADR, com 'Consequências' já separada em boas e ruins. O dublê manda o
+# documento inteiro a cada rodada, como a base cognitiva do agente manda.
+ADR_SECTIONS = {
+    "contexto": "O checkout de hoje mistura pedido e pagamento no mesmo módulo.",
+    "criterios": "Simplicidade, custo de operação e tempo até a primeira entrega.",
+    "opcoes": "Duas alternativas foram avaliadas contra os critérios acima.",
+    "decisao": "Extrair um serviço próprio de pagamento.",
+    "consequencias_boas": "Uma falha de pagamento deixa de derrubar o pedido inteiro.",
+    "consequencias_ruins": "Mais um serviço para operar, observar e versionar.",
+    "confirmacao": "Teste de integração do fluxo de pagamento rodando no CI.",
+    "mais_informacoes": "A decisão será revisitada quando o volume dobrar.",
+}
+
+# Duas opções COM prós e contras: é o mínimo que ``adr_rubric.is_ready`` exige.
+ADR_OPTIONS = [
+    {"titulo": "Serviço separado de pagamento",
+     "pros": ["isola a falha do pagamento"], "contras": ["mais um deploy para manter"]},
+    {"titulo": "Módulo dentro do monólito",
+     "pros": ["entrega mais rápida"], "contras": ["o acoplamento continua"]},
+]
+
+# Uma pergunta TÉCNICA, com ``item`` na chave da seção do ADR a que ela serve.
+ADR_QUESTION = {"item": "decisao", "texto": "Qual banco o serviço de pagamento vai usar?",
+                "tipo": "texto", "opcoes": [], "sugestao": "o mesmo Postgres de hoje"}
+
+# Linha do Q&A estruturado que ``architect_agent.build_prompt`` monta a partir do banco. O
+# rótulo aqui é 'seção' (não 'item'): quem responde o ADR responde por seção do documento.
+_ADR_QA_RE = re.compile(r"- seção .+ \(tipo [^)]*\) — pergunta: .*\n\s+resposta: (.*)")
+
+
+def adr_answers(prompt):
+    """As respostas já gravadas que aparecem no Q&A estruturado do prompt do Arquiteto.
+
+    É como o dublê "enxerga" o histórico da fase 2, do mesmo jeito que ``answered_items`` faz
+    na fase 1: o vínculo vem do prompt montado pelo servidor, nunca de memória própria.
+    """
+    found = [answer.strip() for answer in _ADR_QA_RE.findall(prompt)]
+    return [answer for answer in found if answer and answer != "(sem resposta)"]
+
+
+def architect_payload(**over):
+    """Resposta do 6º agente no formato da rodada do ADR, com variações por palavra-chave.
+
+    O padrão é um ADR COMPLETO: as sete seções preenchidas (com ``consequencias_boas`` e
+    ``consequencias_ruins`` separadas) e duas opções, cada uma com ``pros`` e ``contras``, sem
+    pergunta, sem conflito e sem trecho. Os testes trocam só o que precisam (``adr``,
+    ``opcoes``, ``perguntas``, ``conflitos`` ou ``trechos``) para montar o cenário: ADR com
+    seção vazia, opção única, conflito com o PRD ou trecho válido/inválido no clone.
+    """
+    payload = {"adr": dict(ADR_SECTIONS), "opcoes": [dict(o) for o in ADR_OPTIONS],
+               "perguntas": [], "conflitos": [], "trechos": []}
+    payload.update(over)
+    return payload
+
+
+def architect_answer(prompt):
+    """Resposta padrão do agente de Arquitetura: uma pergunta na 1ª rodada, nenhuma depois.
+
+    Primeira chamada (o Q&A estruturado do prompt ainda não traz resposta nenhuma): o ADR ainda
+    não fecha — falta a 'Confirmação', que depende do que a pessoa responder — e o agente faz
+    UMA pergunta técnica. É isso que mantém a rodada do ADR aberta logo depois da aprovação do
+    PRD, em vez de a fase se encerrar sozinha. Respondida a pergunta, o ADR volta completo e
+    sem pergunta nenhuma, e o servidor encerra a fase em ``adr_revisao``.
+    """
+    if adr_answers(prompt):
+        return architect_payload()
+    incompleto = {key: value for key, value in ADR_SECTIONS.items() if key != "confirmacao"}
+    return architect_payload(adr=incompleto, perguntas=[dict(ADR_QUESTION)])
+
+
+# Agentes da descoberta que podem rodar sem workspace: o de Produto nunca tem clone (ele não
+# lê o repositório) e o Arquiteto só fica sem clone quando a descoberta não tem repositório
+# vinculado. A garantia forte da fase 2 (clone de verdade + ferramentas de leitura) é conferida
+# pelo teste dedicado em ``tests/test_discovery_adr.py``, via ``ViaRunAgent.requests``.
+_NO_WORKSPACE_AGENTS = ("product", "architect")
+
+
 class Agents:
     """Dublê do provedor de LLM (CLI do Claude). ``answers[agente]`` recebe o prompt e
     devolve dict ou texto.
@@ -193,7 +271,7 @@ class Agents:
     def __init__(self):
         self.answers = {"analyst": analyst_answer, "planner": planner_answer,
                         "coder": coder_answer, "reviewer": reviewer_answer,
-                        "product": product_answer}
+                        "product": product_answer, "architect": architect_answer}
         self.calls = []          # (agente, prompt)
         self.activity = {}       # agente -> [Activity] ou callable(workspace) -> [Activity]
         self.activity_calls = []  # agentes que receberam on_activity
@@ -227,8 +305,11 @@ class Agents:
     async def run(self, model, system, user, effort="medium", workspace=None, on_activity=None):
         name = next(n for n in self.answers if f"você é o **{n}**" in system.lower())
         # O agente de Produto da descoberta roda SEM workspace (e sem ferramenta nenhuma): ele
-        # só faz perguntas. Os quatro agentes da esteira continuam exigindo o clone de verdade.
-        assert name == "product" or (workspace is not None and workspace.is_dir()), workspace
+        # só faz perguntas. O Arquiteto roda COM o clone só leitura, menos quando a descoberta
+        # não tem repositório vinculado. Os quatro agentes da esteira continuam exigindo o
+        # clone de verdade.
+        assert name in _NO_WORKSPACE_AGENTS or (
+            workspace is not None and workspace.is_dir()), workspace
         self.calls.append((name, user))
         if on_activity is not None:
             self.activity_calls.append(name)

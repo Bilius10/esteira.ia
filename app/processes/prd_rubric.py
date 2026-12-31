@@ -20,6 +20,13 @@ As regras determinísticas aplicadas em ``normalize`` são:
 * resposta "Não sei" força ``aberto``; "Decida por mim" força ``premissa``;
 * ``premissa``/``nao_se_aplica`` exigem ``porque`` não vazio (sem ele caem para ``aberto``);
 * item perguntado de novo nesta rodada volta a ``aberto``, apagando o ``porque``.
+
+O **documento** também é montado aqui (``prd_markdown``), e não copiado da resposta do modelo:
+depois dos 6 pilares entram sempre 'Escopo' e 'Fora de escopo' — derivados das RESPOSTAS
+gravadas dos itens de ``SCOPE_ITEMS``/``OUT_OF_SCOPE_ITEMS`` (``scope_markdown``) —, depois as
+'Perguntas em aberto' do PRD liberado manualmente e, por fim, as 'Premissas assumidas' pelo
+agente, que saem do scorecard já validado (``assumptions``/``assumptions_markdown``) e nunca de
+um texto livre da resposta.
 """
 from __future__ import annotations
 
@@ -118,6 +125,14 @@ DECIDED_BY_US = "a pessoa respondeu 'Decida por mim': fica como premissa nossa"
 
 # Título da seção que lista as lacunas no PRD liberado manualmente.
 OPEN_ITEMS_TITLE = "## Perguntas em aberto"
+# Títulos das seções que o servidor acrescenta ao PRD depois dos 6 pilares.
+SCOPE_TITLE = "## Escopo"
+OUT_OF_SCOPE_TITLE = "## Fora de escopo"
+ASSUMPTIONS_TITLE = "## Premissas assumidas"
+# Os itens da rubrica que descrevem o escopo (o que o usuário passa a fazer e por onde entra)
+# e o que fica de fora. As seções saem das RESPOSTAS gravadas destes itens, não do modelo.
+SCOPE_ITEMS: tuple[str, ...] = ("5a", "5b")
+OUT_OF_SCOPE_ITEMS: tuple[str, ...] = ("5c",)
 _EMPTY_SECTION = "(a preencher)"
 _NO_QUESTION = "(ainda sem pergunta registrada)"
 _DATE_FORMATS = ("%Y-%m-%d", "%d/%m/%Y")
@@ -397,17 +412,91 @@ def open_items_markdown(open_items: Iterable[Mapping[str, Any]]) -> str:
     return OPEN_ITEMS_TITLE + "\n\n" + "\n".join(lines) + "\n"
 
 
-def prd_markdown(sections: Any, open_items: Iterable[Mapping[str, Any]] = ()) -> str:
+def scope_markdown(answers_by_item: Mapping[str, str] | None, items: Sequence[str],
+                   title: str) -> str:
+    """Uma seção de escopo (ou de fora de escopo) montada a partir das RESPOSTAS gravadas.
+
+    Cada item de ``items`` que tenha resposta vira a linha ``- <item> — <título>: <resposta>``,
+    com o título vindo de ``ITEMS_BY_ID`` (o texto do modelo não entra aqui). Quando nenhum dos
+    itens tem resposta, o corpo da seção cai em ``_EMPTY_SECTION`` — a seção existe sempre, para
+    o escopo combinado não sumir do documento.
+    """
+    answers = {_text(key): _text(value) for key, value in dict(answers_by_item or {}).items()}
+    lines: list[str] = []
+    for item_id in (items or ()):
+        definition = ITEMS_BY_ID.get(_text(item_id))
+        if definition is None:
+            continue
+        answer = answers.get(definition["id"], "")
+        if not answer:
+            continue
+        lines.append(f"- {definition['id']} — {definition['title']}: {answer}")
+    body = "\n".join(lines) if lines else _EMPTY_SECTION
+    return _text(title) + "\n\n" + body + "\n"
+
+
+def assumptions(entries: Sequence[Mapping[str, Any]]) -> list[dict[str, str]]:
+    """As premissas que o agente assumiu, na ordem de ``ITEM_DEFS``.
+
+    São os registros do scorecard JÁ VALIDADO com ``estado`` em ``premissa`` ou
+    ``nao_se_aplica`` — os dois estados de ``CLOSED_STATES`` que fecham o item sem resposta da
+    pessoa. Cada um devolve ``{item, titulo, estado, porque}``, com o ``porque`` que
+    ``normalize`` já exigiu não vazio.
+    """
+    by_item: dict[str, dict[str, Any]] = {}
+    for value in (entries or ()):
+        entry = _as_mapping(value)
+        item = _text(entry.get("item"))
+        if item:
+            by_item.setdefault(item, entry)
+    out: list[dict[str, str]] = []
+    for definition in ITEM_DEFS:
+        entry = by_item.get(definition["id"])
+        if entry is None:
+            continue
+        estado = _text(entry.get("estado")).lower()
+        if estado not in (PREMISSA, NAO_SE_APLICA):
+            continue
+        out.append({
+            "item": definition["id"],
+            "titulo": definition["title"],
+            "estado": estado,
+            "porque": _text(entry.get("porque")),
+        })
+    return out
+
+
+def assumptions_markdown(entries: Sequence[Mapping[str, Any]]) -> str:
+    """Seção 'Premissas assumidas' (uma linha por premissa), ou '' quando não há nenhuma."""
+    rows = assumptions(entries)
+    if not rows:
+        return ""
+    lines = [f"- {row['item']} — {row['titulo']} ({row['estado']}): {row['porque']}"
+             for row in rows]
+    return ASSUMPTIONS_TITLE + "\n\n" + "\n".join(lines) + "\n"
+
+
+def prd_markdown(sections: Any, open_items: Iterable[Mapping[str, Any]] = (),
+                 answers_by_item: Mapping[str, str] | None = None,
+                 entries: Sequence[Mapping[str, Any]] = ()) -> str:
     """Monta o markdown do PRD: um ``## <section>`` por pilar, na ordem de ``PILLAR_DEFS``.
 
-    Seção que o modelo não mandou vira ``(a preencher)``. Com ``open_items``, a seção
-    'Perguntas em aberto' é acrescentada no fim — é o registro das lacunas quando a pessoa
-    libera o PRD manualmente abaixo do corte.
+    Seção que o modelo não mandou vira ``(a preencher)``. Depois dos 6 pilares entram SEMPRE
+    'Escopo' e 'Fora de escopo', derivados das respostas de ``answers_by_item`` (o vínculo
+    pergunta↔item que veio do banco) para os itens de ``SCOPE_ITEMS``/``OUT_OF_SCOPE_ITEMS``.
+
+    Com ``open_items``, a seção 'Perguntas em aberto' é acrescentada em seguida — é o registro
+    das lacunas quando a pessoa libera o PRD manualmente abaixo do corte. Por fim, havendo
+    premissa no scorecard validado (``entries``), entra 'Premissas assumidas' com o porquê de
+    cada uma. A ordem dos títulos no documento é sempre esta.
     """
     data = _sections_by_key(sections)
     blocks = [f"## {pillar['section']}\n\n{_section_text(data, pillar)}" for pillar in PILLAR_DEFS]
     markdown = "\n\n".join(blocks) + "\n"
-    extra = open_items_markdown(open_items)
-    if extra:
-        markdown += "\n" + extra
+    for extra in (scope_markdown(answers_by_item, SCOPE_ITEMS, SCOPE_TITLE),
+                  scope_markdown(answers_by_item, OUT_OF_SCOPE_ITEMS, OUT_OF_SCOPE_TITLE),
+                  open_items_markdown(open_items),
+                  assumptions_markdown(entries)):
+        if extra:
+            markdown += "\n" + extra
     return markdown

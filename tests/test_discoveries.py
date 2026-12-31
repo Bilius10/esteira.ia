@@ -295,6 +295,12 @@ def test_prd_aprovado_abre_a_rodada_2_e_o_adr_leva_a_quebra(client, agents):
               "approve": True}).json()
     assert final["doc"]["kind"] == "adr" and final["doc"]["approved_at"]
     assert final["discovery"]["status"] == "quebra"
+    # 'Aprovar e quebrar' carimba os DOIS documentos: o PRD recebe ``approved_at`` na própria
+    # versão corrente, sem nascer versão nova (o caminho manual da tela de revisão é opt-in).
+    prd = database.get_discovery_doc(discovery_id, "prd")
+    assert prd["version"] == 1 and prd["approved_at"]
+    assert [(d["kind"], d["version"]) for d in database.list_discovery_docs(discovery_id)] == [
+        ("adr", 1), ("prd", 1)]
     # O que fica gravado é o MADR montado pelo servidor: cabeçalho e as sete seções.
     markdown = database.get_discovery_doc(discovery_id, "adr")["markdown"]
     assert markdown.startswith("---\nstatus: aceita\n") and "\ndate: " in markdown

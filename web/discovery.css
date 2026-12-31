@@ -219,3 +219,114 @@
 }
 .disc-why .pros { color: var(--ok); }
 .disc-why .cons { color: var(--warn); }
+
+/* ── Fase 2: revisão dos documentos (PRD + ADR) ──────────────────────────────
+   A tela #/descobertas/:id/documentos: dois painéis lado a lado (PRD.md e
+   docs/adr/NNNN-<slug>.md), cada um com o modo leitura, o modo edição no próprio
+   painel e o rodapé com 'Baixar .md' e 'Aprovar e quebrar'. As migalhas
+   .disc-steps vêm da tela do ADR. Só variáveis de styles.css: nenhuma cor
+   literal, e todo controle clicável com 44 px.                                 */
+
+.disc-docs {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.disc-doc {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border: 1px solid var(--border-soft);
+  border-radius: 12px;
+  background: var(--panel);
+  overflow: hidden;
+}
+
+/* Cabeçalho do painel: nome do arquivo, etiqueta ('MADR', 'editado à mão') e 'Editar'. */
+.disc-doc > header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  padding: 6px 16px;
+  border-bottom: 1px solid var(--border);
+}
+.disc-doc > header h2 { font-size: 15px; min-width: 0; }
+.disc-doc > header .key { font-size: 12px; color: var(--dim); }
+.disc-doc > header .btn {
+  flex: none;
+  margin-left: auto;
+  min-height: 44px;
+  font-size: 13px;
+}
+
+.disc-doc-body {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  padding: 14px 16px;
+  max-height: 420px;
+  overflow-y: auto;
+}
+.disc-doc-body .key { font-size: 12px; color: var(--dim); }
+.disc-doc-body p { white-space: pre-wrap; }
+.disc-doc-body .disc-acts .btn { min-height: 44px; }
+
+/* Rastreabilidade de um item do PRD: 'item — título', rodada e pergunta de origem. */
+.disc-doc-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.disc-doc-item .mark { color: var(--yellow); }
+
+/* 'N premissas assumidas pelo agente', com a lista item/porquê. */
+.disc-assume {
+  padding: 10px 12px;
+  border: 1px solid var(--yellow-line);
+  border-radius: 10px;
+  background: var(--yellow-bg);
+  color: var(--yellow);
+  font-size: 13px;
+}
+.disc-assume ul { display: flex; flex-direction: column; gap: 4px; margin-top: 6px; }
+.disc-assume li { font-size: 12px; }
+
+/* Modo edição: o markdown inteiro do documento. */
+.disc-doc textarea {
+  width: 100%;
+  min-height: 320px;
+  padding: 12px;
+  border: 1px solid var(--field);
+  border-radius: 8px;
+  background: var(--panel2);
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.5;
+  resize: vertical;
+}
+.disc-doc textarea:focus { border-color: var(--accent); }
+
+/* Rodapé: o texto do anexo estica e os dois botões ficam à direita. */
+.disc-doc-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px;
+  margin-top: auto;
+  padding-top: 4px;
+}
+.disc-doc-foot .small { flex: 1; font-size: 13px; color: var(--dim); }
+.disc-doc-foot .btn { flex: none; min-height: 44px; }
+
+/* ── Estreito: um painel por linha e os botões do rodapé em largura cheia ── */
+@media (max-width: 760px) {
+  .disc-docs { grid-template-columns: minmax(0, 1fr); }
+  .disc-doc-foot .small { flex: 1 1 100%; }
+  .disc-doc-foot .btn { width: 100%; }
+}

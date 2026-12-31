@@ -505,7 +505,7 @@ web/
   task.css             detalhe da tarefa e 'Tarefa criada'
   form.css             formulários de tarefa, repositório e conexão
   repos-connections.css  listas de Repositórios e de Conexões
-  discovery.css        telas de descoberta (lista, formulário e fase 1)
+  discovery.css        telas de descoberta (lista, formulário, fase 1 e fase 2)
   js/app.js            bootstrap: topo, rotas e fluxo ao vivo
   js/router.js         roteador por hash (uma URL por tela)
   js/api.js            funções fetch para a API REST
@@ -532,6 +532,8 @@ web/
   js/screen-discoveries.js      lista de descobertas
   js/screen-discovery-form.js   nova descoberta
   js/screen-discovery-prd.js    fase 1 da descoberta (PRD)
+  js/screen-discovery-adr.js    fase 2 da descoberta (entrevista do ADR)
+  js/screen-discovery-docs.js   fase 2: revisão do PRD e do ADR lado a lado
   js/connection-meta.js       textos e dados dos tipos de conexão
   js/plan-modal.js     janela de aprovação do plano
   js/budget-modal.js   janela do teto de tokens
@@ -560,6 +562,8 @@ no histórico e o Voltar fecha só a janela.
 | `#/descobertas` | Descobertas: a lista, com a situação de cada uma |
 | `#/descobertas/nova` | Formulário da descoberta |
 | `#/descobertas/<id>` | Fase 1 (PRD): cobertura, pilares e as perguntas da rodada |
+| `#/descobertas/<id>/adr` | Fase 2 (ADR): as perguntas técnicas do Arquiteto, as seções, as opções, os conflitos com o PRD e os trechos lidos |
+| `#/descobertas/<id>/documentos` | Fase 2: o PRD e o ADR lado a lado, com edição na própria tela, 'Baixar .md' e 'Aprovar e quebrar' |
 
 Uma tarefa espera pelo usuário em quatro casos (`RunContext.attention`): plano
 esperando aprovação, teto de tokens atingido, Pull Request esperando revisão e
@@ -665,7 +669,7 @@ repositório cadastrado, e continua funcionando sem vínculo quando não é.
 | `POST /api/discoveries/{id}/start` | Inicia: `rascunho` → `prd_entrevista`. Chama o agente de Produto e já devolve a rodada 1 com as perguntas dele, cada uma ligada a um item da rubrica. Sem conexão responde 409; se o modelo falhar, responde 502 e a descoberta continua em `rascunho`, sem rodada aberta. |
 | `GET /api/discoveries/{id}/events` | SSE da descoberta, a partir de `last_id` (mesmo formato do stream das tarefas). |
 | `POST /api/discoveries/{id}/rounds/{n}/answers` | Responde a rodada de entrevista aberta. Na fase de PRD faz **uma única** chamada ao agente de Produto, regrava o PRD e abre a rodada seguinte — ou encerra a entrevista e vai para `prd_revisao`. Na fase de ADR faz **uma única** chamada ao agente de Arquitetura, regrava o ADR e abre a rodada seguinte — ou vai para `adr_revisao`; havendo **conflito com o PRD** em aberto, a rodada é fechada sem abrir outra e a descoberta fica em `adr_entrevista` esperando a decisão. |
-| `PUT /api/discoveries/{id}/docs/{prd\|adr}` | Grava o PRD ou o ADR; com `approve`, congela a versão e avança a fase. Aprovar o PRD abaixo do corte responde 409, a não ser com `force: true` no corpo; aprovar o PRD **chama o agente de Arquitetura** e já devolve a rodada 1 do ADR (falha do provedor responde 502 e deixa a descoberta em `prd_revisao`, com o PRD ainda não aprovado). Aprovar o ADR com seção obrigatória vazia ou com menos de duas opções com prós **e** contras responde 409 (não há `force`: o caminho é responder mais uma rodada). |
+| `PUT /api/discoveries/{id}/docs/{prd\|adr}` | Grava o PRD ou o ADR; com `approve`, congela a versão e avança a fase. Aprovar o PRD abaixo do corte responde 409, a não ser com `force: true` no corpo; aprovar o PRD **chama o agente de Arquitetura** e já devolve a rodada 1 do ADR (falha do provedor responde 502 e deixa a descoberta em `prd_revisao`, com o PRD ainda não aprovado). Aprovar o ADR com seção obrigatória vazia ou com menos de duas opções com prós **e** contras responde 409 (não há `force`: o caminho é responder mais uma rodada). Com `manual: true` (a edição feita à mão na tela de revisão) o documento é gravado como uma **versão nova**, a anterior fica guardada intacta e o texto é marcado como editado à mão — as rodadas seguintes do agente deixam de sobrescrevê-lo —, sem aprovar nada. O **PRD também pode ser escrito em `adr_revisao`, mas só com `manual: true`** (sem ele a resposta é 409 em português), sem chamar o Arquiteto e sem mudar o status. Aprovar o ADR grava `approved_at` **nos dois documentos** (o PRD é carimbado na própria versão corrente, sem criar versão nova) e leva a descoberta para `quebra`. |
 | `POST /api/discoveries/{id}/conflicts` | Decide um **conflito com o PRD** apontado pelo Arquiteto: `{pilar, decisao}` com `decisao` em `reabrir` (volta a `prd_entrevista` com uma rodada nova só com os 4 itens daquele pilar) ou `aceitar` (segue no Arquiteto). Fora das fases do Arquiteto, ou sem conflito em aberto naquele pilar, responde 409. |
 | `POST /api/discoveries/{id}/attachments` | Anexa arquivos de contexto (mesmos limites de `ESTEIRA_ATTACHMENTS_*` das tarefas). |
 
@@ -679,6 +683,15 @@ respondida ou antiga — responde 409, e um `n` inexistente responde 404. Os doc
 versionados: a versão corrente é editada a cada escrita até ser aprovada; depois disso, a
 próxima edição nasce como uma versão nova (a corrente é sempre a de maior `version`).
 
+A **edição à mão** da tela de revisão (`manual: true`) é o único caminho que **sempre** cria a
+versão seguinte — v1 → v2 → v3 —, deixando a anterior guardada inteira, com o texto que ela
+tinha. A versão nasce com `discovery_docs.manual_at` preenchido (coluna aditiva, criada por
+`_ensure_column`: bancos antigos continuam abrindo sem recriar tabela), e é essa marca que
+**protege o texto da pessoa**: a partir dela as rodadas do agente de Produto e do de
+Arquitetura não regravam o documento, e nem decidir um conflito apaga o corpo editado (só a
+linha da decisão é acrescentada em 'Mais informações'). Aprovar depois **não** tira a marca, e
+a aprovação do ADR carimba `approved_at` no PRD sem inflar a versão dele.
+
 A descoberta **espera por uma pessoa** nas entrevistas e nas revisões, com
 `attention.kind = 'discovery'`, `step` igual ao status e `phase = 'descoberta'`: ela aparece
 em `GET /api/notifications` e no sino junto com as tarefas, na mesma ordem (da espera mais
@@ -688,8 +701,8 @@ tarefas**.
 Uma descoberta **não é uma run**: não grava linha em `runs`, não aparece no quadro nem em
 `GET /api/runs`, não entra nos contadores de fase/status e não ocupa vaga de execução. As
 **fases de PRD e de ADR já são geradas por LLM** — as perguntas das entrevistas, o PRD e o
-ADR saem dos agentes de Produto e de Arquitetura; a **quebra em tarefas do backlog** e as
-**telas da fase 2** chegam nas próximas entregas.
+ADR saem dos agentes de Produto e de Arquitetura, e as telas das duas fases já estão na
+interface; a **quebra em tarefas do backlog** chega nas próximas entregas.
 
 #### A fase de PRD (agente de Produto)
 
@@ -790,4 +803,15 @@ encerra sem gastar nada e o card vem com `travada`. O resumo traz `adr_ready`, `
 `adr_conflitos`, sempre lidos do card validado pelo servidor. A cobertura e o corte do PRD
 continuam vindo **só das rodadas de fase `prd`**, sem contaminação das rodadas do Arquiteto.
 
-A **quebra em tarefas do backlog** e as **telas da fase 2** continuam nas próximas entregas.
+**A tela de revisão dos documentos** (`#/descobertas/<id>/documentos`, a fase `adr_revisao`)
+mostra o **PRD.md** e o **ADR** lado a lado, cada painel editável na própria tela: salvar grava
+uma versão nova, preserva a anterior e marca o texto como editado à mão. Nada é recalculado no
+cliente — a cobertura, o 'pronto', as premissas e os porquês vêm do scorecard/card validados
+pelo servidor, e a rastreabilidade **pergunta↔item com o número da rodada** sai das rodadas
+gravadas no banco (pareando `questions[i].item` com `answers[i]`). O nome
+`docs/adr/NNNN-<slug>.md` é calculado pelo **servidor** (número determinístico pelo `created_at`
+da versão 1 do ADR + slug do título) e chega pronto em `adr_filename`, no detalhe da descoberta.
+O **Baixar .md** gera os dois arquivos no próprio navegador, com o texto que está na tela, e o
+**Aprovar e quebrar** grava `approved_at` nos dois documentos e leva a descoberta para `quebra`.
+
+A **quebra em tarefas do backlog** continua nas próximas entregas.

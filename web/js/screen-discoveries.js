@@ -26,6 +26,7 @@ function _situation(d) {
   let text;
   if (status === 'rascunho') text = 'rascunho, ainda não começou';
   else if (PRD_STATUSES.includes(status)) text = `PRD ${Math.round((d.prd_coverage || 0) * 100)}%`;
+  else if (status === 'adr_revisao') text = 'PRD e ADR para revisar';
   else if (ADR_STATUSES.includes(status)) text = 'ADR';
   else if (status === 'quebra') text = 'Quebra';
   else if (status === 'concluida') text = 'concluída';
@@ -41,10 +42,12 @@ function _item(d) {
   const situation = _situation(d);
   info.appendChild(el('span', { class: situation.waiting ? 'why' : 'small', text: situation.text }));
 
-  // Cada fase tem a sua tela: na 2, 'Continuar' já vai para o ADR, sem passar pela do PRD.
-  const href = ADR_STATUSES.includes(String(d.status || ''))
-    ? `#/descobertas/${d.id}/adr`
-    : `#/descobertas/${d.id}`;
+  // Cada fase — e cada status da fase 2 — tem a sua tela: 'adr_revisao' abre a revisão dos
+  // documentos, 'adr_entrevista' abre o ADR e o resto cai na tela do PRD (fase 1).
+  const status = String(d.status || '');
+  let href = `#/descobertas/${d.id}`;
+  if (status === 'adr_revisao') href = `#/descobertas/${d.id}/documentos`;
+  else if (status === 'adr_entrevista') href = `#/descobertas/${d.id}/adr`;
   // Uma ação só por linha, e sem ``.btn.main``: o único botão cheio da área é o do topo.
   const open = el('a', {
     class: 'btn',

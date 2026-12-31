@@ -212,7 +212,7 @@ function _build(root) {
   const tokens = el('span', { class: 'small' });
   page.appendChild(el('div', { class: 'row between' }, heading, tokens));
 
-  // ── migalhas das fases: só o PRD é link (a fase 1 tem tela; quebra e backlog não) ──
+  // ── migalhas das fases: o PRD e a Quebra são link (as duas têm tela; o backlog não) ──
   page.appendChild(el('nav', { class: 'disc-steps', 'aria-label': 'Fases da descoberta' },
     el('span', { text: 'Contexto ✓' }),
     el('span', { class: 'sep', text: '›' }),
@@ -220,7 +220,7 @@ function _build(root) {
     el('span', { class: 'sep', text: '›' }),
     el('span', { class: 'on', 'aria-current': 'page', text: 'ADR' }),
     el('span', { class: 'sep', text: '›' }),
-    el('span', { class: 'next', text: 'Quebra' }),
+    el('a', { class: 'next', href: `#/descobertas/${_id}/quebra`, text: 'Quebra' }),
     el('span', { class: 'sep', text: '›' }),
     el('span', { class: 'next', text: 'Backlog' })));
 
@@ -535,8 +535,11 @@ function _syncRoute(d) {
   } else if (status === 'prd_entrevista' || status === 'prd_revisao' || status === 'rascunho') {
     // Conflito reaberto (ou PRD ainda em aberto): a fase 1 é a tela certa.
     _goTo(`#/descobertas/${_id}`);
+  } else if (status === 'quebra') {
+    // ADR aprovado: a quebra em tarefas é a tela da fase 3.
+    _goTo(`#/descobertas/${_id}/quebra`);
   } else {
-    // 'quebra', 'concluida', 'abandonada': a fase 3 ainda não tem tela.
+    // 'concluida', 'abandonada': não há mais entrevista nenhuma para responder aqui.
     _goTo('#/descobertas');
   }
   return true;

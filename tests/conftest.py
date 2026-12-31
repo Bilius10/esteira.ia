@@ -252,11 +252,65 @@ def architect_answer(prompt):
     return architect_payload(adr=incompleto, perguntas=[dict(ADR_QUESTION)])
 
 
+# ── Agente de Quebra (7º agente, da fase 3 da descoberta) ──
+# Uma lista fixa de tarefas NA ORDEM DE EXECUÇÃO, cada uma dependendo da ANTERIOR e com
+# ``criterios`` de tamanhos diferentes. Nenhuma delas traz ``ordem``, ``criterios_total`` ou
+# 'pronto': quem numera, valida a dependência, conta os critérios e escreve a descrição final é
+# o servidor (``app/processes/breakdown_rubric.py``), nunca o modelo.
+BREAKDOWN_TASKS = [
+    {"titulo": "Extrair o módulo de pagamento",
+     "contexto": "o ADR decidiu separar pagamento do pedido",
+     "o_que_fazer": "criar app/payments.py com a interface de cobrança",
+     "criterios": ["o módulo existe e importa sem erro"],
+     "depende_de": None, "tamanho": "media"},
+    {"titulo": "Expor a rota de cobrança",
+     "contexto": "o PRD pede a cobrança disponível pela API",
+     "o_que_fazer": "acrescentar POST /api/payments em app/main.py",
+     "criterios": ["a rota responde 201 no caminho feliz",
+                   "corpo inválido responde 422 em português"],
+     "depende_de": 1, "tamanho": "pequena"},
+    {"titulo": "Tela de pagamento no checkout",
+     "contexto": "o PRD pede a cobrança visível para quem compra",
+     "o_que_fazer": "montar web/js/screen-payment.js com el()",
+     "criterios": ["a tela abre pela rota nova",
+                   "o erro do provedor aparece em português",
+                   "os botões têm alvo de 44 px"],
+     "depende_de": 2, "tamanho": "grande"},
+]
+
+
+def breakdown_payload(**over):
+    """Resposta do 7º agente: ``{'tarefas': [...]}``, com variação por palavra-chave.
+
+    O padrão são as três tarefas de ``BREAKDOWN_TASKS`` (cópias, para o teste poder mexer à
+    vontade). Os testes trocam só o que precisam — quase sempre ``tarefas`` — para montar o
+    cenário: dependência inválida (para a própria tarefa, para a frente ou inexistente), tarefa
+    sem título ou lista vazia.
+    """
+    payload = {"tarefas": [{**task, "criterios": list(task["criterios"])}
+                           for task in BREAKDOWN_TASKS]}
+    payload.update(over)
+    return payload
+
+
+def breakdown_answer(prompt):
+    """Resposta padrão do agente de Quebra: a lista inteira numa ÚNICA chamada.
+
+    A fase 3 não tem rodada nem pergunta: é uma geração só, e é por isso que o dublê devolve
+    sempre o mesmo payload, sem olhar o histórico do prompt.
+    """
+    return breakdown_payload()
+
+
 # Agentes da descoberta que podem rodar sem workspace: o de Produto nunca tem clone (ele não
-# lê o repositório) e o Arquiteto só fica sem clone quando a descoberta não tem repositório
-# vinculado. A garantia forte da fase 2 (clone de verdade + ferramentas de leitura) é conferida
-# pelo teste dedicado em ``tests/test_discovery_adr.py``, via ``ViaRunAgent.requests``.
-_NO_WORKSPACE_AGENTS = ("product", "architect")
+# lê o repositório), o Arquiteto só fica sem clone quando a descoberta não tem repositório
+# vinculado e o de Quebra NUNCA tem clone — a fase 3 roda sem repositório nenhum (o clone da
+# fase 2 já foi apagado na aprovação do ADR) e sem ferramenta nenhuma, com o PRD e o ADR
+# colados no prompt. A garantia forte da fase 2 (clone de verdade + ferramentas de leitura) é
+# conferida pelo teste dedicado em ``tests/test_discovery_adr.py``, e a da fase 3 (sem
+# ferramenta e sem workspace) em ``tests/test_discovery_breakdown.py``, via
+# ``ViaRunAgent.requests``.
+_NO_WORKSPACE_AGENTS = ("product", "architect", "breakdown")
 
 
 class Agents:
@@ -271,7 +325,8 @@ class Agents:
     def __init__(self):
         self.answers = {"analyst": analyst_answer, "planner": planner_answer,
                         "coder": coder_answer, "reviewer": reviewer_answer,
-                        "product": product_answer, "architect": architect_answer}
+                        "product": product_answer, "architect": architect_answer,
+                        "breakdown": breakdown_answer}
         self.calls = []          # (agente, prompt)
         self.activity = {}       # agente -> [Activity] ou callable(workspace) -> [Activity]
         self.activity_calls = []  # agentes que receberam on_activity

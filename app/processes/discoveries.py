@@ -23,8 +23,17 @@ Na fase de Arquitetura (``adr_entrevista``/``adr_revisao``) quem responde é o 6
 * o **conflito com o PRD**: dúvida de produto não vira pergunta, vira um conflito apontando o
   pilar do PRD. A pessoa decide entre reabrir só aquela seção — e aí a descoberta volta para
   ``prd_entrevista`` com perguntas apenas dos 4 itens do pilar, preservando as respostas das
-  outras seções — ou aceitar e seguir. A quebra em tarefas é que continua nas próximas
-  entregas.
+  outras seções — ou aceitar e seguir.
+
+Na fase de Quebra (``quebra``) entra o 7º agente (``agents/breakdown/CLAUDE.md``, chamado por
+``app/processes/breakdown_agent.py``): UMA única chamada ao modelo, **sem clone e sem ferramenta
+nenhuma** (o clone da fase 2 foi apagado na aprovação do ADR), devolvendo as tarefas na ordem de
+execução. Numeração, ordem, validade da dependência, contagem de critérios e o texto final de
+cada tarefa são recalculados pelo servidor em ``app/processes/breakdown_rubric.py``. Cadastrar no
+backlog cria uma run **parada** por tarefa marcada (o mesmo caminho de ``POST /api/runs``, com
+PRD.md e ADR.md nos anexos da própria run) e leva a descoberta para ``concluida``: **nenhuma
+issue é aberta no GitHub** e nenhuma run inicia sozinha (sem ``lifecycle.start`` e sem tocar o
+semáforo).
 
 O que o modelo responde nunca decide sozinho: o vínculo pergunta↔item vem das perguntas
 gravadas em ``discovery_rounds.questions_json``, e a porcentagem de cobertura, os pilares, o
@@ -57,7 +66,9 @@ começou fica em ``wait_since`` (regravado a cada espera nova) e vira
 encerradas com rodadas, documentos, ``wait_since`` e um barramento novo, sem iniciar nada
 sozinho. Um registro corrompido só é pulado com log: ele nunca impede o servidor de subir.
 
-As funções são síncronas (menos ``delete``, ``start`` e ``answer_round``, que chamam o modelo)
+As funções são síncronas (menos ``delete``, ``start``, ``answer_round``, ``write_doc``,
+``decide_conflict``, ``generate_breakdown`` e ``register_backlog``, que chamam o modelo ou tocam
+o disco)
 e publicam eventos no laço de eventos: nada de ``offload`` em volta delas, senão o evento do
 quadro sairia de outra thread.
 """
@@ -75,6 +86,7 @@ from app.events import EventBus, global_bus
 from app.models import (
     Discovery,
     DiscoveryAnswersRequest,
+    DiscoveryBreakdownRequest,
     DiscoveryConflictRequest,
     DiscoveryDoc,
     DiscoveryDocRequest,
@@ -82,13 +94,19 @@ from app.models import (
     DiscoveryRequest,
     DiscoveryRound,
     DiscoveryStatus,
+    TaskInput,
+    TaskInputRequest,
+    TaskSettings,
 )
+from app.pipeline import engine
 from app.pipeline.llm.errors import FormatNotDeliveredError, ProviderError
 from app.pipeline.retry import retry_git
 from app.processes import (
     adr_rubric,
     architect_agent,
     attachments,
+    breakdown_agent,
+    breakdown_rubric,
     connections,
     git_ops,
     prd_rubric,
@@ -188,6 +206,21 @@ _ADR_BELOW_CUT = (
 _NO_CONFLICT = "esta descoberta não tem conflito em aberto nesse pilar do PRD"
 _CONFLICT_WRONG_STATUS = ("esta descoberta está em '{status}': a decisão sobre o conflito só "
                           "vale nas fases do Arquiteto")
+# ---- fase 3: a quebra em tarefas do backlog ----
+_BREAKDOWN_WRONG_STATUS = ("esta descoberta está em '{status}': a quebra em tarefas só acontece "
+                           "com o PRD e o ADR aprovados")
+_BREAKDOWN_EMPTY = "a quebra ainda não foi gerada: gere a lista de tarefas antes"
+_ALREADY_REGISTERED = "esta descoberta já foi cadastrada no backlog"
+# Mesmo texto, com o nome que a trava usa nas precondições da geração e do salvamento.
+_BREAKDOWN_LOCKED = _ALREADY_REGISTERED
+_NO_MARKED = "marque pelo menos uma tarefa antes de cadastrar no backlog"
+_BREAKDOWN_AGENT_FAILED = "o agente de Quebra não conseguiu responder"
+_BREAKDOWN_NO_REPO = ("esta descoberta não tem repositório vinculado: escolha um repositório "
+                      "antes de cadastrar as tarefas no backlog")
+
+# Os dois documentos da descoberta que acompanham cada run criada pela quebra.
+_PRD_ATTACHMENT = "PRD.md"
+_ADR_ATTACHMENT = "ADR.md"
 
 
 class DiscoveryError(Exception):
@@ -270,6 +303,8 @@ class DiscoveryContext:
             "connection_name": record.connection_name,
             "connection_kind": record.connection_kind,
             "attachments": list(record.attachments),
+            # A chave 'juntar numa tarefa só' da tela da quebra, gravada pelo servidor.
+            "juntar": bool(record.join_tasks),
             "token_budget": record.token_budget,
             "tokens": record.tokens,
             "wait_since": record.wait_since,
@@ -297,7 +332,13 @@ class DiscoveryContext:
         }
 
     def detail(self) -> dict[str, Any]:
-        """Resumo + rodadas, documentos e tarefas geradas (a tabela nasce vazia)."""
+        """Resumo + rodadas, documentos e as tarefas da quebra.
+
+        Cada item de ``tasks`` é a linha de ``discovery_tasks`` (``ordem``, ``run_id`` e o
+        ``payload`` calculado pelo servidor: título, contexto, o que fazer, critérios,
+        ``criterios_total``, a dependência já validada, tamanho, marcação e a descrição pronta).
+        A lista nasce vazia e só é preenchida depois de gerar a quebra.
+        """
         record = self.record
         return {
             **self.summary(),
@@ -1396,6 +1437,217 @@ async def decide_conflict(ctx: DiscoveryContext, body: DiscoveryConflictRequest)
     }
 
 
+# ─────────────────── a quebra em tarefas do backlog (fase 3) ───────────────────
+def _check_breakdown(ctx: DiscoveryContext) -> None:
+    """Precondições da fase 3, conferidas ANTES de qualquer escrita (409 em português).
+
+    Duas, nesta ordem: a descoberta precisa estar em ``quebra`` (o PRD e o ADR já aprovados) e
+    ainda NÃO pode ter sido cadastrada no backlog. A marca do cadastro é a linha de
+    ``discovery_tasks`` com ``run_id`` preenchido — é ela que faz um segundo pedido virar 409
+    em vez de um lote de runs duplicadas.
+    """
+    record = ctx.record
+    if record.status != DiscoveryStatus.QUEBRA:
+        raise DiscoveryError(409, _BREAKDOWN_WRONG_STATUS.format(status=record.status.value))
+    if database.count_registered_discovery_tasks(record.id) > 0:
+        raise DiscoveryError(409, _BREAKDOWN_LOCKED)
+
+
+def _task_payloads(ctx: DiscoveryContext) -> list[dict[str, Any]]:
+    """Os payloads das tarefas gravadas, na ordem do banco (``discovery_tasks.ordem``).
+
+    Cada linha de ``discovery_tasks`` guarda o payload calculado pelo servidor; uma linha sem
+    payload (ou com payload que não é objeto) é ignorada em vez de derrubar a leitura.
+    """
+    out: list[dict[str, Any]] = []
+    for row in ctx.tasks:
+        if not isinstance(row, dict):
+            continue
+        payload = row.get("payload")
+        if isinstance(payload, dict):
+            out.append(dict(payload))
+        elif row.get("titulo"):
+            out.append(dict(row))
+    return out
+
+
+def _with_description(tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """As tarefas normalizadas com a descrição que o SERVIDOR escreve gravada no payload."""
+    return [{**task, breakdown_rubric.DESCRIPTION_KEY: breakdown_rubric.task_markdown(task)}
+            for task in tasks]
+
+
+def _task_ordem(task: dict[str, Any], index: int) -> int:
+    """A ``ordem`` gravada da tarefa (a do servidor), com a posição como último recurso."""
+    value = task.get("ordem")
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 1:
+        return value
+    return index + 1
+
+
+async def generate_breakdown(ctx: DiscoveryContext) -> list[dict]:
+    """Gera a quebra em tarefas: UMA chamada ao agente de Quebra e todo o cálculo no servidor.
+
+    As precondições vêm ANTES de qualquer escrita: status ``quebra`` (senão 409), nenhuma
+    tarefa já cadastrada no backlog (senão 409) e o teto de tokens ainda não atingido (senão 409
+    com ``_BUDGET_REACHED``, sem gastar nada — é por isso que ``breakdown_agent.run_round`` não
+    recebe ``before_call``).
+
+    O prompt leva o PRD **aprovado**, o ADR corrente (o aprovado da fase 2) e o escopo/fora de
+    escopo derivado das respostas gravadas dos itens 5a/5b/5c/5d. A chamada vai **sem workspace
+    e sem ferramenta nenhuma**: o clone da fase 2 já foi apagado.
+
+    Nada do que o modelo afirma decide estado: a lista passa por
+    ``breakdown_rubric.normalize_tasks`` (renumeração de 1 a N, dependência só para tarefa
+    anterior e existente, critérios contados, tamanho validado) e a descrição de cada tarefa é
+    escrita por ``breakdown_rubric.task_markdown`` antes de ir para o banco.
+
+    Uma falha do provedor não perde os tokens gastos nem mexe no status: o registro é gravado, o
+    evento é emitido e sobe ``DiscoveryError(502, ...)`` com a mensagem em português do próprio
+    provedor (que nunca leva a chave da conexão). A descoberta continua em ``quebra``.
+    """
+    record = ctx.record
+    _check_breakdown(ctx)
+    if _budget_reached(record):
+        logger.info("descoberta %s: %s", record.id, _BUDGET_REACHED)
+        raise DiscoveryError(409, _BUDGET_REACHED)
+
+    adr_doc = _current_doc(ctx, DiscoveryPhase.ADR.value)
+    prompt = breakdown_agent.build_prompt(
+        record,
+        _approved_prd_markdown(ctx),
+        (adr_doc.markdown if adr_doc is not None else "") or "",
+        _adr_scope(ctx),
+    )
+
+    def count(amount: int) -> None:
+        record.tokens = (record.tokens or 0) + max(0, int(amount or 0))
+
+    try:
+        data, _tokens = await breakdown_agent.run_round(record, prompt, on_tokens=count)
+    except (FormatNotDeliveredError, ProviderError) as exc:
+        # Os tokens gastos na tentativa que falhou não se perdem e o status não muda.
+        _persist(ctx)
+        ctx.emit()
+        raise DiscoveryError(502, str(exc) or _BREAKDOWN_AGENT_FAILED) from exc
+
+    tasks = breakdown_rubric.normalize_tasks(data.get("tarefas"))
+    ctx.tasks = database.replace_discovery_tasks(record.id, _with_description(tasks))
+    _persist(ctx)
+    ctx.emit()
+    return ctx.tasks
+
+
+def save_breakdown(ctx: DiscoveryContext, body: DiscoveryBreakdownRequest) -> list[dict]:
+    """Salva a lista revisada na tela: texto, marcação, reordenação e a chave 'juntar'.
+
+    Mesmas precondições da geração (status ``quebra`` e nada cadastrado ainda), conferidas antes
+    de escrever. A lista chega **na ordem da tela** e passa por
+    ``breakdown_rubric.apply_edits``: a POSIÇÃO vira a ``ordem``, as tarefas são renumeradas de
+    1 a N, as dependências são **revalidadas** (a que passou a apontar para a frente vira
+    ``None``) e a marcação enviada é preservada. A descrição é reescrita pelo servidor.
+
+    ``juntar`` fica gravado em ``discoveries.join_tasks`` e é ele que, no cadastro, faz as
+    tarefas marcadas virarem UMA run só. Nenhuma chamada ao modelo acontece aqui.
+    """
+    record = ctx.record
+    _check_breakdown(ctx)
+    tasks = breakdown_rubric.apply_edits(_task_payloads(ctx), body.tarefas)
+    ctx.tasks = database.replace_discovery_tasks(record.id, _with_description(tasks))
+    record.join_tasks = bool(body.juntar)
+    _persist(ctx)
+    ctx.emit()
+    return ctx.tasks
+
+
+async def register_backlog(ctx: DiscoveryContext) -> list[dict]:
+    """Cadastra as tarefas marcadas no backlog e conclui a descoberta (``quebra`` → ``concluida``).
+
+    As precondições são conferidas ANTES de qualquer escrita, nesta ordem: status ``quebra``,
+    nenhuma tarefa já cadastrada (409 'já foi cadastrada', **sem criar run nenhuma**), lista não
+    vazia (``_BREAKDOWN_EMPTY``) e pelo menos uma tarefa marcada (``_NO_MARKED``).
+
+    Cada tarefa marcada vira uma run pelo MESMO caminho de ``POST /api/runs``
+    (``repos.bind_task`` sobre um ``TaskInputRequest`` + ``connections.snapshot``), herdando da
+    descoberta ``repo_id``, ``repo_url``, ``base_branch``, ``connection_id``, ``model``,
+    ``effort`` e o teto de tokens. O título é o numerado pelo servidor
+    (``breakdown_rubric.run_title``: 'N de M — título') e a descrição é a que o servidor
+    escreveu. Com ``join_tasks`` ligado nasce UMA run só, com as marcadas concatenadas por
+    ``breakdown_rubric.join_payload``, e todas as linhas marcadas apontam para ela.
+
+    ``PRD.md`` e ``ADR.md`` são gravados nos anexos de cada run dentro de ``offload``
+    (``attachments.save``, respeitando os limites de ``ESTEIRA_ATTACHMENTS_*``); depois tudo é
+    gravado numa transação só (``database.save_discovery_task_runs``: as runs e o vínculo
+    ``discovery_tasks.run_id``) e só então cada run é publicada com ``engine.publish_run``, no
+    event loop — nunca dentro do ``offload``.
+
+    **As runs nascem PARADAS no backlog:** nada de ``lifecycle.start``/``start_checked``, nada
+    de tocar o semáforo e nenhuma issue aberta no GitHub. Quem inicia é a pessoa, no quadro.
+    """
+    record = ctx.record
+    _check_breakdown(ctx)
+    payloads = _task_payloads(ctx)
+    if not payloads:
+        raise DiscoveryError(409, _BREAKDOWN_EMPTY)
+    chosen = breakdown_rubric.marked(payloads)
+    if not chosen:
+        raise DiscoveryError(409, _NO_MARKED)
+    if not (record.repo_url or "").strip():
+        raise DiscoveryError(409, _BREAKDOWN_NO_REPO, field="repo_id")
+
+    if record.join_tasks:
+        # 'Juntar numa tarefa só': UMA run, e todas as linhas marcadas apontam para ela.
+        groups: list[tuple[list[int], dict[str, Any]]] = [
+            ([_task_ordem(task, index) for index, task in enumerate(chosen)],
+             breakdown_rubric.join_payload(payloads, record.title)),
+        ]
+    else:
+        groups = [([_task_ordem(task, index)], task) for index, task in enumerate(chosen)]
+
+    prd_bytes = (_approved_prd_markdown(ctx) or "").encode("utf-8")
+    adr_doc = _current_doc(ctx, DiscoveryPhase.ADR.value)
+    adr_bytes = ((adr_doc.markdown if adr_doc is not None else "") or "").encode("utf-8")
+    files = [(_PRD_ATTACHMENT, prd_bytes), (_ADR_ATTACHMENT, adr_bytes)]
+
+    total = len(groups)
+    built: list[tuple[list[int], Any]] = []
+    for index, (ordens, task) in enumerate(groups):
+        description = (str(task.get(breakdown_rubric.DESCRIPTION_KEY) or "").strip()
+                       or breakdown_rubric.task_markdown(task))
+        req = TaskInputRequest(
+            title=breakdown_rubric.run_title(index + 1, total, task.get("titulo")),
+            description=description,
+            attachments=[name for name, _ in files],
+            repo_url=record.repo_url,
+            repo_id=record.repo_id,
+            base_branch=record.base_branch or "main",
+            model=record.model or "default",
+            effort=record.effort or "medium",
+            connection_id=record.connection_id,
+            settings=TaskSettings(token_budget=record.token_budget),
+        )
+        bound = repos.bind_task(req)
+        # O nome e o tipo da conexão vêm do servidor, como no POST /api/runs.
+        task_input = TaskInput(**bound.model_dump(),
+                               **connections.snapshot(bound.connection_id))
+        names = await offload(attachments.save, task_input.task_id, [], files)
+        task_input = task_input.model_copy(update={"attachments": list(names)})
+        built.append((ordens, engine.RunContext(task_input)))
+
+    # Uma transação só: as runs e o vínculo de cada tarefa com a run dela.
+    database.save_discovery_task_runs(
+        record.id,
+        [(ordem, run_ctx.run, run_ctx.task_input)
+         for ordens, run_ctx in built for ordem in ordens],
+    )
+    # Só depois do commit as runs vão para a memória e para o quadro — paradas.
+    for _ordens, run_ctx in built:
+        engine.publish_run(run_ctx)
+    _transition(ctx, DiscoveryStatus.CONCLUIDA)
+    ctx.tasks = database.list_discovery_tasks(record.id)
+    return ctx.tasks
+
+
 def add_attachments(ctx: DiscoveryContext, files: list[tuple[str, bytes]]) -> list[str]:
     """Grava anexos da descoberta e devolve a lista completa de nomes.
 
@@ -1465,6 +1717,7 @@ def _restore(row: dict[str, Any]) -> DiscoveryContext:
         attachments=list(row["attachments"] or []),
         token_budget=row["token_budget"],
         tokens=row["tokens"] or 0,
+        join_tasks=bool(row.get("join_tasks")),
         wait_since=row["wait_since"],
         created_at=row["created_at"],
         updated_at=row["updated_at"],

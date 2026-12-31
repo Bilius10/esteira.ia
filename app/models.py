@@ -12,7 +12,10 @@ sem ``status``), ``Discovery`` (o registro do servidor), ``DiscoveryRound`` e
 ``ProductRoundOutput`` (o contrato de saída do agente de Produto). A rodada de Arquitetura
 acrescenta ``AdrOption`` e ``AdrConflict`` (as opções do ADR e o conflito com o PRD),
 ``ArchitectRoundOutput`` (o contrato de saída do agente de Arquitetura) e
-``DiscoveryConflictRequest`` (a decisão da pessoa sobre um conflito).
+``DiscoveryConflictRequest`` (a decisão da pessoa sobre um conflito). A fase de quebra fecha
+a lista com ``TaskSize``, ``BreakdownTask`` e ``BreakdownOutput`` (o contrato de saída do
+agente de Quebra) e com ``DiscoveryTaskEdit`` / ``DiscoveryBreakdownRequest`` (o corpo da tela
+da quebra, sem ``status``, sem ``ordem`` e sem ``run_id``).
 
 Os contratos de handoff entre as etapas (analyst_output, plan_output, ...) também
 ficam aqui.
@@ -284,9 +287,10 @@ class DiscoveryRequest(BaseModel):
 class Discovery(DiscoveryRequest):
     """Registro da descoberta no servidor.
 
-    ``status``, ``connection_name``, ``connection_kind``, ``wait_since`` e ``tokens`` existem
-    só aqui, e não em ``DiscoveryRequest``: quem os preenche é o servidor (a máquina de
-    estados, a cópia do nome e do tipo da conexão, a espera por uma pessoa e o consumo).
+    ``status``, ``connection_name``, ``connection_kind``, ``wait_since``, ``tokens`` e
+    ``join_tasks`` existem só aqui, e não em ``DiscoveryRequest``: quem os preenche é o servidor
+    (a máquina de estados, a cópia do nome e do tipo da conexão, a espera por uma pessoa, o
+    consumo e a chave da tela da quebra).
     """
 
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
@@ -294,6 +298,9 @@ class Discovery(DiscoveryRequest):
     connection_name: str = ""
     connection_kind: str = ""
     tokens: int = 0
+    # A chave 'juntar numa tarefa só', marcada pela pessoa na tela da quebra e gravada pelo
+    # servidor: com ela ligada, as tarefas marcadas viram UMA run só no backlog.
+    join_tasks: bool = False
     wait_since: Optional[float] = None
     created_at: Optional[float] = None
     updated_at: Optional[float] = None
@@ -520,6 +527,83 @@ class DiscoveryConflictRequest(BaseModel):
 
     pilar: str = Field(..., min_length=1)
     decisao: Literal["reabrir", "aceitar"]
+
+
+# ──────────────────── contratos da fase de quebra (agente de Quebra) ────────────────────
+class TaskSize(str, Enum):
+    """Tamanho estimado de uma tarefa da quebra. Valor fora da lista cai no padrão do servidor."""
+
+    PEQUENA = "pequena"
+    MEDIA = "media"
+    GRANDE = "grande"
+
+
+class BreakdownTask(BaseModel):
+    """Uma tarefa do backlog proposta pelo agente de Quebra.
+
+    Nada aqui é a palavra final: **ordem, numeração, validade da dependência e contagem de
+    critérios são recalculadas pelo servidor** em ``app/processes/breakdown_rubric.py``. A
+    ``ordem`` vem da POSIÇÃO na lista (renumerada de 1 a N), e ``depende_de`` só sobrevive
+    quando aponta para uma tarefa **anterior** e existente — assim não há ciclo possível.
+
+    Qualquer campo extra que o modelo invente (``ordem``, ``numero``, ``paralelismo``,
+    ``progresso``, ``pronto``) é simplesmente descartado pelo pydantic: ele não existe no
+    contrato, e o texto final da tarefa é escrito pelo servidor, não pelo modelo.
+    """
+
+    titulo: str
+    contexto: str = ""
+    o_que_fazer: str = ""
+    criterios: list[str] = Field(default_factory=list)
+    # O NÚMERO de uma tarefa ANTERIOR da mesma lista, ou None. Quem valida é o servidor.
+    depende_de: Optional[int] = None
+    tamanho: TaskSize = TaskSize.MEDIA
+
+
+class BreakdownOutput(BaseModel):
+    """Resposta do agente de Quebra: a lista de tarefas na ordem de execução.
+
+    No mesmo espírito de ``ArchitectRoundOutput``: qualquer numeração, porcentagem, ordem
+    afirmada ou 'pronto' que venha na resposta é IGNORADO (entra como campo extra e o pydantic
+    descarta). Quem numera, valida a dependência, conta os critérios e escreve a descrição
+    final é o servidor, em ``app/processes/breakdown_rubric.py``.
+    """
+
+    tarefas: list[BreakdownTask] = Field(default_factory=list)
+
+
+class DiscoveryTaskEdit(BaseModel):
+    """Corpo de UMA tarefa editada na tela da quebra.
+
+    Os mesmos campos de ``BreakdownTask`` mais ``marcada`` (a caixa de marcar do cartão, que
+    decide se a tarefa vira run no backlog).
+
+    **A POSIÇÃO na lista é a ordem nova**: não existe campo ``ordem`` no corpo, e também não
+    existe ``run_id``. Reordenar na tela é mandar a lista noutra ordem — o servidor renumera
+    tudo de 1 a N e revalida as dependências a cada salvamento.
+    """
+
+    titulo: str
+    contexto: str = ""
+    o_que_fazer: str = ""
+    criterios: list[str] = Field(default_factory=list)
+    depende_de: Optional[int] = None
+    tamanho: TaskSize = TaskSize.MEDIA
+    marcada: bool = True
+
+
+class DiscoveryBreakdownRequest(BaseModel):
+    """Corpo de ``PUT /api/discoveries/{id}/breakdown``: a lista revisada pela pessoa.
+
+    ``tarefas`` vem **na ordem da tela** (a posição é a ordem nova) e ``juntar`` é a chave
+    'juntar numa tarefa só': com ela ligada, as tarefas marcadas viram UMA run só no backlog.
+
+    Não existe campo ``status`` aqui, como em nenhum corpo de requisição da descoberta: quem
+    muda o estado é o servidor, pela máquina de transições.
+    """
+
+    tarefas: list[DiscoveryTaskEdit] = Field(default_factory=list)
+    juntar: bool = False
 
 
 class AnalystOutput(BaseModel):

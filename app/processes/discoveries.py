@@ -1441,16 +1441,21 @@ async def decide_conflict(ctx: DiscoveryContext, body: DiscoveryConflictRequest)
 def _check_breakdown(ctx: DiscoveryContext) -> None:
     """Precondições da fase 3, conferidas ANTES de qualquer escrita (409 em português).
 
-    Duas, nesta ordem: a descoberta precisa estar em ``quebra`` (o PRD e o ADR já aprovados) e
-    ainda NÃO pode ter sido cadastrada no backlog. A marca do cadastro é a linha de
+    Duas, nesta ordem: a descoberta ainda NÃO pode ter sido cadastrada no backlog e precisa
+    estar em ``quebra`` (o PRD e o ADR já aprovados). A marca do cadastro é a linha de
     ``discovery_tasks`` com ``run_id`` preenchido — é ela que faz um segundo pedido virar 409
     em vez de um lote de runs duplicadas.
+
+    A marca vem **antes** do status de propósito: o cadastro termina em ``concluida``, então um
+    segundo ``POST /api/discoveries/{id}/backlog`` precisa ouvir 'já foi cadastrada'
+    (``_ALREADY_REGISTERED``) — e não a mensagem genérica de status errado, que não avisaria
+    nada sobre o cadastro já feito.
     """
     record = ctx.record
-    if record.status != DiscoveryStatus.QUEBRA:
-        raise DiscoveryError(409, _BREAKDOWN_WRONG_STATUS.format(status=record.status.value))
     if database.count_registered_discovery_tasks(record.id) > 0:
         raise DiscoveryError(409, _BREAKDOWN_LOCKED)
+    if record.status != DiscoveryStatus.QUEBRA:
+        raise DiscoveryError(409, _BREAKDOWN_WRONG_STATUS.format(status=record.status.value))
 
 
 def _task_payloads(ctx: DiscoveryContext) -> list[dict[str, Any]]:
@@ -1563,9 +1568,10 @@ def save_breakdown(ctx: DiscoveryContext, body: DiscoveryBreakdownRequest) -> li
 async def register_backlog(ctx: DiscoveryContext) -> list[dict]:
     """Cadastra as tarefas marcadas no backlog e conclui a descoberta (``quebra`` → ``concluida``).
 
-    As precondições são conferidas ANTES de qualquer escrita, nesta ordem: status ``quebra``,
-    nenhuma tarefa já cadastrada (409 'já foi cadastrada', **sem criar run nenhuma**), lista não
-    vazia (``_BREAKDOWN_EMPTY``) e pelo menos uma tarefa marcada (``_NO_MARKED``).
+    As precondições são conferidas ANTES de qualquer escrita, nesta ordem: nenhuma tarefa já
+    cadastrada (409 'já foi cadastrada', **sem criar run nenhuma** — é a resposta do segundo
+    pedido, mesmo com a descoberta já em ``concluida``), status ``quebra``, lista não vazia
+    (``_BREAKDOWN_EMPTY``) e pelo menos uma tarefa marcada (``_NO_MARKED``).
 
     Cada tarefa marcada vira uma run pelo MESMO caminho de ``POST /api/runs``
     (``repos.bind_task`` sobre um ``TaskInputRequest`` + ``connections.snapshot``), herdando da

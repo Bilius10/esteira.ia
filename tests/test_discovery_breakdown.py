@@ -430,8 +430,11 @@ def test_cadastrar_de_novo_responde_409_sem_duplicar_run(client, agents, repo):
 
     de_novo = client.post(f"/api/discoveries/{discovery_id}/backlog")
     assert de_novo.status_code == 409
+    # A segunda vez AVISA que a descoberta já foi cadastrada: a marca do cadastro
+    # (discovery_tasks.run_id) é conferida antes do status, que já virou 'concluida'.
     detail = de_novo.json()["detail"]
-    assert "concluida" in detail and "quebra em tarefas" in detail
+    assert "já foi cadastrada" in detail and "backlog" in detail
+    assert "quebra em tarefas" not in detail
     # Nenhuma run nova: a contagem e os ids continuam os mesmos.
     assert [row["id"] for row in database.list_runs()] == antes
 

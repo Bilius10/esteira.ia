@@ -24,7 +24,7 @@ import * as api from './api.js';
 import { confirmAction } from './confirm-modal.js';
 import { navigate } from './router.js';
 import { connectDiscoverySSE, disconnectDiscoverySSE } from './sse.js';
-import { el, formatTokens, showToast } from './utils.js';
+import { el, formatTokens, repoShortName, showToast } from './utils.js';
 
 // O único status em que esta é a tela certa; em qualquer outro ela redireciona.
 const QUEBRA_STATUS = 'quebra';
@@ -580,13 +580,22 @@ async function _register() {
     showToast('Marque pelo menos uma tarefa antes de cadastrar no backlog.');
     return;
   }
+  // A confirmação diz quantas tarefas serão criadas e em qual repositório e branch (os dois
+  // vêm do resumo da descoberta, nunca calculados aqui).
+  const detail = _detail || {};
+  const repo = repoShortName(detail.repo_url || '') || 'o repositório da descoberta';
+  const branch = String(detail.base_branch || '').trim() || 'a branch base da descoberta';
+  const quantas = marked === 1 ? '1 tarefa marcada' : `${marked} tarefas marcadas`;
+  const onde = `Repositório: ${repo} · branch base: ${branch}.`;
   const ok = await confirmAction({
-    title: _juntar ? 'Cadastrar tudo numa tarefa só?' : `Cadastrar ${marked} tarefa(s) no backlog?`,
+    title: _juntar
+      ? `Cadastrar ${quantas} numa tarefa só?`
+      : `Cadastrar ${quantas} no backlog?`,
     text: _juntar
-      ? 'As tarefas marcadas viram UMA run só, parada no backlog, com PRD.md e ADR.md nos anexos. '
-        + 'A descoberta é concluída.'
-      : 'Cada tarefa marcada vira uma run parada no backlog, com PRD.md e ADR.md nos anexos e o '
-        + 'título numerado. Nada começa sozinho e a descoberta é concluída.',
+      ? `${quantas}: tudo vira UMA run só, parada no backlog, com PRD.md e ADR.md nos anexos. `
+        + `${onde} A descoberta é concluída.`
+      : `${quantas}: cada uma vira uma run parada no backlog, com PRD.md e ADR.md nos anexos e `
+        + `o título numerado. ${onde} Nada começa sozinho e a descoberta é concluída.`,
     confirmLabel: 'Cadastrar no backlog',
     tone: 'go',
   });

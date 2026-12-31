@@ -532,3 +532,74 @@ def test_restore_remonta_o_card_do_adr_com_conflitos_trechos_e_secoes(client, ag
     assert depois["prd_pillars"] == antes["prd_pillars"]
     assert depois["prd_ready"] is True
     assert depois["status"] == "adr_entrevista"
+
+
+# ──────────── 18. o contrato do detalhe que a tela da fase 2 consome ────────────
+def test_o_detalhe_expoe_o_card_do_adr_que_a_tela_da_fase_2_consome(client, agents):
+    """``GET /api/discoveries/{id}`` entrega pronto tudo o que a tela do ADR pinta.
+
+    A tela da fase 2 não recalcula nada: o corte do botão 'Gerar o ADR', o contador de seções
+    que faltam, o estado de cada seção, os conflitos em aberto e os trechos lidos saem deste
+    payload. Como não existe runner de JS no projeto, o que dá para blindar automaticamente é
+    o formato do que ela consome.
+    """
+    discovery_id = _ate_o_adr(client)
+    response = client.get(f"/api/discoveries/{discovery_id}")
+    assert response.status_code == 200, response.text
+    detail = response.json()
+
+    # (a) o resumo traz a fase 2 inteira: o corte, a trava do teto e os conflitos em aberto.
+    assert detail["adr_ready"] is False          # falta a 'Confirmação' nesta rodada
+    assert detail["adr_blocked"] is False
+    assert detail["adr_conflitos"] == []
+
+    # (b) a rodada do ADR carrega o card validado, achado como ``_last_adr_card`` faz: a de
+    # fase ``adr`` de maior ``n`` cujo ``scorecard`` é um dict com ``secoes``.
+    com_card = [r for r in detail["rounds"]
+                if r["phase"] == "adr" and isinstance(r["scorecard"], dict)
+                and "secoes" in r["scorecard"]]
+    assert com_card, detail["rounds"]
+    card = max(com_card, key=lambda r: r["n"])["scorecard"]
+    assert card == _round(client, discovery_id, 2)["scorecard"]
+    assert set(card) >= {"secoes", "opcoes", "conflitos", "trechos", "perguntas_pendentes",
+                         "faltando", "opcoes_incompletas", "pronto", "travada"}
+    # Os tipos que a tela assume em cada chave.
+    assert isinstance(card["secoes"], dict)
+    for key in ("opcoes", "conflitos", "trechos", "perguntas_pendentes", "faltando",
+                "opcoes_incompletas"):
+        assert isinstance(card[key], list), key
+    assert card["pronto"] is False and card["travada"] is False
+    # O contador da barra lateral ('Faltam N seções.') sai daqui, já com o TÍTULO da seção.
+    assert card["faltando"] == ["Confirmação"]
+    # A fração de 'Opções' sai de ``opcoes``: as duas vêm com prós e contras.
+    assert card["opcoes_incompletas"] == []
+    assert [o["titulo"] for o in card["opcoes"]] == [o["titulo"] for o in ADR_OPTIONS]
+    assert all(o["pros"] and o["contras"] for o in card["opcoes"])
+
+    # A pergunta aberta chega na rodada, com o ``item`` na chave da seção do MADR — é o rótulo
+    # do cartão, e a ordem de ``questions`` é a ordem em que as respostas voltam, por índice.
+    aberta = _round(client, discovery_id, 2)
+    assert aberta["answered_at"] is None
+    assert [q["item"] for q in aberta["questions"]] == [ADR_QUESTION["item"]]
+
+    # (c) o markdown da versão corrente do ADR: é o que 'Ver o ADR' mostra e o que
+    # 'Gerar o ADR' devolve ao servidor em ``content``.
+    docs = [d for d in detail["docs"] if d["kind"] == "adr"]
+    assert docs, detail["docs"]
+    corrente = max(docs, key=lambda d: d["version"])
+    assert corrente["markdown"].strip()
+    assert corrente["approved_at"] is None
+
+    # Respondida a rodada, o MESMO payload libera o botão: ``adr_ready`` e ``faltando`` viram o
+    # corte alcançado, sem a tela contar nada por conta própria.
+    assert _answer(client, discovery_id, 2, "postgres mesmo").status_code == 200
+    pronto = client.get(f"/api/discoveries/{discovery_id}").json()
+    assert pronto["status"] == "adr_revisao"
+    assert pronto["adr_ready"] is True
+    assert pronto["adr_blocked"] is False
+    assert pronto["adr_conflitos"] == []
+    final = max((r for r in pronto["rounds"] if r["phase"] == "adr"),
+                key=lambda r: r["n"])["scorecard"]
+    assert final["faltando"] == [] and final["pronto"] is True
+    assert max((d for d in pronto["docs"] if d["kind"] == "adr"),
+               key=lambda d: d["version"])["markdown"].strip()

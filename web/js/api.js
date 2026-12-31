@@ -297,6 +297,15 @@ export async function writeDiscoveryDoc(discoveryId, kind, { content, approve = 
   });
 }
 
+/** Registra a decisão da pessoa sobre um conflito do ADR com o PRD ('reabrir' | 'aceitar'): ``{ ok, round, discovery }``. */
+export async function decideDiscoveryConflict(discoveryId, pilar, decisao) {
+  return _fetch(`/discoveries/${discoveryId}/conflicts`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pilar, decisao }),
+  });
+}
+
 /** Anexa arquivos à descoberta em multipart (campo ``files``): ``{ ok, attachments }``. */
 export async function uploadDiscoveryAttachments(discoveryId, files) {
   const fd = new FormData();

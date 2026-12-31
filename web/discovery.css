@@ -147,4 +147,75 @@
   .disc-side .disc-out, .disc-side > :last-child { margin-top: 0; }
   .disc-answer { flex-direction: column; align-items: stretch; }
   .disc-answer .btn { width: 100%; }
+  .disc-options { flex-direction: column; }
+  .disc-acts .btn { width: 100%; }
 }
+
+/* ── Fase 2: ADR — migalhas, seções, conflito e opções ── */
+/* A grade .disc-prd, a .disc-side, as listas .disc-pillars/.disc-cards, o .disc-card, o
+   .disc-foot e o .disc-md são reusados pela tela do ADR: aqui só entra o que é dela. */
+
+/* Migalhas das fases: 'Contexto ✓ › PRD ✓ › ADR › Quebra › Backlog'. */
+.disc-steps {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+  align-items: center;
+  font-size: 14px;
+}
+.disc-steps a, .disc-steps span { color: var(--muted); text-decoration: none; }
+.disc-steps .on { color: var(--accent-text); font-weight: 500; }
+.disc-steps .next { color: var(--dim); }
+.disc-steps .sep { color: var(--border); }
+.disc-steps a:hover { color: var(--accent-text); }
+
+/* 'Leu N arquivos do repositório.' + 'Ver' abrindo os trechos lidos. */
+.disc-read { font-size: 13px; color: var(--muted); }
+.disc-read .btn.text { min-height: 44px; padding: 0 4px; }
+.disc-files {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--dim);
+  word-break: break-all;
+}
+
+/* Cartão de conflito com o PRD: o amarelo de atenção, com as duas saídas. */
+.disc-card.conflict { border-color: var(--yellow-line); background: var(--yellow-bg); }
+.disc-card.conflict .pilar { color: var(--yellow); }
+.disc-acts { display: flex; flex-wrap: wrap; gap: 8px; }
+
+/* Opções da decisão, lado a lado (os botões já têm 44 px pela .btn). */
+.disc-options { display: flex; gap: 10px; align-items: stretch; }
+.disc-option {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  text-align: left;
+  padding: 12px;
+  min-height: 44px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--panel2);
+  color: var(--text);
+  font-size: 14px;
+  cursor: pointer;
+}
+.disc-option:hover { filter: brightness(1.2); }
+.disc-option b { font-weight: 500; }
+.disc-option.on { border-color: var(--accent-text); color: var(--accent-text); }
+.disc-option[disabled] { opacity: .55; cursor: default; filter: none; }
+
+/* A linha de prós e contras da opção. */
+.disc-why {
+  font-size: 12px;
+  color: var(--muted);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.disc-why .pros { color: var(--ok); }
+.disc-why .cons { color: var(--warn); }

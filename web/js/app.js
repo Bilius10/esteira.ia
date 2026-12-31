@@ -9,6 +9,7 @@ import { boardScreen, getSelectedRepoId, invalidateBoard } from './screen-board.
 import { connectionFormScreen } from './screen-connection-form.js';
 import { connectionsScreen } from './screen-connections.js';
 import { discoveriesScreen } from './screen-discoveries.js';
+import { discoveryAdrScreen } from './screen-discovery-adr.js';
 import { discoveryFormScreen } from './screen-discovery-form.js';
 import { discoveryPrdScreen } from './screen-discovery-prd.js';
 import { notificationsScreen } from './screen-notifications.js';
@@ -41,6 +42,7 @@ const ROUTES = [
   ['#/conexoes/:id/editar', connectionFormScreen],
   ['#/descobertas', discoveriesScreen],
   ['#/descobertas/nova', discoveryFormScreen],
+  ['#/descobertas/:id/adr', discoveryAdrScreen],
   ['#/descobertas/:id', discoveryPrdScreen],
 ];
 

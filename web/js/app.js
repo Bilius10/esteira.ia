@@ -10,6 +10,7 @@ import { connectionFormScreen } from './screen-connection-form.js';
 import { connectionsScreen } from './screen-connections.js';
 import { discoveriesScreen } from './screen-discoveries.js';
 import { discoveryAdrScreen } from './screen-discovery-adr.js';
+import { discoveryDocsScreen } from './screen-discovery-docs.js';
 import { discoveryFormScreen } from './screen-discovery-form.js';
 import { discoveryPrdScreen } from './screen-discovery-prd.js';
 import { notificationsScreen } from './screen-notifications.js';
@@ -26,7 +27,8 @@ import { formatAgo, formatElapsed } from './utils.js';
 const RECONNECT_MS = 3000;
 
 // A ordem importa: '#/tarefas/nova' precisa vir antes de '#/tarefas/:id', e
-// '#/descobertas/nova' antes de '#/descobertas/:id'.
+// '#/descobertas/nova', '#/descobertas/:id/adr' e '#/descobertas/:id/documentos' antes de
+// '#/descobertas/:id' — sem isso a revisão dos documentos cairia na tela da fase 1.
 const ROUTES = [
   ['#/', boardScreen],
   ['#/notificacoes', notificationsScreen],
@@ -43,6 +45,7 @@ const ROUTES = [
   ['#/descobertas', discoveriesScreen],
   ['#/descobertas/nova', discoveryFormScreen],
   ['#/descobertas/:id/adr', discoveryAdrScreen],
+  ['#/descobertas/:id/documentos', discoveryDocsScreen],
   ['#/descobertas/:id', discoveryPrdScreen],
 ];
 

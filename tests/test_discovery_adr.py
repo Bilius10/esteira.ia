@@ -603,3 +603,32 @@ def test_o_detalhe_expoe_o_card_do_adr_que_a_tela_da_fase_2_consome(client, agen
     assert final["faltando"] == [] and final["pronto"] is True
     assert max((d for d in pronto["docs"] if d["kind"] == "adr"),
                key=lambda d: d["version"])["markdown"].strip()
+
+
+# ──────────── 19. o nome do arquivo do ADR que a tela de revisão mostra ────────────
+def test_o_detalhe_traz_o_nome_determinista_do_arquivo_do_adr(client, agents):
+    """``docs/adr/NNNN-<slug>.md`` é calculado pelo SERVIDOR e não muda ao reler o detalhe.
+
+    O número sai de ``database.adr_number`` (a posição da descoberta na fila dos ADRs, pelo
+    ``created_at`` da versão 1 do documento, que nunca muda) e o slug sai do TÍTULO da
+    descoberta: duas descobertas que chegaram ao ADR recebem números diferentes, e reler o
+    detalhe devolve exatamente o mesmo nome. O cliente só exibe o que vem pronto daqui.
+    """
+    primeira = _ate_o_adr(client)
+    assert _answer(client, primeira, 2, "postgres mesmo").status_code == 200
+    detail = client.get(f"/api/discoveries/{primeira}").json()
+    assert detail["status"] == "adr_revisao"
+    assert re.fullmatch(r"docs/adr/\d{4}-[a-z0-9-]+\.md", detail["adr_filename"]), detail
+    assert detail["adr_filename"] == "docs/adr/0001-checkout-novo.md"
+
+    # A segunda descoberta a gravar um ADR recebe o número SEGUINTE, com o slug do título dela.
+    segunda = _ate_o_adr(client, title="Exportação do relatório")
+    outro = client.get(f"/api/discoveries/{segunda}").json()["adr_filename"]
+    assert outro == "docs/adr/0002-exportacao-do-relatorio.md"
+    assert database.adr_number(primeira) == 1 and database.adr_number(segunda) == 2
+
+    # Estável: reler o detalhe das duas devolve o mesmo nome, sem renumerar nada.
+    assert client.get(f"/api/discoveries/{primeira}").json()["adr_filename"] == (
+        detail["adr_filename"])
+    assert client.get(f"/api/discoveries/{segunda}").json()["adr_filename"] == outro
+    assert adr_rubric.adr_filename(database.adr_number(segunda), "Exportação do relatório") == outro

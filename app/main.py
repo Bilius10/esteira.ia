@@ -648,6 +648,18 @@ async def write_discovery_doc_endpoint(discovery_id: str, kind: str,
     Aprovar o ADR com alguma das sete seções obrigatórias vazia, ou com menos de duas opções
     com prós **e** contras, responde 409 em português: aqui não há ``force``, o caminho é
     responder mais uma rodada de perguntas do Arquiteto.
+
+    ``manual: true`` é a edição feita à mão na tela de revisão dos documentos: ela grava uma
+    **versão nova** do documento (a anterior fica guardada intacta), marca o texto como editado
+    à mão — as rodadas seguintes do agente de Produto/Arquitetura deixam de sobrescrevê-lo — e
+    **não aprova nada** (não se combina com ``approve``).
+
+    O PRD também pode ser escrito em ``adr_revisao``, mas **só com ``manual: true``**: sem ele a
+    resposta é 409 em português pedindo a marca da edição manual. Esse caminho não chama o
+    agente de Arquitetura e não muda o status da descoberta.
+
+    Aprovar o ADR grava ``approved_at`` **nos dois documentos** (o PRD é carimbado sem criar
+    versão nova) e leva a descoberta para ``quebra``.
     """
     ctx = discoveries.require(discovery_id)
     doc = await discoveries.write_doc(ctx, kind, body)

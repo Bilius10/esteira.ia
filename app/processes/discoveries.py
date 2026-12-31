@@ -146,8 +146,11 @@ _REVIEW_AFTER_ANSWERS: dict[str, DiscoveryStatus] = {
 }
 
 # Em que estados cada documento pode ser escrito (o kind tem de casar com a fase atual).
+# O PRD também aceita ``adr_revisao``: na revisão dos documentos ele só pode ser **editado à
+# mão** (``manual``), nunca aprovado de novo e nunca chamando o Arquiteto.
 _DOC_STATUSES: dict[str, tuple[str, ...]] = {
-    DiscoveryPhase.PRD.value: (_S.PRD_ENTREVISTA.value, _S.PRD_REVISAO.value),
+    DiscoveryPhase.PRD.value: (_S.PRD_ENTREVISTA.value, _S.PRD_REVISAO.value,
+                               _S.ADR_REVISAO.value),
     DiscoveryPhase.ADR.value: (_S.ADR_ENTREVISTA.value, _S.ADR_REVISAO.value),
 }
 
@@ -169,6 +172,10 @@ _PRD_BELOW_CUT = (
     "(mínimo {minimo}%){pilares}. Responda mais uma rodada de perguntas ou libere "
     "manualmente com 'force', que grava as lacunas como perguntas em aberto no próprio PRD."
 )
+# Mensagem do 409 de quem tenta reescrever o PRD na revisão dos documentos sem marcar a edição
+# manual: ali o PRD já foi aprovado, e só a edição à mão grava uma versão nova do documento.
+_PRD_NEEDS_MANUAL = ("o PRD desta descoberta já foi aprovado: marque a edição manual para "
+                     "gravar uma versão nova do documento")
 _ADR_AGENT_FAILED = "o agente de Arquitetura não conseguiu responder esta rodada"
 _CLONE_FAILED = ("não foi possível clonar o repositório desta descoberta para o Arquiteto ler: "
                  "confira a URL e a branch base e tente aprovar o PRD de novo")
@@ -291,11 +298,19 @@ class DiscoveryContext:
 
     def detail(self) -> dict[str, Any]:
         """Resumo + rodadas, documentos e tarefas geradas (a tabela nasce vazia)."""
+        record = self.record
         return {
             **self.summary(),
             "rounds": [r.model_dump(mode="json") for r in self.rounds],
             "docs": [d.model_dump(mode="json") for d in self.docs],
             "tasks": [dict(t) for t in self.tasks],
+            # O nome do ADR no formato MADR é calculado pelo SERVIDOR (número determinístico de
+            # ``database.adr_number`` + slug do título): o cliente só o exibe no cabeçalho do
+            # painel e no arquivo baixado. Fica só no detalhe de propósito — ``summary()``
+            # continua sem nenhuma consulta ao banco, para o evento SSE não pagar uma query a
+            # cada emissão.
+            "adr_filename": adr_rubric.adr_filename(database.adr_number(record.id),
+                                                    record.title),
         }
 
     # ---- emissão de eventos ----
@@ -772,7 +787,13 @@ async def _product_round(ctx: DiscoveryContext,
     Depois da chamada, NADA do que o modelo afirmou é aceito direto: as perguntas passam por
     ``prd_rubric.validate_questions``, o scorecard por ``prd_rubric.normalize`` — com o vínculo
     pergunta↔item vindo do BANCO (``_answers_by_item``) — e a porcentagem, os pilares e o corte
-    são recalculados aqui. O PRD é gravado como versão corrente, sem aprovar.
+    são recalculados aqui. O PRD é gravado como versão corrente, sem aprovar, já com o documento
+    COMPLETO (os 6 pilares, escopo, fora de escopo e as premissas assumidas, montados por
+    ``prd_rubric.prd_markdown`` a partir das respostas gravadas e do scorecard validado).
+
+    A gravação só acontece quando a versão corrente NÃO foi editada à mão na tela de revisão
+    (``_is_manual``): com a marca da edição manual o texto da pessoa é preservado e a rodada
+    apenas registra em log que o PRD não foi regravado.
 
     Devolve ``(perguntas, scorecard)``. Os tokens entram em ``record.tokens`` assim que são
     contados, inclusive quando a chamada falha; a falha do provedor vira
@@ -806,12 +827,14 @@ async def _product_round(ctx: DiscoveryContext,
     questions = prd_rubric.validate_questions(data.get("perguntas"), _current_entries(ctx))
     entries = prd_rubric.normalize(data.get("scorecard"), answers_by_item,
                                    {q["item"] for q in questions})
-    row = database.write_discovery_doc(record.id, DiscoveryPhase.PRD.value,
-                                       prd_rubric.prd_markdown(data.get("prd")))
-    doc = DiscoveryDoc(**row)
-    ctx.docs = [d for d in ctx.docs if not (d.kind == doc.kind and d.version == doc.version)]
-    ctx.docs.append(doc)
-    ctx.docs.sort(key=lambda d: (d.kind.value, d.version))
+    if not _is_manual(ctx, DiscoveryPhase.PRD.value):
+        _store_doc(ctx, database.write_discovery_doc(
+            record.id, DiscoveryPhase.PRD.value,
+            prd_rubric.prd_markdown(data.get("prd"), answers_by_item=answers_by_item,
+                                    entries=entries)))
+    else:
+        logger.info("descoberta %s: o PRD foi editado à mão e não é regravado pelo agente",
+                    record.id)
     questions_by_item.update({q["item"]: q["texto"] for q in questions})
     return questions, _scorecard(entries, questions_by_item)
 
@@ -833,6 +856,30 @@ def _store_doc(ctx: DiscoveryContext, row: dict[str, Any]) -> DiscoveryDoc:
     ctx.docs.append(doc)
     ctx.docs.sort(key=lambda d: (d.kind.value, d.version))
     return doc
+
+
+def _current_doc(ctx: DiscoveryContext, kind: str) -> Optional[DiscoveryDoc]:
+    """A versão CORRENTE do documento ``kind`` (a de maior ``version``), ou ``None``.
+
+    ``kind`` pode vir como ``DiscoveryPhase`` ou como o valor dele em texto, porque é assim que
+    as duas rodadas de agente e as rotas chamam.
+    """
+    wanted = str(getattr(kind, "value", kind))
+    docs = [d for d in ctx.docs if d.kind.value == wanted]
+    if not docs:
+        return None
+    return max(docs, key=lambda d: d.version)
+
+
+def _is_manual(ctx: DiscoveryContext, kind: str) -> bool:
+    """A versão corrente do documento foi **editada à mão** na tela de revisão?
+
+    É esta marca (``discovery_docs.manual_at``) que protege o texto da pessoa: com ela, as
+    rodadas seguintes do agente de Produto e do de Arquitetura deixam de regravar o documento,
+    e o conteúdo editado sobrevive a mais uma rodada ou à decisão de um conflito.
+    """
+    doc = _current_doc(ctx, kind)
+    return bool(doc is not None and doc.manual_at)
 
 
 def _close_round(ctx: DiscoveryContext, round_: DiscoveryRound,
@@ -942,6 +989,11 @@ async def _architect_round(ctx: DiscoveryContext,
     clone por ``architect_agent.validate_excerpts``. O ADR é gravado como versão corrente, sem
     aprovar, no MADR que o **servidor** monta (``adr_rubric.adr_markdown``).
 
+    A gravação só acontece quando a versão corrente NÃO foi editada à mão na tela de revisão
+    (``_is_manual``): com a marca da edição manual o texto da pessoa é preservado e a rodada
+    apenas registra em log que o ADR não foi regravado. O card continua sendo calculado e
+    devolvido igual — só o texto do documento é preservado.
+
     Devolve ``(perguntas, card)``. Os tokens entram em ``record.tokens`` assim que são contados,
     inclusive quando a chamada falha; a falha do provedor vira ``DiscoveryError(502, ...)`` com
     a mensagem em português do próprio provedor (que nunca leva a chave da conexão).
@@ -977,12 +1029,16 @@ async def _architect_round(ctx: DiscoveryContext,
                                  adr_rubric.normalize_conflicts(data.get("conflitos")))
     perguntas = adr_rubric.validate_questions(data.get("perguntas"))
     trechos = await offload(architect_agent.validate_excerpts, workspace, data.get("trechos"))
-    _store_doc(ctx, database.write_discovery_doc(
-        record.id,
-        DiscoveryPhase.ADR.value,
-        adr_rubric.adr_markdown(secoes, opcoes, conflitos,
-                                status=adr_rubric.STATUS_PROPOSTA, date=_today()),
-    ))
+    if not _is_manual(ctx, DiscoveryPhase.ADR.value):
+        _store_doc(ctx, database.write_discovery_doc(
+            record.id,
+            DiscoveryPhase.ADR.value,
+            adr_rubric.adr_markdown(secoes, opcoes, conflitos,
+                                    status=adr_rubric.STATUS_PROPOSTA, date=_today()),
+        ))
+    else:
+        logger.info("descoberta %s: o ADR foi editado à mão e não é regravado pelo agente",
+                    record.id)
     return perguntas, _adr_card(secoes, opcoes, conflitos, trechos, perguntas)
 
 
@@ -1112,6 +1168,16 @@ async def write_doc(ctx: DiscoveryContext, kind: str, body: DiscoveryDocRequest)
     como versão nova (ver ``database.write_discovery_doc``). Aprovar o ADR na revisão leva a
     ``quebra``, que não espera por ninguém, e apaga o clone só leitura (fim da fase 2).
 
+    **A edição manual da tela de revisão** (``manual: true``) grava SEMPRE uma versão nova do
+    documento, deixando a anterior guardada intacta, e marca o texto como editado à mão: a
+    partir daí as rodadas do agente de Produto e do de Arquitetura deixam de sobrescrevê-lo.
+    Ela não aprova nada — vindo junto de ``approve``, a aprovação vence e a marca manual é
+    descartada (``manual = body.manual and not body.approve``).
+
+    **O PRD em ``adr_revisao``** só pode ser escrito como edição manual: sem ``manual`` a
+    resposta é 409 em português (``_PRD_NEEDS_MANUAL``). Esse caminho não chama o Arquiteto e
+    não muda o status da descoberta.
+
     **O corte da fase 2:** aprovar o PRD só passa para ``adr_entrevista`` com a cobertura
     mínima (``prd_rubric.is_ready``: ≥ 85% e nenhum pilar abaixo de 2 de 4). Abaixo disso a
     resposta é 409 e a descoberta continua em ``prd_revisao``. Com ``force`` no corpo (a
@@ -1131,6 +1197,10 @@ async def write_doc(ctx: DiscoveryContext, kind: str, body: DiscoveryDocRequest)
     conteúdo cru e sim ``adr_rubric.finalize_markdown``, que põe ``status: aceita`` e a data no
     cabeçalho MADR e garante as decisões de conflito registradas em 'Mais informações', sem
     apagar o texto que a pessoa editou.
+
+    **A aprovação é dos DOIS documentos:** aprovar o ADR carimba ``approved_at`` também na
+    versão corrente do PRD (``database.approve_discovery_doc``), sem criar versão nova dele —
+    é o 'Aprovar e quebrar' da tela de revisão, que leva a descoberta para ``quebra``.
     """
     allowed = _DOC_STATUSES.get(str(kind))
     if allowed is None:
@@ -1142,6 +1212,13 @@ async def write_doc(ctx: DiscoveryContext, kind: str, body: DiscoveryDocRequest)
             f"esta descoberta está em '{record.status.value}': não dá para escrever "
             f"o {kind} agora",
         )
+    # Na revisão dos documentos o PRD só pode ser EDITADO À MÃO: sem a marca, a escrita é
+    # recusada em português em vez de regravar o documento que já foi aprovado.
+    if (kind == DiscoveryPhase.PRD.value
+            and record.status == DiscoveryStatus.ADR_REVISAO and not body.manual):
+        raise DiscoveryError(409, _PRD_NEEDS_MANUAL)
+    # A edição manual nunca aprova: vindo junto de ``approve``, a aprovação é que vale.
+    manual = bool(body.manual) and not body.approve
     content = body.content
     approved_prd = (body.approve and kind == DiscoveryPhase.PRD.value
                     and record.status == DiscoveryStatus.PRD_REVISAO)
@@ -1170,7 +1247,7 @@ async def write_doc(ctx: DiscoveryContext, kind: str, body: DiscoveryDocRequest)
         # O Arquiteto responde antes de a aprovação ser gravada: 502 aqui deixa a descoberta
         # em ``prd_revisao`` com o PRD ainda não aprovado e sem nenhuma rodada de ADR.
         questions, card = await _architect_round(ctx, {})
-    row = database.write_discovery_doc(record.id, kind, content, body.approve)
+    row = database.write_discovery_doc(record.id, kind, content, body.approve, manual=manual)
     doc = _store_doc(ctx, row)
     if approved_prd:
         budget = _budget_reached(record)
@@ -1187,6 +1264,11 @@ async def write_doc(ctx: DiscoveryContext, kind: str, body: DiscoveryDocRequest)
             _close_round(ctx, round_, card)
             _transition(ctx, DiscoveryStatus.ADR_REVISAO, wait=True)
     elif approved_adr:
+        # 'Aprovar e quebrar' grava ``approved_at`` nos DOIS documentos: o PRD é carimbado na
+        # própria versão corrente, sem nascer versão nova.
+        prd_row = database.approve_discovery_doc(record.id, DiscoveryPhase.PRD.value)
+        if prd_row is not None:
+            _store_doc(ctx, prd_row)
         _transition(ctx, DiscoveryStatus.QUEBRA)
         # Fim da fase 2: o clone só leitura não tem mais para que existir.
         await _drop_clone(ctx)
@@ -1244,6 +1326,13 @@ async def decide_conflict(ctx: DiscoveryContext, body: DiscoveryConflictRequest)
     Nos dois caminhos a escolha é gravada no card da rodada de ADR (``scorecard_json``) **e**
     no próprio ADR, em 'Mais informações': ela sobrevive ao reinício do servidor sem coluna
     nova. Nenhuma chamada ao modelo acontece aqui.
+
+    **O cuidado com o documento editado à mão:** quando a versão corrente do ADR tem a marca da
+    edição manual, o corpo escrito pela pessoa é preservado — a decisão entra por
+    ``adr_rubric.finalize_markdown``, que só reescreve o cabeçalho MADR e acrescenta a linha do
+    conflito em 'Mais informações', em vez de remontar o documento a partir do card. Nos dois
+    casos a gravação é da própria versão corrente (sem ``manual=True``): decidir um conflito
+    não infla a versão do documento.
     """
     record = ctx.record
     if record.status.value not in (_S.ADR_ENTREVISTA.value, _S.ADR_REVISAO.value):
@@ -1272,13 +1361,18 @@ async def decide_conflict(ctx: DiscoveryContext, body: DiscoveryConflictRequest)
         [q.model_dump(mode="json") for q in round_.questions],
         round_.asked_at or now, scorecard=card)
     round_.scorecard = card
-    # A escolha fica escrita no próprio documento, não só no card.
-    _store_doc(ctx, database.write_discovery_doc(
-        record.id,
-        DiscoveryPhase.ADR.value,
-        adr_rubric.adr_markdown(card.get("secoes"), card.get("opcoes"), conflitos,
-                                status=adr_rubric.STATUS_PROPOSTA, date=_today()),
-    ))
+    # A escolha fica escrita no próprio documento, não só no card. Com a versão corrente editada
+    # à mão, o corpo da pessoa é preservado: ``finalize_markdown`` só refaz o cabeçalho MADR e
+    # acrescenta a linha da decisão em 'Mais informações'.
+    if _is_manual(ctx, DiscoveryPhase.ADR.value):
+        current = _current_doc(ctx, DiscoveryPhase.ADR.value)
+        markdown = adr_rubric.finalize_markdown(current.markdown if current else "",
+                                                adr_rubric.STATUS_PROPOSTA, _today(), conflitos)
+    else:
+        markdown = adr_rubric.adr_markdown(card.get("secoes"), card.get("opcoes"), conflitos,
+                                           status=adr_rubric.STATUS_PROPOSTA, date=_today())
+    # Sem ``manual=True``: é regravação da própria versão corrente, que não deve inflar a versão.
+    _store_doc(ctx, database.write_discovery_doc(record.id, DiscoveryPhase.ADR.value, markdown))
 
     opened: Optional[DiscoveryRound] = None
     if body.decisao == adr_rubric.DECISION_REOPEN:

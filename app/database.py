@@ -264,6 +264,9 @@ CREATE TABLE IF NOT EXISTS discovery_docs (
     approved_at  REAL,
     created_at   REAL NOT NULL,
     updated_at   REAL,
+    -- NULL = texto escrito pelo agente; preenchido = versão editada à mão na tela de revisão,
+    -- que as rodadas seguintes não sobrescrevem.
+    manual_at    REAL,
     UNIQUE (discovery_id, kind, version)
 );
 
@@ -326,7 +329,10 @@ def init_db(db_path: str | None = None) -> sqlite3.Connection:
     existente as ganha sem perder nada e sem nenhuma coluna das tabelas antigas mudar. As
     colunas ``discoveries.wait_since``, ``discoveries.token_budget`` e
     ``discoveries.base_branch`` passam por ``_ensure_column``, para um banco criado por uma
-    versão intermediária ganhá-las sem recriar a tabela. A fase do ADR não exigiu migração
+    versão intermediária ganhá-las sem recriar a tabela. A coluna ``discovery_docs.manual_at``
+    (marca da edição manual do documento na tela de revisão) entra pelo mesmo caminho: a
+    migração é estritamente aditiva e idempotente — nada é recriado, nada é apagado e rodar
+    ``init_db`` de novo sobre o mesmo banco não muda coisa alguma. A fase do ADR não exigiu migração
     nenhuma: o card do ADR (seções, opções, conflitos com a decisão do usuário, trechos e
     perguntas pendentes) mora em ``discovery_rounds.scorecard_json``, a mesma coluna que a
     fase do PRD já usava para o scorecard da rubrica.
@@ -364,6 +370,8 @@ def init_db(db_path: str | None = None) -> sqlite3.Connection:
             _ensure_column(conn, "discoveries", "wait_since", "REAL")
             _ensure_column(conn, "discoveries", "token_budget", "INTEGER")
             _ensure_column(conn, "discoveries", "base_branch", "TEXT NOT NULL DEFAULT 'main'")
+            # Marca da edição manual do documento (NULL nos documentos já gravados pelo agente).
+            _ensure_column(conn, "discovery_docs", "manual_at", "REAL")
         _conn = conn
     return conn
 
@@ -1390,12 +1398,23 @@ def get_discovery_doc(discovery_id: str, kind: Any, version: int | None = None) 
 
 
 def write_discovery_doc(discovery_id: str, kind: Any, markdown: str,
-                        approve: bool = False) -> dict:
+                        approve: bool = False, manual: bool = False) -> dict:
     """Grava o documento da descoberta e devolve a linha gravada.
 
-    Numa única transação: a versão corrente ainda não aprovada é editada; se ela não existe
-    ou já foi aprovada, nasce a versão seguinte. Com ``approve``, ``approved_at`` recebe o
-    horário atual e congela a versão.
+    Tudo numa única transação, por três caminhos:
+
+    * **editar a corrente** (``approve=False``, ``manual=False``): a versão de maior
+      ``version`` ainda não aprovada é atualizada no lugar; quando ela não existe ou já foi
+      aprovada, nasce a versão seguinte. O UPDATE toca só em ``markdown``, ``approved_at`` e
+      ``updated_at`` — **nunca** em ``manual_at``, para uma versão editada à mão continuar
+      marcada depois de regravada.
+    * **aprovar** (``approve=True``): o mesmo caminho acima, com ``approved_at`` recebendo o
+      horário atual e congelando a versão (a edição seguinte vira a próxima versão). Uma
+      versão editada à mão que é aprovada segue com a marca manual intacta.
+    * **edição manual** (``manual=True``): SEMPRE nasce a versão seguinte
+      (``current['version'] + 1``, ou 1 quando ainda não há nenhuma), com ``manual_at`` no
+      horário atual. A versão anterior fica guardada intacta, e a marca diz às rodadas
+      seguintes do agente para não sobrescrever o texto escrito pela pessoa.
     """
     kind_value = _val(kind)
     now = time.time()
@@ -1407,7 +1426,7 @@ def write_discovery_doc(discovery_id: str, kind: Any, markdown: str,
             "WHERE discovery_id = ? AND kind = ? ORDER BY version DESC LIMIT 1",
             (discovery_id, kind_value),
         ).fetchone()
-        if current is not None and current["approved_at"] is None:
+        if current is not None and current["approved_at"] is None and not manual:
             version = current["version"]
             conn.execute(
                 "UPDATE discovery_docs SET markdown = ?, approved_at = ?, updated_at = ? "
@@ -1418,10 +1437,65 @@ def write_discovery_doc(discovery_id: str, kind: Any, markdown: str,
             version = (current["version"] + 1) if current is not None else 1
             conn.execute(
                 "INSERT INTO discovery_docs (discovery_id, kind, version, markdown, "
-                "approved_at, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-                (discovery_id, kind_value, version, markdown, approved_at, now),
+                "approved_at, manual_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (discovery_id, kind_value, version, markdown, approved_at,
+                 now if manual else None, now),
             )
     return get_discovery_doc(discovery_id, kind_value, version)
+
+
+def approve_discovery_doc(discovery_id: str, kind: Any) -> dict | None:
+    """Carimba ``approved_at`` na versão corrente do documento, sem criar versão nova.
+
+    É a aprovação de carona (o PRD quando o ADR é aprovado): numa transação, a versão de
+    maior ``version`` do tipo recebe ``approved_at`` e ``updated_at`` **só quando ainda está
+    com ``approved_at`` NULL**; se ela já estava aprovada, nada é gravado. Devolve a linha
+    corrente, ou ``None`` quando a descoberta não tem documento deste tipo.
+    """
+    kind_value = _val(kind)
+    now = time.time()
+    conn = _get_conn()
+    with _lock, conn:
+        current = conn.execute(
+            "SELECT version, approved_at FROM discovery_docs "
+            "WHERE discovery_id = ? AND kind = ? ORDER BY version DESC LIMIT 1",
+            (discovery_id, kind_value),
+        ).fetchone()
+        if current is None:
+            return None
+        version = current["version"]
+        if current["approved_at"] is None:
+            conn.execute(
+                "UPDATE discovery_docs SET approved_at = ?, updated_at = ? "
+                "WHERE discovery_id = ? AND kind = ? AND version = ?",
+                (now, now, discovery_id, kind_value, version),
+            )
+    return get_discovery_doc(discovery_id, kind_value, version)
+
+
+def adr_number(discovery_id: str) -> int:
+    """Número determinístico do ADR da descoberta (o NNNN de ``docs/adr/NNNN-<slug>.md``).
+
+    É a posição da descoberta na fila dos ADRs já criados, contada pelo ``created_at`` da
+    **versão 1** do documento: esse horário nunca muda depois de gravado, então o número é
+    estável mesmo que o ADR seja reescrito ou ganhe versões novas. O desempate entre dois
+    ADRs criados no mesmo instante é pelo ``discovery_id``. Devolve 0 quando a descoberta
+    ainda não tem ADR nenhum.
+    """
+    rows = _fetchall(
+        "SELECT created_at FROM discovery_docs "
+        "WHERE discovery_id = ? AND kind = 'adr' AND version = 1",
+        (discovery_id,),
+    )
+    if not rows:
+        return 0
+    created_at = rows[0]["created_at"]
+    counted = _fetchall(
+        "SELECT COUNT(*) AS n FROM discovery_docs WHERE kind = 'adr' AND version = 1 "
+        "AND (created_at < ? OR (created_at = ? AND discovery_id <= ?))",
+        (created_at, created_at, discovery_id),
+    )
+    return int(counted[0]["n"])
 
 
 def list_discovery_tasks(discovery_id: str) -> list[dict]:

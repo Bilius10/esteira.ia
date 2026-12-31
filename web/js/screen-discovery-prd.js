@@ -32,7 +32,8 @@ const TOTAL_ITEMS = 24;
 const UNKNOWN = 'Não sei';
 const DECIDE = 'Decida por mim';
 
-// A fase 2 tem tela própria: nestes dois status esta tela entrega a pessoa ao ADR.
+// Cada status da fase 2 tem a SUA tela: 'adr_entrevista' é a entrevista do ADR e
+// 'adr_revisao' é a revisão dos documentos (PRD + ADR). Nos dois, esta tela entrega a pessoa.
 const ADR_STATUSES = ['adr_entrevista', 'adr_revisao'];
 
 const RECONNECT_MS = 3000;
@@ -46,7 +47,10 @@ let _busy = false;     // chamada ao modelo em voo (start / respostas / aprovaç
 let _leaving = false;
 let _savedAt = null;   // hora do último rascunho gravado neste navegador
 
-/** Leva a pessoa para a tela do ADR quando o servidor já moveu a descoberta para a fase 2.
+/** Leva a pessoa para a tela certa da fase 2 quando o servidor já moveu a descoberta.
+ *
+ * São duas: 'adr_entrevista' abre a entrevista do ADR (``#/descobertas/:id/adr``) e
+ * 'adr_revisao' abre a revisão dos documentos (``#/descobertas/:id/documentos``).
  *
  * O ``_leaving`` é o mesmo truque do ``_send()``: sem ele o ``canLeave()`` seguraria este
  * redirecionamento programático. Devolve ``true`` quando navegou.
@@ -54,7 +58,9 @@ let _savedAt = null;   // hora do último rascunho gravado neste navegador
 function _toAdr(d) {
   if (!d || !ADR_STATUSES.includes(d.status)) return false;
   _leaving = true;
-  navigate(`#/descobertas/${_id}/adr`);
+  navigate(d.status === 'adr_revisao'
+    ? `#/descobertas/${_id}/documentos`
+    : `#/descobertas/${_id}/adr`);
   return true;
 }
 

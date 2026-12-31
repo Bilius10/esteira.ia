@@ -409,6 +409,10 @@ class DiscoveryDocRequest(BaseModel):
     # Só vale ao aprovar o PRD: é a liberação manual do usuário abaixo do corte de cobertura,
     # que grava as lacunas como perguntas em aberto dentro do próprio documento.
     force: bool = False
+    # Edição feita à mão na tela de revisão: grava uma VERSÃO NOVA do documento, preserva a
+    # anterior e marca o texto para as rodadas seguintes do agente não o sobrescreverem.
+    # NÃO aprova nada (não se combina com ``approve``).
+    manual: bool = False
 
 
 class DiscoveryDoc(BaseModel):
@@ -419,6 +423,8 @@ class DiscoveryDoc(BaseModel):
     # O documento em si (markdown): é o que as fases de Produto e de Arquitetura consomem.
     markdown: str = ""
     approved_at: Optional[float] = None
+    # Hora da edição manual na tela de revisão; ``None`` = texto escrito pelo agente.
+    manual_at: Optional[float] = None
     created_at: Optional[float] = None
     updated_at: Optional[float] = None
 

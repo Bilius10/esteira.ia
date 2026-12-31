@@ -288,12 +288,18 @@ export async function answerDiscoveryRound(discoveryId, n, answers, notes = '') 
   });
 }
 
-/** Escreve (ou aprova) o PRD ou o ADR: ``{ ok, doc, discovery }``. */
-export async function writeDiscoveryDoc(discoveryId, kind, { content, approve = false, force = false }) {
+/**
+ * Escreve (ou aprova) o PRD ou o ADR: ``{ ok, doc, discovery }``.
+ *
+ * ``manual: true`` é a edição feita à mão na tela de revisão: o servidor grava uma VERSÃO NOVA
+ * do documento, preserva a anterior e marca o texto para as rodadas seguintes do agente não o
+ * sobrescreverem — e não aprova nada.
+ */
+export async function writeDiscoveryDoc(discoveryId, kind, { content, approve = false, force = false, manual = false }) {
   return _fetch(`/discoveries/${discoveryId}/docs/${kind}`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ content, approve, force }),
+    body: JSON.stringify({ content, approve, force, manual }),
   });
 }
 

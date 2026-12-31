@@ -1,8 +1,12 @@
 /**
- * Tela da fase 2 da descoberta (rota ``#/descobertas/:id/adr``): o ADR.
+ * Tela da ENTREVISTA da fase 2 da descoberta (rota ``#/descobertas/:id/adr``): o ADR.
+ *
+ * Esta tela atende só ``adr_entrevista``. A REVISÃO do documento (PRD e ADR lado a lado, com
+ * edição à mão, 'Baixar .md' e 'Aprovar e quebrar') vive em ``#/descobertas/:id/documentos``:
+ * em ``adr_revisao`` esta tela redireciona para lá.
  *
  * À esquerda, as seções do MADR com o estado que o SERVIDOR calcula, a linha dos arquivos que
- * o Arquiteto leu do repositório e a saída 'Gerar o ADR'; no centro, os conflitos com o PRD
+ * o Arquiteto leu do repositório e o que ainda falta; no centro, os conflitos com o PRD
  * ainda em aberto e, abaixo deles, um cartão por pergunta da rodada aberta.
  *
  * NADA é recalculado no cliente: 'pronto', 'faltando', 'opcoes_incompletas' e os conflitos em
@@ -19,8 +23,8 @@ import { el, formatTokens, showToast } from './utils.js';
 
 // As SEIS seções abaixo são só a lista da BARRA LATERAL (a da maquete). O servidor trabalha
 // com as SETE de app/processes/adr_rubric.py (SECTION_DEFS): 'Mais informações' não aparece
-// aqui. O contador 'Faltam N seções.' e o botão 'Gerar o ADR' saem de ``card.faltando`` e de
-// ``summary.adr_ready``, que consideram as sete — nenhuma contagem de corte é feita no cliente.
+// aqui. O contador 'Faltam N seções.' sai de ``card.faltando`` e de ``summary.adr_ready``,
+// que consideram as sete — nenhuma contagem de corte é feita no cliente.
 const SECTIONS = [
   { key: 'contexto', title: 'Contexto' },
   { key: 'criterios', title: 'Critérios' },
@@ -50,8 +54,9 @@ const BAD = 'consequencias_ruins';
 // O texto vai gravado exatamente assim: o servidor o reconhece por prefixo.
 const DECIDE = 'Decida por mim';
 
-// Os dois estados em que esta tela é a tela certa; em qualquer outro ela redireciona.
-const ADR_STATUSES = ['adr_entrevista', 'adr_revisao'];
+// O único estado em que esta tela é a tela certa; em qualquer outro ela redireciona (em
+// ``adr_revisao``, para a tela de revisão dos documentos).
+const ADR_STATUSES = ['adr_entrevista'];
 
 const RECONNECT_MS = 3000;
 
@@ -219,7 +224,7 @@ function _build(root) {
     el('span', { class: 'sep', text: '›' }),
     el('span', { class: 'next', text: 'Backlog' })));
 
-  // ── barra lateral: as seções, os arquivos lidos e a saída 'Gerar o ADR' ──
+  // ── barra lateral: as seções, os arquivos lidos e o que ainda falta ──
   const side = el('aside', { class: 'disc-side' });
   const sections = el('ul', { class: 'disc-pillars' });
   side.appendChild(sections);
@@ -230,9 +235,9 @@ function _build(root) {
   const read = el('div', { class: 'disc-read' }, readText, ' ', filesBtn, files);
   side.appendChild(read);
 
-  const generate = el('button', { type: 'button', class: 'btn main', text: 'Gerar o ADR' });
+  // Aprovar o ADR mudou para #/descobertas/:id/documentos: aqui fica só 'Faltam N seções.'.
   const missing = el('p', { class: 'small' });
-  side.appendChild(el('div', { class: 'disc-out' }, generate, missing));
+  side.appendChild(el('div', { class: 'disc-out' }, missing));
 
   // ── centro: os conflitos em aberto e a rodada ──
   const round = el('h2', { text: 'Rodada 1' });
@@ -248,7 +253,6 @@ function _build(root) {
   page.appendChild(el('div', { class: 'disc-prd' }, side, center));
   root.appendChild(page);
 
-  generate.addEventListener('click', () => _approve());
   filesBtn.addEventListener('click', () => {
     files.hidden = !files.hidden;
     filesBtn.setAttribute('aria-expanded', String(!files.hidden));
@@ -260,7 +264,7 @@ function _build(root) {
   send.addEventListener('click', () => _send());
 
   _nodes = {
-    heading, tokens, sections, read, readText, filesBtn, files, generate, missing,
+    heading, tokens, sections, read, readText, filesBtn, files, missing,
     round, cards, md, saved, footError, seeAdr, send,
   };
 }
@@ -298,9 +302,7 @@ function _paintSide() {
     return el('li', { text: why ? `${label} — ${why}` : label });
   }));
 
-  // 'Gerar o ADR' só na revisão, com o corte do servidor atingido e o documento escrito.
-  const ready = Boolean(d.adr_ready) && d.status === 'adr_revisao' && Boolean(_adrMarkdown(d));
-  _nodes.generate.disabled = !ready || _busy;
+  // A aprovação do ADR vive na tela de revisão dos documentos: aqui só o que ainda falta.
   _nodes.missing.textContent = _missingText(card);
   _nodes.missing.hidden = Boolean(d.adr_ready);
 }
@@ -527,7 +529,10 @@ function _goTo(hash) {
 function _syncRoute(d) {
   const status = String((d || {}).status || '');
   if (ADR_STATUSES.includes(status)) return false;
-  if (status === 'prd_entrevista' || status === 'prd_revisao' || status === 'rascunho') {
+  if (status === 'adr_revisao') {
+    // Documento escrito: a revisão do PRD e do ADR tem tela própria.
+    _goTo(`#/descobertas/${_id}/documentos`);
+  } else if (status === 'prd_entrevista' || status === 'prd_revisao' || status === 'rascunho') {
     // Conflito reaberto (ou PRD ainda em aberto): a fase 1 é a tela certa.
     _goTo(`#/descobertas/${_id}`);
   } else {
@@ -594,27 +599,6 @@ async function _decide(conflict, decisao) {
   }
 }
 
-/** Aprova o ADR da versão corrente; aqui não há ``force``: o 409 do servidor vai ao toast. */
-async function _approve() {
-  if (_busy) return;
-  const markdown = _adrMarkdown(_detail);
-  if (!markdown) {
-    showToast('O ADR ainda não foi escrito: envie as respostas da rodada.');
-    return;
-  }
-  _setBusy(true);
-  try {
-    await api.writeDiscoveryDoc(_id, 'adr', { content: markdown, approve: true });
-    showToast('ADR aprovado. A descoberta seguiu para a quebra em tarefas.');
-    // A fase 3 ainda não tem tela: a lista é o destino.
-    _goTo('#/descobertas');
-  } catch (err) {
-    showToast(err.message);
-  } finally {
-    if (_root) _setBusy(false);
-  }
-}
-
 /* ── carga e eventos ── */
 
 /** Mescla o resumo que veio do barramento da descoberta. */
@@ -626,7 +610,7 @@ function _onEvent(discovery) {
   _detail = { ...previous, ...discovery };
   // O evento é o fim da chamada ao modelo quando ele chega antes da resposta do POST.
   _busy = false;
-  // Fase trocada pelo servidor (pilar reaberto, ADR aprovado): esta deixa de ser a tela certa.
+  // Fase trocada pelo servidor (pilar reaberto, ADR escrito): esta deixa de ser a tela certa.
   if (_syncRoute(_detail)) return;
   _paintHead();
   _paintSide();

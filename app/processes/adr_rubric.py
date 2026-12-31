@@ -26,6 +26,7 @@ não vazias** — um ADR que só lista o que melhora não é um ADR honesto.
 """
 from __future__ import annotations
 
+import unicodedata
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -87,6 +88,13 @@ DECISION_LABELS: dict[str, str] = {
 _EMPTY_SECTION = "(a preencher)"
 _CONFLICT_PREFIX = "- Conflito com o PRD — "
 
+# ──────────────────────────── o nome do arquivo do ADR ────────────────────────────
+# Pasta padrão do MADR dentro do repositório: o documento vive em ``docs/adr/NNNN-<slug>.md``.
+ADR_DIR = "docs/adr"
+# Teto do slug no nome do arquivo e o que usar quando o título não deixa nada legível.
+_SLUG_MAX = 60
+_SLUG_FALLBACK = "adr"
+
 
 # ──────────────────────────── utilidades internas ────────────────────────────
 def _text(value: Any) -> str:
@@ -121,6 +129,39 @@ def _text_list(value: Any) -> list[str]:
     if isinstance(value, str):
         value = [value]
     return [_text(item) for item in _as_sequence(value) if _text(item)]
+
+
+def slug(text: Any) -> str:
+    """O título vira o trecho legível do nome do ADR no formato MADR ``NNNN-<slug>.md``.
+
+    Minúsculas, acentos removidos (``unicodedata.normalize('NFKD', ...)`` e descarte dos
+    combinantes), tudo que não é ``[a-z0-9]`` vira ``-``, hifens repetidos e das pontas
+    colapsados e o resultado cortado em 60 caracteres sem deixar hífen no fim. Título que não
+    deixa nada legível vira ``'adr'``.
+
+    Exemplo: ``slug("Exportação do relatório!")`` → ``'exportacao-do-relatorio'``.
+    """
+    normalized = unicodedata.normalize("NFKD", _text(text)).lower()
+    plain = "".join(ch for ch in normalized if not unicodedata.combining(ch))
+    cleaned = "".join(ch if (ch.isascii() and ch.isalnum()) else "-" for ch in plain)
+    parts = [part for part in cleaned.split("-") if part]
+    return "-".join(parts)[:_SLUG_MAX].strip("-") or _SLUG_FALLBACK
+
+
+def adr_filename(number: Any, title: Any) -> str:
+    """O caminho do ADR no formato MADR: ``docs/adr/NNNN-<slug>.md``.
+
+    ``number`` é o número determinístico do ADR (o que ``database.adr_number`` calcula), escrito
+    com quatro dígitos e nunca abaixo de 1 — assim a descoberta que ainda não gravou ADR também
+    recebe um nome válido. Nada aqui toca o disco: a função só devolve o texto do caminho.
+
+    Exemplo: ``adr_filename(7, "Exportar relatório")`` → ``'docs/adr/0007-exportar-relatorio.md'``.
+    """
+    try:
+        value = int(number or 0)
+    except (TypeError, ValueError):
+        value = 0
+    return f"{ADR_DIR}/{max(1, value):04d}-{slug(title)}.md"
 
 
 def _build_aliases() -> dict[str, str]:

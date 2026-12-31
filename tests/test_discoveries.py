@@ -20,7 +20,7 @@ import app.config as app_config
 from app import database
 from app.main import app
 from app.pipeline.engine import RUNS
-from app.processes import discoveries, prd_rubric
+from app.processes import adr_rubric, discoveries, prd_rubric
 from tests.conftest import (
     ViaRunAgent, default_connection, product_answer, product_question,
 )
@@ -40,8 +40,15 @@ def clean_discoveries():
 
 
 def _body(**over):
-    """Corpo de ``DiscoveryRequest`` (a descoberta nasce de uma ideia vaga)."""
-    return {"title": "Checkout novo", "description": "ideia vaga", **over}
+    """Corpo de ``DiscoveryRequest`` (a descoberta nasce de uma ideia vaga).
+
+    O ``repo_url`` entra no padrão porque ``git_ops.normalize_repo_url`` está dublado para o
+    ``origin`` local: é ele que faz o clone só leitura da fase do Arquiteto acontecer de
+    verdade nos testes. Sem repositório CADASTRADO não há vínculo — ``repo_id`` continua nulo
+    e ``base_branch`` continua caindo no padrão ``main``.
+    """
+    return {"title": "Checkout novo", "description": "ideia vaga",
+            "repo_url": "https://github.com/acme/api", **over}
 
 
 def _create(client, **over):
@@ -247,7 +254,7 @@ def test_responder_a_rodada_atual_leva_para_a_revisao(client):
 
 
 # ── documentos ──
-def test_prd_aprovado_abre_a_rodada_2_e_o_adr_leva_a_quebra(client):
+def test_prd_aprovado_abre_a_rodada_2_e_o_adr_leva_a_quebra(client, agents):
     discovery_id = _started(client)["id"]
     _answer(client, discovery_id, 1, "resposta do prd")
 
@@ -265,21 +272,34 @@ def test_prd_aprovado_abre_a_rodada_2_e_o_adr_leva_a_quebra(client):
     assert approved["doc"]["version"] == 1 and approved["doc"]["approved_at"]
     assert approved["discovery"]["status"] == "adr_entrevista"
     assert approved["discovery"]["current_round"] == 2
+    # Aprovar o PRD chama o agente de Arquitetura UMA vez: a rodada 2 nasce de fase ``adr``
+    # COM perguntas, e o ADR já vem gravado como versão 1 ainda não aprovada.
+    assert agents.names().count("architect") == 1
+    assert database.get_discovery_round(discovery_id, 2)["questions"]
+    assert database.get_discovery_doc(discovery_id, "adr")["approved_at"] is None
 
     detail = client.get(f"/api/discoveries/{discovery_id}").json()
     assert [(r["n"], r["phase"]) for r in detail["rounds"]] == [(1, "prd"), (2, "adr")]
-    assert [d["version"] for d in detail["docs"]] == [1]
+    assert [(d["kind"], d["version"]) for d in detail["docs"]] == [("adr", 1), ("prd", 1)]
 
     # Uma rodada antiga, já respondida, não aceita resposta nova.
     assert _answer(client, discovery_id, 1, "tarde demais").status_code == 409
 
+    # Só depois de responder a rodada do ADR o documento pode ser aprovado.
     assert _answer(client, discovery_id, 2, "resposta do adr").status_code == 200
     assert database.get_discovery(discovery_id)["status"] == "adr_revisao"
 
-    final = client.put(f"/api/discoveries/{discovery_id}/docs/adr",
-                       json={"content": "# ADR", "approve": True}).json()
+    final = client.put(
+        f"/api/discoveries/{discovery_id}/docs/adr",
+        json={"content": database.get_discovery_doc(discovery_id, "adr")["markdown"],
+              "approve": True}).json()
     assert final["doc"]["kind"] == "adr" and final["doc"]["approved_at"]
     assert final["discovery"]["status"] == "quebra"
+    # O que fica gravado é o MADR montado pelo servidor: cabeçalho e as sete seções.
+    markdown = database.get_discovery_doc(discovery_id, "adr")["markdown"]
+    assert markdown.startswith("---\nstatus: aceita\n") and "\ndate: " in markdown
+    for definition in adr_rubric.SECTION_DEFS:
+        assert f"## {definition['title']}" in markdown
     # A quebra não espera por ninguém: a descoberta sai do sino.
     assert final["discovery"]["attention"] is None
     assert discoveries.DISCOVERIES[discovery_id].attention() is None
@@ -668,13 +688,16 @@ def test_abaixo_do_corte_aprovar_o_prd_e_409_e_force_libera_com_as_lacunas(clien
                           json={"content": "# PRD", "approve": True, "force": True})
     assert liberado.status_code == 200
     assert liberado.json()["discovery"]["status"] == "adr_entrevista"
+    # A liberação manual também chama o Arquiteto uma vez e cria o clone só leitura.
+    assert agents.names().count("architect") == 1
+    assert (app_config.WORKSPACES_DIR / discovery_id).is_dir()
     markdown = database.get_discovery_doc(discovery_id, "prd")["markdown"]
     assert "## Perguntas em aberto" in markdown
     assert "- 1b —" in markdown and "- 6d —" in markdown
     assert "- 1a —" not in markdown          # 1a foi respondido: não é lacuna
 
 
-def test_prd_no_corte_avanca_para_a_fase_do_arquiteto(client):
+def test_prd_no_corte_avanca_para_a_fase_do_arquiteto(client, agents):
     discovery_id = _started(client)["id"]
     questions = _round(client, discovery_id, 1)["questions"]
     body = _answer(client, discovery_id, 1, *[_valor(q) for q in questions]).json()
@@ -689,6 +712,9 @@ def test_prd_no_corte_avanca_para_a_fase_do_arquiteto(client):
     assert approved.status_code == 200
     assert approved.json()["doc"]["approved_at"]
     assert approved.json()["discovery"]["status"] == "adr_entrevista"
+    # UMA chamada ao agente de Arquitetura e o clone só leitura já em disco.
+    assert agents.names().count("architect") == 1
+    assert (app_config.WORKSPACES_DIR / discovery_id).is_dir()
     assert "## Perguntas em aberto" not in database.get_discovery_doc(
         discovery_id, "prd")["markdown"]
 
@@ -748,6 +774,9 @@ def test_21_de_24_com_todos_os_pilares_em_2_ou_mais_libera_a_fase_do_arquiteto(c
     assert aprovado.status_code == 200
     assert aprovado.json()["doc"]["approved_at"]
     assert aprovado.json()["discovery"]["status"] == "adr_entrevista"
+    # UMA chamada ao agente de Arquitetura e o clone só leitura já em disco.
+    assert agents.names().count("architect") == 1
+    assert (app_config.WORKSPACES_DIR / discovery_id).is_dir()
     # Sem `force`: nada de seção de lacunas no documento aprovado.
     assert "## Perguntas em aberto" not in database.get_discovery_doc(
         discovery_id, "prd")["markdown"]

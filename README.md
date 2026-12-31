@@ -31,8 +31,14 @@ depois de reiniciar o servidor. A UI funciona no computador e no celular.
   - **Sem ferramenta nenhuma**: um pedido com `AgentRequest.no_tools` roda a chamada inteira
     sem ferramenta de leitura e sem o trecho de acesso ao repositório no system prompt, e
     dispensa workspace. É o caminho do **agente de Produto** da descoberta, que só faz
-    perguntas e não lê o repositório; todos os provedores (CLI, API e local) respeitam a
-    flag — nos CLIs, o isolamento é a pasta vazia mais a lista de ferramentas vazia.
+    perguntas e não lê o repositório — e também o do **agente de Arquitetura**, mas só
+    quando a descoberta **não tem repositório vinculado**; todos os provedores (CLI, API e
+    local) respeitam a flag — nos CLIs, o isolamento é a pasta vazia mais a lista de
+    ferramentas vazia.
+  - Com repositório vinculado, o **agente de Arquitetura** da descoberta roda **com** as
+    ferramentas de leitura Read, Grep e Glob, presas ao **clone só leitura** da descoberta
+    em `data/workspaces/<discovery_id>` (`no_tools` falso e `workspace` apontado para o
+    clone).
 - O **handoff** entre agentes usa arquivos `.md` de contexto (artefato canônico,
   legível e exibido na UI): o orquestrador lê o `.md` e injeta seu conteúdo no
   prompt do próximo agente, citando o arquivo de origem para rastreabilidade.
@@ -467,14 +473,29 @@ app/
     issue_sync.py      busca de issues novas (botão e busca automática periódica)
     connections.py     conexões de LLM: cadastro, teste, modelos, remoção e migração inicial
     keystore.py        chaves das conexões (ESTEIRA_KEYS_DIR, 0700/0600)
-    discoveries.py     descobertas: máquina de estados, rodadas, PRD/ADR e retomada
+    discoveries.py     descobertas: máquina de estados, rodadas, PRD/ADR, conflito com o
+                       PRD, clone só leitura da fase 2 e retomada
     prd_rubric.py      rubrica dos 24 itens do PRD e o cálculo determinístico (cobertura,
                        pilares, corte, validação das perguntas e markdown do documento)
     product_agent.py   prompt da rodada (ideia + PRD atual + Q&A estruturado + rubrica) e a
                        chamada única ao agente de Produto, sem ferramentas
+    adr_rubric.py      regras determinísticas do ADR (MADR): as 7 seções obrigatórias, as
+                       opções com prós e contras, os conflitos com o PRD, o `is_ready` e o
+                       markdown do documento — puro, sem I/O e sem LLM
+    architect_agent.py prompt da rodada (PRD aprovado + escopo/fora de escopo + Q&A
+                       estruturado do ADR + árvore e arquivos-chave do clone), validação
+                       dos trechos lidos e a chamada única ao agente de Arquitetura, com
+                       as ferramentas de leitura presas ao clone
 agents/<agente>/CLAUDE.md   bases cognitivas isoladas (mesmo nome para todos os provedores)
 agents/product/CLAUDE.md    base do 5º agente (Produto, da descoberta): roda sem nenhuma
                             ferramenta de leitura e só faz perguntas de produto
+agents/architect/CLAUDE.md  base do 6º agente (Arquiteto, da descoberta): lê o clone só
+                            leitura com Read/Grep/Glob, só faz perguntas técnicas e
+                            registra a decisão num ADR no formato MADR
+data/workspaces/<run_id>        clone de trabalho da run (branch nova, commit e push)
+data/workspaces/<discovery_id>  clone **raso e só leitura** da descoberta, criado quando a
+                                fase 2 começa, reaproveitado entre as rodadas do Arquiteto
+                                e apagado no fim da fase 2 e no DELETE
 web/
   index.html           topo fixo + a tela da rota atual
   styles.css           tema, tipografia, botões, campos e as janelas
@@ -640,11 +661,12 @@ repositório cadastrado, e continua funcionando sem vínculo quando não é.
 | `GET /api/discoveries` | Lista as descobertas (`status`, `repo_id`, `limit`, `offset`), com `total` e `last_event_id`. |
 | `GET /api/discoveries/{id}` | Uma descoberta com `rounds`, `docs` e `tasks`. |
 | `PUT /api/discoveries/{id}` | Edita os dados. Depois de iniciada responde 409. |
-| `DELETE /api/discoveries/{id}` | Remove o registro, as linhas filhas e os arquivos de `data/runs/<id>`. |
+| `DELETE /api/discoveries/{id}` | Remove o registro, as linhas filhas, os arquivos de `data/runs/<id>` e o clone só leitura em `data/workspaces/<id>` (a descoberta nunca tem imagem nem container Docker). |
 | `POST /api/discoveries/{id}/start` | Inicia: `rascunho` → `prd_entrevista`. Chama o agente de Produto e já devolve a rodada 1 com as perguntas dele, cada uma ligada a um item da rubrica. Sem conexão responde 409; se o modelo falhar, responde 502 e a descoberta continua em `rascunho`, sem rodada aberta. |
 | `GET /api/discoveries/{id}/events` | SSE da descoberta, a partir de `last_id` (mesmo formato do stream das tarefas). |
-| `POST /api/discoveries/{id}/rounds/{n}/answers` | Responde a rodada de entrevista aberta. Na fase de PRD faz **uma única** chamada ao modelo, regrava o PRD e abre a rodada seguinte — ou encerra a entrevista e vai para `prd_revisao`. Na fase de ADR continua avançando direto para `adr_revisao`. |
-| `PUT /api/discoveries/{id}/docs/{prd\|adr}` | Grava o PRD ou o ADR; com `approve`, congela a versão e avança a fase. Aprovar o PRD abaixo do corte responde 409, a não ser com `force: true` no corpo. |
+| `POST /api/discoveries/{id}/rounds/{n}/answers` | Responde a rodada de entrevista aberta. Na fase de PRD faz **uma única** chamada ao agente de Produto, regrava o PRD e abre a rodada seguinte — ou encerra a entrevista e vai para `prd_revisao`. Na fase de ADR faz **uma única** chamada ao agente de Arquitetura, regrava o ADR e abre a rodada seguinte — ou vai para `adr_revisao`; havendo **conflito com o PRD** em aberto, a rodada é fechada sem abrir outra e a descoberta fica em `adr_entrevista` esperando a decisão. |
+| `PUT /api/discoveries/{id}/docs/{prd\|adr}` | Grava o PRD ou o ADR; com `approve`, congela a versão e avança a fase. Aprovar o PRD abaixo do corte responde 409, a não ser com `force: true` no corpo; aprovar o PRD **chama o agente de Arquitetura** e já devolve a rodada 1 do ADR (falha do provedor responde 502 e deixa a descoberta em `prd_revisao`, com o PRD ainda não aprovado). Aprovar o ADR com seção obrigatória vazia ou com menos de duas opções com prós **e** contras responde 409 (não há `force`: o caminho é responder mais uma rodada). |
+| `POST /api/discoveries/{id}/conflicts` | Decide um **conflito com o PRD** apontado pelo Arquiteto: `{pilar, decisao}` com `decisao` em `reabrir` (volta a `prd_entrevista` com uma rodada nova só com os 4 itens daquele pilar) ou `aceitar` (segue no Arquiteto). Fora das fases do Arquiteto, ou sem conflito em aberto naquele pilar, responde 409. |
 | `POST /api/discoveries/{id}/attachments` | Anexa arquivos de contexto (mesmos limites de `ESTEIRA_ATTACHMENTS_*` das tarefas). |
 
 São oito status, nesta ordem: `rascunho` → `prd_entrevista` → `prd_revisao` →
@@ -664,9 +686,10 @@ antiga para a mais nova). O `awaiting` de `GET /api/runs/summary` continua conta
 tarefas**.
 
 Uma descoberta **não é uma run**: não grava linha em `runs`, não aparece no quadro nem em
-`GET /api/runs`, não entra nos contadores de fase/status e não ocupa vaga de execução. A
-**fase de PRD já é gerada por LLM** — as perguntas das entrevistas e o próprio PRD saem do
-agente de Produto; o ADR e a quebra em tarefas do backlog chegam nas próximas entregas.
+`GET /api/runs`, não entra nos contadores de fase/status e não ocupa vaga de execução. As
+**fases de PRD e de ADR já são geradas por LLM** — as perguntas das entrevistas, o PRD e o
+ADR saem dos agentes de Produto e de Arquitetura; a **quebra em tarefas do backlog** e as
+**telas da fase 2** chegam nas próximas entregas.
 
 #### A fase de PRD (agente de Produto)
 
@@ -706,3 +729,65 @@ gravado com as lacunas anexadas na seção **'Perguntas em aberto'** e a fase av
 `adr_entrevista`. O resumo da descoberta traz `prd_coverage` (fração 0..1), `prd_pillars`
 (fechados por pilar), `prd_ready` (corte atingido) e `prd_blocked` (entrevista encerrada pela
 trava ou pelo teto), sempre lidos do scorecard validado pelo servidor.
+
+#### A fase do ADR (agente de Arquitetura)
+
+Aprovar o PRD abre a **fase 2**, conduzida pelo **agente de Arquitetura**
+(`agents/architect/CLAUDE.md`), o 6º agente da esteira. Ele decide **como** fazer e registra a
+decisão num **ADR no formato MADR**. Diferente do Produto, ele **lê o repositório**.
+
+**Só perguntas técnicas.** O Arquiteto pergunta sobre tecnologia, integração, dado,
+desempenho, segurança, operação, migração e compatibilidade. Pergunta de **produto**
+(problema, usuário, valor, escopo de negócio, métrica, prazo) é proibida: diante de uma dúvida
+de produto ele **não pergunta** — emite um item em `conflitos` apontando o **pilar e a seção
+do PRD** que ficaram ambíguos.
+
+**O clone só leitura.** Quando a descoberta tem repositório vinculado, a fase 2 cria um clone
+**raso (`--depth 1`), de uma branch só (`--single-branch --no-tags`), sem branch nova, sem
+commit, sem push e sem Docker** em `data/workspaces/<discovery_id>`
+(`git_ops.clone_readonly`). Ele nasce quando a fase 2 começa, é **reaproveitado** entre as
+rodadas da mesma descoberta e é **apagado** no fim da fase 2 (aprovação do ADR) e no
+`DELETE /api/discoveries/{id}` (`storage.remove_discovery_workspace`/`remove_discovery`, sem
+nenhuma chamada a `docker_ops`: a descoberta nunca teve imagem). Sobre esse clone o agente roda
+**com as ferramentas de leitura Read, Grep e Glob**; sem repositório vinculado, a rodada vai
+**sem ferramenta nenhuma** e sem workspace, e o prompt avisa isso.
+
+**O ADR é montado e validado pelo servidor** (`app/processes/adr_rubric.py`), nunca pelo que o
+modelo afirma. O documento tem o cabeçalho MADR (`status` e `date`) e **sete seções
+obrigatórias**, nesta ordem: Contexto e problema, Critérios de decisão, Opções consideradas,
+Decisão, Consequências (com os blocos **Boas** e **Ruins**, as duas preenchidas), Confirmação e
+Mais informações. São exigidas **pelo menos duas opções, cada uma com prós E contras**.
+Aprovar o ADR com **seção obrigatória vazia** ou com **menos de duas opções completas**
+responde **409** em português citando o que falta, e a descoberta continua em `adr_revisao`;
+não há `force` — o caminho é responder mais uma rodada. Aprovando, o markdown é finalizado com
+`status: aceita` e a data do dia, sem apagar o que a pessoa editou à mão.
+
+**Os trechos lidos** não viram código colado na resposta: o agente devolve `trechos` no formato
+`{file, start, end, why}`, cada um **validado contra o clone** (caminho dentro do repositório e
+linhas que existem de verdade). Trecho inválido é **descartado com log** e nunca derruba a
+rodada. Seções, opções, conflitos, trechos e as perguntas pendentes ficam no **card do ADR**,
+gravado em `discovery_rounds.scorecard_json` — a mesma coluna da fase 1, **sem coluna nova e
+sem migração** —, e por isso o estado é remontado do banco depois de reiniciar o servidor.
+
+**O conflito com o PRD** segura a fase: havendo conflito em aberto, a rodada é fechada, a
+descoberta **continua em `adr_entrevista`** sem abrir rodada nova e o resumo publica
+`adr_conflitos`. O usuário decide em `POST /api/discoveries/{id}/conflicts`:
+
+- **`reabrir`** — volta para `prd_entrevista` com uma rodada nova de fase `prd` contendo
+  **apenas os 4 itens daquele pilar** (montada sem nenhuma chamada ao modelo, reusando as
+  perguntas já gravadas). As respostas das **outras seções são preservadas**: só os itens
+  reperguntados voltam a `aberto`.
+- **`aceitar`** — segue no Arquiteto: a rodada seguinte abre com as perguntas pendentes ou,
+  não havendo nenhuma, a descoberta vai para `adr_revisao`.
+
+Nos dois casos a escolha é registrada **no próprio ADR**, na seção 'Mais informações', e
+sobrevive ao reinício do servidor.
+
+A fase 2 tem a **mesma economia da fase 1**: **uma única chamada ao modelo por rodada**, sem
+sessão viva entre rodadas, o histórico remontado do banco como **Q&A estruturado** (só as
+rodadas de fase `adr`) e o **teto de tokens conferido antes** da chamada — no teto, a fase
+encerra sem gastar nada e o card vem com `travada`. O resumo traz `adr_ready`, `adr_blocked` e
+`adr_conflitos`, sempre lidos do card validado pelo servidor. A cobertura e o corte do PRD
+continuam vindo **só das rodadas de fase `prd`**, sem contaminação das rodadas do Arquiteto.
+
+A **quebra em tarefas do backlog** e as **telas da fase 2** continuam nas próximas entregas.

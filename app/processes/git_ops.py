@@ -58,6 +58,36 @@ def clone(repo_url: str, dest: Path, branch: Optional[str] = None) -> tuple[bool
     return code == 0, out
 
 
+def clone_readonly(repo_url: str, dest: Path, branch: Optional[str] = None) -> tuple[bool, str]:
+    """Clona em ``dest`` o repositório da **descoberta**: raso, de uma branch só, SÓ LEITURA.
+
+    É o clone da fase do Arquiteto, feito só para o agente **ler** o código que já existe com
+    as ferramentas de leitura do harness (Read/Grep/Glob). Por isso ele é mínimo:
+    ``--depth 1`` (um commit), ``--single-branch`` (uma referência) e ``--no-tags`` (nenhuma
+    tag) — com ``--branch <branch>`` quando a descoberta tem uma branch base.
+
+    Este clone **nunca** ganha branch nova (nada de ``checkout_new_branch``), nunca recebe
+    commit e nunca sofre push: não há Docker, não há build e não há teste rodando sobre ele.
+    Ele é reaproveitado entre as rodadas da mesma descoberta e quem o apaga — ao fim da fase
+    e no DELETE da descoberta — é ``storage.remove_discovery_workspace``.
+
+    Como em ``clone``, o que restou de um clone incompleto em ``dest`` é descartado antes de
+    começar, e o retorno é ``(ok, saída do git)``: a função nunca lança, quem chama decide.
+
+    ``clone`` e ``checkout_new_branch`` continuam servindo à esteira de código, intocados: a
+    descoberta ter a sua própria função é o que garante que uma branch jamais apareça aqui.
+    """
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.exists():
+        shutil.rmtree(dest)
+    cmd = ["git", "clone", "--depth", "1", "--single-branch", "--no-tags"]
+    if branch:
+        cmd += ["--branch", branch]
+    cmd += [normalize_repo_url(repo_url), str(dest)]
+    code, out = run_cmd(cmd)
+    return code == 0, out
+
+
 def checkout_new_branch(repo: Path, branch: str) -> tuple[bool, str]:
     code, out = _git(repo, "checkout", "-b", branch)
     return code == 0, out

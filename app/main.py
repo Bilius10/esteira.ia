@@ -24,6 +24,7 @@ from app.models import (
     ConnectionCreateRequest,
     ConnectionUpdateRequest,
     DiscoveryAnswersRequest,
+    DiscoveryConflictRequest,
     DiscoveryDocRequest,
     DiscoveryRequest,
     RepoCreateRequest,
@@ -638,10 +639,48 @@ async def write_discovery_doc_endpoint(discovery_id: str, kind: str,
     Aprovar o PRD abaixo do corte de cobertura (≥ 85% e nenhum pilar abaixo de 2 de 4) responde
     409 e a descoberta fica em ``prd_revisao``; com ``force: true`` no corpo o usuário libera
     manualmente e as lacunas são gravadas como 'Perguntas em aberto' dentro do PRD.
+
+    **Aprovar o PRD faz UMA chamada ao agente de Arquitetura** (por isso o ``await``): ela já
+    devolve a rodada 1 do ADR, com as perguntas técnicas e o card validado pelo servidor, e só
+    então o PRD é gravado como aprovado — uma falha do provedor (502) deixa a descoberta em
+    ``prd_revisao`` com o documento ainda não aprovado, em vez de pela metade.
+
+    Aprovar o ADR com alguma das sete seções obrigatórias vazia, ou com menos de duas opções
+    com prós **e** contras, responde 409 em português: aqui não há ``force``, o caminho é
+    responder mais uma rodada de perguntas do Arquiteto.
     """
     ctx = discoveries.require(discovery_id)
-    doc = discoveries.write_doc(ctx, kind, body)
+    doc = await discoveries.write_doc(ctx, kind, body)
     return JSONResponse({"ok": True, "doc": doc, "discovery": ctx.summary()})
+
+
+@app.post("/api/discoveries/{discovery_id}/conflicts")
+async def decide_discovery_conflict_endpoint(
+    discovery_id: str, body: DiscoveryConflictRequest,
+) -> JSONResponse:
+    """Registra a decisão da pessoa sobre um conflito entre o ADR e o PRD.
+
+    O agente de Arquitetura não pergunta coisa de produto: diante de uma dúvida de produto ele
+    emite um **conflito** apontando o pilar do PRD, e a fase fica parada até alguém escolher um
+    dos dois caminhos informados em ``decisao``:
+
+    * ``reabrir`` — a descoberta volta para ``prd_entrevista`` com uma rodada nova contendo
+      **apenas os 4 itens daquele pilar**; as respostas já gravadas das outras seções ficam
+      intactas;
+    * ``aceitar`` — segue na fase do Arquiteto: as perguntas que ficaram guardadas viram a
+      rodada seguinte do ADR e, não havendo nenhuma, a descoberta vai para ``adr_revisao``.
+
+    Nos dois casos a escolha é gravada no card da rodada e dentro do próprio ADR, em 'Mais
+    informações'. Nenhuma chamada ao modelo acontece aqui.
+
+    Erros: 404 quando a descoberta não existe, 409 quando ela não está em ``adr_entrevista``
+    nem em ``adr_revisao`` e 409 quando não há conflito EM ABERTO naquele pilar. O envelope é o
+    mesmo das rotas irmãs (``{ok, round, discovery}``).
+    """
+    ctx = discoveries.require(discovery_id)
+    result = await discoveries.decide_conflict(ctx, body)
+    return JSONResponse({"ok": True, "round": result["round"],
+                         "discovery": result["discovery"]})
 
 
 @app.post("/api/discoveries/{discovery_id}/attachments")

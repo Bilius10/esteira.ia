@@ -237,8 +237,14 @@ CREATE TABLE IF NOT EXISTS discovery_rounds (
     phase          TEXT NOT NULL CHECK (phase IN ('prd', 'adr')),
     questions_json TEXT NOT NULL DEFAULT '[]',
     answers_json   TEXT,
-    -- Avaliação da rodada pelo agente (JSON). Nasce NULL: nenhum agente a preenche nesta
-    -- versão, mas a coluna nasce com a tabela para não exigir outra migração depois.
+    -- Avaliação da rodada calculada pelo SERVIDOR (JSON), nunca pelo modelo. O que vai aqui
+    -- depende da fase da rodada: nas de fase 'prd' é o scorecard da rubrica (itens,
+    -- porcentagem, pilares, fechados, pronto, travada, abertos) e nas de fase 'adr' é o
+    -- **card do ADR** (secoes, opcoes, conflitos — com a decisão do usuário e o horário dela
+    -- —, trechos, perguntas_pendentes, faltando, pronto e travada). Tudo JSON dentro desta
+    -- coluna que já existia: a fase do ADR não acrescentou coluna nenhuma e não precisa de
+    -- _ensure_column, para um banco antigo continuar abrindo. Nasce NULL: NULL não é
+    -- "avaliada e vazia".
     scorecard_json TEXT,
     notes          TEXT NOT NULL DEFAULT '',
     asked_at       REAL NOT NULL,
@@ -320,7 +326,10 @@ def init_db(db_path: str | None = None) -> sqlite3.Connection:
     existente as ganha sem perder nada e sem nenhuma coluna das tabelas antigas mudar. As
     colunas ``discoveries.wait_since``, ``discoveries.token_budget`` e
     ``discoveries.base_branch`` passam por ``_ensure_column``, para um banco criado por uma
-    versão intermediária ganhá-las sem recriar a tabela.
+    versão intermediária ganhá-las sem recriar a tabela. A fase do ADR não exigiu migração
+    nenhuma: o card do ADR (seções, opções, conflitos com a decisão do usuário, trechos e
+    perguntas pendentes) mora em ``discovery_rounds.scorecard_json``, a mesma coluna que a
+    fase do PRD já usava para o scorecard da rubrica.
     """
     global _conn
     path = db_path or settings.db_path
@@ -1178,12 +1187,18 @@ def _discovery_round_to_dict(row: sqlite3.Row) -> dict:
     pergunta é um objeto ``{item, texto, tipo, opcoes, sugestao}`` e as linhas antigas, com
     perguntas gravadas como strings, continuam voltando como strings (quem normaliza as duas
     formas é ``DiscoveryQuestion``).
+
+    ``scorecard`` volta como o dict que foi gravado, sem conversão: nas rodadas de fase ``prd``
+    ele é o scorecard da rubrica e nas de fase ``adr`` é o **card do ADR**. É daqui que
+    ``discoveries`` remonta o card depois de reiniciar o servidor, inclusive os conflitos com a
+    decisão que a pessoa já tomou.
     """
     data = dict(row)
     data["questions"] = _loads(data.pop("questions_json")) or []
     data["answers"] = _loads(data.pop("answers_json")) or []
-    # O scorecard traz o cálculo do servidor (itens, porcentagem, pilares, ...) e fica NULL
-    # enquanto ninguém o preenche: None não é "avaliação vazia".
+    # O scorecard traz o cálculo do servidor: na fase ``prd``, itens/porcentagem/pilares; na
+    # fase ``adr``, secoes/opcoes/conflitos/trechos/perguntas_pendentes. Fica NULL enquanto
+    # ninguém o preenche: None não é "avaliação vazia".
     data["scorecard"] = _loads(data.pop("scorecard_json"))
     return data
 
@@ -1294,8 +1309,13 @@ def save_discovery_round(discovery_id: str, n: int, phase: Any, questions: Seque
     com perguntas gravadas como strings, continuam válidas — quem normaliza as duas formas é
     ``DiscoveryQuestion``.
 
-    ``scorecard`` é a avaliação da rodada calculada pelo servidor: fica NULL enquanto ninguém
-    a preenche e um upsert sem ela nunca apaga a que já estava gravada (``COALESCE``).
+    ``scorecard`` é a avaliação da rodada calculada pelo servidor — nas rodadas de fase ``prd``
+    o scorecard da rubrica e nas de fase ``adr`` o **card do ADR** (``secoes``, ``opcoes``,
+    ``conflitos`` com a decisão do usuário, ``trechos`` e ``perguntas_pendentes``). Os dois
+    moram no mesmo ``scorecard_json``, sem coluna nova e sem migração. Fica NULL enquanto
+    ninguém a preenche e um upsert sem ela nunca apaga a que já estava gravada (``COALESCE``).
+    É por isso que regravar o card do ADR (a decisão de um conflito, por exemplo) é um upsert
+    desta mesma função, na linha da rodada em que o card está.
     """
     conn = _get_conn()
     with _lock, conn:
@@ -1323,6 +1343,12 @@ def answer_discovery_round(discovery_id: str, n: int, answers: list[str], notes:
 
     O ``WHERE answered_at IS NULL`` é o que permite ao chamador distinguir uma rodada já
     respondida (devolve False) de uma rodada aberta (True), sem corrida entre dois pedidos.
+
+    ``scorecard`` é o cálculo do servidor para a rodada que está sendo fechada: o scorecard da
+    rubrica nas rodadas de fase ``prd`` e o **card do ADR** (``secoes``, ``opcoes``,
+    ``conflitos``, ``trechos`` e ``perguntas_pendentes``) nas de fase ``adr`` — tudo JSON na
+    coluna ``scorecard_json`` que já existe. Sem ele, o ``COALESCE`` preserva o que já estava
+    gravado.
     """
     conn = _get_conn()
     with _lock, conn:
